@@ -410,6 +410,7 @@ const CREATE_ITEM_ARGS = {
   type: z.enum(ITEM_TYPES).default("task"),
   summary: z.string().min(1).max(255),
   description: z.string().default(""),
+  status: z.enum(STATUSES).optional(),
   priority: z.enum(PRIORITIES).optional(),
   parent: itemKey.optional(),
   category: z.string().max(60).optional(),
@@ -433,6 +434,7 @@ Args:
   - type ('epic'|'story'|'task'|'bug'|'subtask', default 'task')
   - summary (string, required, max 255)
   - description (string, optional): markdown body
+  - status (${STATUSES.join("|")}, default 'todo'): the status the item starts in. Any of them is a legal starting point, including in_review and done, which a transition from todo could not reach in one step. Use it for a record of work that already happened, or to keep a new item out of the ready set without a second call. Starting in in_progress dates it: startDate becomes today unless you pass one or the dueDate has already passed, the same rule as moving an item into in_progress.
   - priority (${PRIORITIES.join("|")}, default 'medium')
   - parent (string, optional): epic key for a story/task/bug, task key for a subtask
   - category, assignee (string, optional)
