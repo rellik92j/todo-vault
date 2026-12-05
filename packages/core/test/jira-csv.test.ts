@@ -214,6 +214,57 @@ test("the description carries the provenance footer, not the raw body", async ()
   assert.ok(description.includes("Tracked locally as ACME-1"));
 });
 
+test("two labels to one item target push as two distinct lines", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Found later" });
+  const other = await vault.createItem({ project: "ACME", summary: "Found first" });
+  await vault.addLink(item.key, { type: "item", target: other.key, label: "discovered-from" });
+  await vault.addLink(item.key, { type: "item", target: other.key, label: "blocked-by" });
+
+  const rows = parseCsv(toJiraCsv([vault.getItem(item.key)], csvMap(), vault).csv);
+  const description = cell(rows, "Description", 1);
+
+  assert.ok(description.includes(`Related vault item (discovered-from): ${other.key}`));
+  assert.ok(description.includes(`Related vault item (blocked-by): ${other.key}`));
+  assert.equal(description.includes(`Related vault item: ${other.key}`), false);
+});
+
+test("an unlabelled or empty-labelled item link reads as it did before labels", async () => {
+  const vault = await tmpVault();
+  const bare = await vault.createItem({ project: "ACME", summary: "Bare" });
+  const empty = await vault.createItem({ project: "ACME", summary: "Empty" });
+  const other = await vault.createItem({ project: "ACME", summary: "Target" });
+  await vault.addLink(bare.key, { type: "item", target: other.key });
+  await vault.addLink(empty.key, { type: "item", target: other.key, label: "" });
+
+  for (const key of [bare.key, empty.key]) {
+    const rows = parseCsv(toJiraCsv([vault.getItem(key)], csvMap(), vault).csv);
+    const description = cell(rows, "Description", 1);
+    assert.ok(description.includes(`Related vault item: ${other.key}`), key);
+    assert.equal(description.includes("Related vault item ("), false, key);
+  }
+});
+
+test("a second label on a pushed item's item-link target counts as drift", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Found later" });
+  const other = await vault.createItem({ project: "ACME", summary: "Found first" });
+  await vault.addLink(item.key, { type: "item", target: other.key, label: "discovered-from" });
+  await vault.markPushed(item.key, "ENG-1");
+
+  const { item: relabelled, added } = await vault.addLinkIfNew(item.key, {
+    type: "item",
+    target: other.key,
+    label: "blocked-by",
+  });
+  assert.equal(added, true);
+  assert.equal(relabelled.sync.state, "drifted", "the footer now carries a second, different line");
+
+  const result = toJiraCsv([vault.getItem(item.key)], csvMap(), vault);
+  assert.deepEqual(result.skipped, []);
+  assert.equal(result.rowCount, 1);
+});
+
 test("an unchanged pushed item is skipped and a changed one warns", async () => {
   const vault = await tmpVault();
   const settled = await vault.createItem({ project: "ACME", summary: "Settled" });

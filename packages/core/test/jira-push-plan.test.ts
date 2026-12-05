@@ -298,6 +298,23 @@ test("Rank is never sent, and a blank extra field sends nothing and fills no gap
   assert.equal(fieldsTheMapCanFill(m, "Story").has("customfield_10001"), false);
 });
 
+// ----------------------------------------------------------- description
+
+test("an item linked to one target under two labels sends two distinct footer lines", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Found later" });
+  const other = await vault.createItem({ project: "ACME", summary: "Found first" });
+  await vault.addLink(item.key, { type: "item", target: other.key, label: "discovered-from" });
+  await vault.addLink(item.key, { type: "item", target: other.key, label: "blocked-by" });
+
+  const plan = buildPushPlan([vault.getItem(item.key)], map(), vault);
+  // The ADF document, read as its text: the API path goes through
+  // markdownToAdf rather than the CSV's wiki conversion.
+  const adf = JSON.stringify(plan.drafts[0].fields.description);
+  assert.ok(adf.includes(`Related vault item (discovered-from): ${other.key}`));
+  assert.ok(adf.includes(`Related vault item (blocked-by): ${other.key}`));
+});
+
 // ------------------------------------------------------------- drifted
 
 test("the app's push holds back an item changed since its push instead of creating it twice", async () => {
