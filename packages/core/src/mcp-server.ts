@@ -245,6 +245,50 @@ function guard<A extends unknown[], R>(
 }
 
 /**
+ * The message for an argument this server does not know.
+ *
+ * Only the `unrecognized_keys` issue is rewritten; every other issue (a missing
+ * or ill-typed known argument) keeps zod's default text, so those errors read
+ * exactly as they did before tools became strict.
+ */
+const unknownArgumentError: z.ZodErrorMap = (issue, ctx) => {
+  if (issue.code !== z.ZodIssueCode.unrecognized_keys) return { message: ctx.defaultError };
+  const names = issue.keys.map((k) => JSON.stringify(k)).join(", ");
+  const noun = issue.keys.length === 1 ? "argument" : "arguments";
+  const pronoun = issue.keys.length === 1 ? "it" : "them";
+  return {
+    message:
+      `Unknown ${noun} ${names}. This server (todo-vault ${VERSION}) does not accept ${pronoun}, so nothing was done. ` +
+      `If the ${noun} ${issue.keys.length === 1 ? "is" : "are"} in the tool's current Args, this server is older than the caller expects: ` +
+      `rebuild core (npm run build -w packages/core in the checkout the server runs from) and restart the session. ` +
+      `Otherwise check the spelling against this tool's Args.`,
+  };
+};
+
+/**
+ * A tool's input schema that refuses arguments it does not declare.
+ *
+ * Handed a raw shape, the SDK builds `z.object(shape)`, which strips unknown
+ * keys before the handler sees `args`. Agents often run a server built from an
+ * older checkout than the protocol text they follow, so a call using an
+ * argument added since (`addLabels`, `linkMatch`, `targets`) was accepted,
+ * quietly did less, and reported success. A refusal costs one retry; a silent
+ * no-op costs a wrong vault. `tools/list` already advertised
+ * `additionalProperties: false` for every tool, so this makes the server as
+ * strict as the contract it publishes rather than tightening that contract.
+ *
+ * Every registration passes its shape through here explicitly rather than
+ * having strictness applied afterwards to the SDK's private tool registry,
+ * whose shape has already changed within 1.x. Passing a `ZodObject` keeps the
+ * SDK's inference of each handler's `args`. The walk test in
+ * `mcp-strict-args.test.ts` calls every listed tool with an unknown argument,
+ * so a tool registered without this fails CI.
+ */
+function strictArgs<S extends z.ZodRawShape>(shape: S) {
+  return z.object(shape, { errorMap: unknownArgumentError }).strict();
+}
+
+/**
  * Reloads before running, since the desktop app may have changed files
  * underneath us.
  *
@@ -290,7 +334,7 @@ Returns: { total, count, offset, items: [{ key, type, summary, status, priority,
 
 Use when: "what's open on ACME", "show me everything blocked", "find the task about the vendor SOW".
 Don't use when: you want today's or this week's priorities — vault_get_agenda is better.`,
-    inputSchema: {
+    inputSchema: strictArgs({
       project: projectKey.optional(),
       type: z.enum(ITEM_TYPES).optional(),
       status: z.array(z.enum(STATUSES)).optional(),
@@ -311,7 +355,7 @@ Don't use when: you want today's or this week's priorities — vault_get_agenda 
       linkMatch: z.enum(["substring", "exact"]).optional(),
       limit: z.number().int().min(1).max(500).default(100),
       offset: z.number().int().min(0).default(0),
-    },
+    }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async (args) => {
@@ -339,7 +383,7 @@ Args:
 Returns: { item: {...}, children: [...], backlinks: [...] }
 
 Use when: you need the full context of a task before updating it or writing about it.`,
-    inputSchema: { key: itemKey },
+    inputSchema: strictArgs({ key: itemKey }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key }) => {
@@ -400,10 +444,10 @@ calendar period ("what's left this month", a monthly rollup) and 'next30Days'
 when they mean the horizon ("what's coming up", "anything in the next month").
 
 Use when: "what's on for today", "what's due this week", "what's coming up next week", "the next couple of weeks", "give me a monthly status rollup", "what's on my plate for the next 30 days".`,
-    inputSchema: {
+    inputSchema: strictArgs({
       scope: z.enum(AGENDA_SCOPES).default("today"),
       reference: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    },
+    }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ scope, reference }) => {
@@ -441,7 +485,7 @@ Deliberately unfiltered: a project with status 'archived' is hidden from the des
 Returns: { projects: [{ key, name, status, category?, lead?, dueDate?, rank?, openItems }] }
 
 Use when: you need a project key before creating an item, or want a portfolio-level view.`,
-    inputSchema: {},
+    inputSchema: strictArgs({}),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async () => {
@@ -511,7 +555,7 @@ Returns: { created: { key, type, status, assignee, labels, startDate? } } — as
 Hierarchy rules: epics take no parent; stories, tasks, and bugs may only be parented to an epic; subtasks must have a parent that is a story, task, or bug.
 
 Error handling: returns a message naming the valid options if the project does not exist or the parent is the wrong type.`,
-    inputSchema: CREATE_ITEM_ARGS,
+    inputSchema: strictArgs(CREATE_ITEM_ARGS),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   guard(async (args) => {
@@ -546,7 +590,7 @@ To add or remove a label, use addLabels/removeLabels rather than reading the lis
 Status moves are validated against the workflow. If a move is rejected the error names the statuses reachable from the current one. An item already pushed to Jira is flagged as drifted when its pushable content changes.
 
 Setting status to 'in_progress' also sets startDate to today when the item has none — the same rule as vault_transition_item, since it is the same write path. Passing a startDate in the same call wins over the stamp.`,
-    inputSchema: {
+    inputSchema: strictArgs({
       key: itemKey,
       summary: z.string().min(1).max(255).optional(),
       description: z.string().optional(),
@@ -563,7 +607,7 @@ Setting status to 'in_progress' also sets startDate to today when the item has n
       dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
       cadence: z.enum(CADENCES).optional(),
       estimate: z.number().nonnegative().nullable().optional(),
-    },
+    }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, ...patch }) => {
@@ -608,7 +652,7 @@ Args:
 Returns: { updated: { key, status, ... } }
 
 Use when: "mark ACME-12 done", "I've started on the vendor task", "we're not doing ACME-4".`,
-    inputSchema: { key: itemKey, status: z.enum(STATUSES) },
+    inputSchema: strictArgs({ key: itemKey, status: z.enum(STATUSES) }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, status }) => {
@@ -643,14 +687,14 @@ Returns: { ticked: { key, cadence, completions, tickedThisPeriod, ... } }
 
 Use when: "I did the daily review", "log my weekly report as done", "tick off ACME-3",
 "I forgot to mark yesterday's run".`,
-    inputSchema: {
+    inputSchema: strictArgs({
       key: itemKey,
       on: z
         .string()
         .regex(/^\d{4}-\d{2}-\d{2}$/, "Use a plain calendar date, e.g. 2026-08-14")
         .optional(),
       undo: z.boolean().optional(),
-    },
+    }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, on, undo }) => {
@@ -684,12 +728,12 @@ Args:
 Returns: { key, commentCount } for key; { commented, items: [{ key, commentCount }] } for keys
 
 All or nothing: if any key does not exist, no item is commented on and the error lists the unknown keys. A comment cannot be removed, so check the keys before a large call.`,
-    inputSchema: {
+    inputSchema: strictArgs({
       key: itemKey.optional(),
       keys: z.array(itemKey).min(1).max(BULK_MAX).optional(),
       body: z.string().min(1),
       author: z.string().default("me"),
-    },
+    }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ key, keys, body, author }) => {
@@ -738,14 +782,14 @@ Returns: { key, added, skipped, linkCount, results: [{ type, target, label?, add
 A link is identified by type, target and label together, so one item can carry several links to the same target under different labels (say both 'discovered-from' and 'blocked-by' the same item). Repeating a link that already exists with the same label stores nothing and counts as skipped.
 
 Links of type 'item' are validated against the vault and produce backlinks on the other item. All or nothing: if any 'item' target does not exist, no link is added and the error lists the missing keys.`,
-    inputSchema: {
+    inputSchema: strictArgs({
       key: itemKey,
       type: linkType.optional(),
       target: z.string().min(1).optional(),
       label: z.string().max(200).optional(),
       targets: z
         .array(
-          z.object({
+          strictArgs({
             type: linkType,
             target: z.string().min(1),
             label: z.string().max(200).optional(),
@@ -754,7 +798,7 @@ Links of type 'item' are validated against the vault and produce backlinks on th
         .min(1)
         .max(BULK_MAX)
         .optional(),
-    },
+    }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, type, target, label, targets }) => {
@@ -807,12 +851,12 @@ Returns: { key, removed, linkCount } — how many links went, and how many the i
 Both type and target are required because two links may share a target under different types; only the one you name is removed. One type and target can also carry several labels (say 'discovered-from' and 'blocked-by' to the same item). If more than one matches and no label is given, nothing is removed and the error lists the labels to choose from. Call vault_get_item first if you are unsure of the exact target string.
 
 Removing an 'item' link removes the backlink on the other item with it. A file attached with copy: false is recorded as a 'file' link and can be removed this way; a copied attachment cannot be removed at all.`,
-    inputSchema: {
+    inputSchema: strictArgs({
       key: itemKey,
       type: z.enum(["url", "file", "folder", "item", "outlook", "note"]),
       target: z.string().min(1),
       label: z.string().max(200).optional(),
-    },
+    }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, type, target, label }) => {
@@ -844,12 +888,12 @@ Args:
 Returns: { key, attachments: [...] }
 
 Error handling: returns a message naming the path if the file does not exist or is a directory.`,
-    inputSchema: {
+    inputSchema: strictArgs({
       key: itemKey,
       sourcePath: z.string().min(1),
       copy: z.boolean().default(true),
       title: z.string().max(200).optional(),
-    },
+    }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ key, sourcePath, copy, title }) => {
@@ -876,7 +920,7 @@ Args:
   - jiraProjectKey (string, optional): where this project's items would land in Jira
 
 Returns: { created: { key, name, ... } }`,
-    inputSchema: {
+    inputSchema: strictArgs({
       key: projectKey,
       name: z.string().min(1).max(200),
       description: z.string().optional(),
@@ -885,7 +929,7 @@ Returns: { created: { key, name, ... } }`,
       startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
       dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
       jiraProjectKey: z.string().optional(),
-    },
+    }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   guard(async (args) => {
@@ -910,7 +954,7 @@ Args (all optional; pass null to clear a field):
 'archived' is rejected here on purpose: it is what hides a project from the desktop app, and hiding refuses while the project still holds open work. Use vault_hide_project so that check runs.
 
 Returns: { updated: { key, name, status, ... } }`,
-    inputSchema: {
+    inputSchema: strictArgs({
       key: projectKey,
       name: z.string().min(1).max(200).optional(),
       description: z.string().optional(),
@@ -920,7 +964,7 @@ Returns: { updated: { key, name, status, ... } }`,
       dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
       status: z.enum(["active", "on_hold", "complete", "archived"]).optional(),
       jiraProjectKey: z.string().nullable().optional(),
-    },
+    }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, ...patch }) => {
@@ -945,7 +989,7 @@ Returns: { project, rekeyed: <count> }
 
 Use when: the user explicitly asks to rename or re-key a project.
 Don't use when: they only want to change the display name — that is vault_update_project with 'name'.`,
-    inputSchema: { from: projectKey, to: projectKey },
+    inputSchema: strictArgs({ from: projectKey, to: projectKey }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ from, to }) => {
@@ -976,11 +1020,11 @@ Args:
   - parent (string, optional): new parent in the target project; null to detach
 
 Returns: { rekeyed: [{ from, to }], parentDropped? }`,
-    inputSchema: {
+    inputSchema: strictArgs({
       key: itemKey,
       targetProject: projectKey,
       parent: itemKey.nullable().optional(),
-    },
+    }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ key, targetProject, parent }) => {
@@ -1015,7 +1059,7 @@ Args:
   - before (string, optional): the project it should precede
 
 Returns: { key, rank, order: [<keys in the new order>] }`,
-    inputSchema: { key: projectKey, after: projectKey.optional(), before: projectKey.optional() },
+    inputSchema: strictArgs({ key: projectKey, after: projectKey.optional(), before: projectKey.optional() }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, after, before }) => {
@@ -1047,7 +1091,7 @@ Returns: { project }
 
 Use when: the user wants a finished or dormant project out of the way.
 Don't use when: they want it gone — that is vault_delete_project, which is recoverable from .trash.`,
-    inputSchema: { key: projectKey },
+    inputSchema: strictArgs({ key: projectKey }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key }) => {
@@ -1072,7 +1116,7 @@ Args:
   - key (string, required)
 
 Returns: { project }`,
-    inputSchema: { key: projectKey },
+    inputSchema: strictArgs({ key: projectKey }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key }) => {
@@ -1102,7 +1146,7 @@ Args:
 Returns: { trashed: [{ key, trashedTo, attachmentsTrashedTo?, danglingBacklinks }] }
 
 Use when: the user asks to delete, remove, or drop an item.`,
-    inputSchema: { key: itemKey, cascade: z.boolean().default(false) },
+    inputSchema: strictArgs({ key: itemKey, cascade: z.boolean().default(false) }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ key, cascade }) => {
@@ -1131,7 +1175,7 @@ Args:
 Returns: { key, trashedTo, items: [{ key, trashedTo }] }
 
 Use when: the user asks to delete a project. Confirm the cascade with them first if it holds items — the refusal exists so that choice is theirs.`,
-    inputSchema: { key: projectKey, cascade: z.boolean().default(false) },
+    inputSchema: strictArgs({ key: projectKey, cascade: z.boolean().default(false) }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ key, cascade }) => {
@@ -1158,7 +1202,7 @@ Args:
 Returns: { entries: [{ file, key, trashedAt, summary?, hasAttachments }] }, or for scratch { entries: [{ file, id, trashedAt, preview? }] }
 
 Pass 'file' to vault_restore_item, vault_restore_project or vault_scratch_restore.`,
-    inputSchema: { projects: z.boolean().default(false), scratch: z.boolean().default(false) },
+    inputSchema: strictArgs({ projects: z.boolean().default(false), scratch: z.boolean().default(false) }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ projects, scratch }) => {
@@ -1187,7 +1231,7 @@ Args:
   - file (string, required)
 
 Returns: { restored: { key, summary, status, assignee, labels } } — assignee is null when unset. For the full item, call vault_get_item.`,
-    inputSchema: { file: z.string().min(1) },
+    inputSchema: strictArgs({ file: z.string().min(1) }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ file }) => {
@@ -1209,7 +1253,7 @@ Args:
   - file (string, required): from vault_list_trash with projects: true
 
 Returns: { restored: { key, name, ... } }`,
-    inputSchema: { file: z.string().min(1) },
+    inputSchema: strictArgs({ file: z.string().min(1) }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ file }) => {
@@ -1240,7 +1284,7 @@ Returns: { key, rank }
 
 Use when: the user asks to prioritise, reorder, or move something up or down a list.
 Don't use when: they mean a different project — that is vault_move_item_to_project.`,
-    inputSchema: { key: itemKey, after: itemKey.optional(), before: itemKey.optional() },
+    inputSchema: strictArgs({ key: itemKey, after: itemKey.optional(), before: itemKey.optional() }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, after, before }) => {
@@ -1266,7 +1310,7 @@ Returns: { added: { id, created, text } }
 
 Use when: "put this on my scratch pad", "jot this down for later", "park this idea", a pasted snippet or link the user wants kept but has not decided what to do with.
 Don't use when: the request already says what the work is and where it goes — create the item with vault_create_item. The pad is for when that decision has not been made, not a way to avoid asking.`,
-    inputSchema: { text: z.string().min(1) },
+    inputSchema: strictArgs({ text: z.string().min(1) }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ text }) => {
@@ -1289,7 +1333,7 @@ Returns: { total, count, notes: [{ id, created, text }], errors }
 'errors' names note files that would not parse; they are skipped, not lost.
 
 Use when: "what's on my scratch pad", or before vault_scratch_promote or vault_scratch_remove, which need a note's id.`,
-    inputSchema: { limit: z.number().int().min(1).max(200).default(50) },
+    inputSchema: strictArgs({ limit: z.number().int().min(1).max(200).default(50) }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ limit }) => {
@@ -1315,7 +1359,7 @@ Returns: { removed: { id, file, trashedTo } }
 
 Use when: the user says a note is done with, not needed, or already dealt with.
 Don't use when: the note is becoming an item — vault_scratch_promote does both in one step.`,
-    inputSchema: { id: scratchId },
+    inputSchema: strictArgs({ id: scratchId }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ id }) => {
@@ -1334,7 +1378,7 @@ Args:
   - file (string, required): from vault_list_trash with scratch: true — a bare filename, not a path
 
 Returns: { restored: { id, created, text } }`,
-    inputSchema: { file: z.string().min(1) },
+    inputSchema: strictArgs({ file: z.string().min(1) }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ file }) => {
@@ -1361,7 +1405,7 @@ Returns: { created: { key, type, status, assignee, labels, startDate? } }, the s
 Errors: a create that fails validation changes nothing. An error beginning "Created <KEY>, but the note stayed on the scratch pad" means the item WAS created — do not retry; remove the note with vault_scratch_remove instead.
 
 Use when: "turn my scratch notes into tickets", "make that note a task on ACME". Confirm the project and type with the user when the note does not make them obvious.`,
-    inputSchema: { id: scratchId, keep: z.boolean().default(false), ...CREATE_ITEM_ARGS },
+    inputSchema: strictArgs({ id: scratchId, keep: z.boolean().default(false), ...CREATE_ITEM_ARGS }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ id, keep, ...input }) => {
@@ -1392,11 +1436,11 @@ Drafts are ordered so every parent is created before its children. Items already
 
 Use when: "what would go to Jira", "prepare the sprint items for push".
 Don't use when: you want the items themselves — use vault_list_items.`,
-    inputSchema: {
+    inputSchema: strictArgs({
       project: projectKey.optional(),
       includeDone: z.boolean().default(false),
       mapPath: z.string().optional(),
-    },
+    }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ project, includeDone, mapPath }) => {
@@ -1420,7 +1464,7 @@ Args:
   - jiraId (string, optional): Jira's numeric id
 
 Returns: { key, sync: { jiraKey, state, lastPushedAt } }`,
-    inputSchema: { key: itemKey, jiraKey: z.string().min(1), jiraId: z.string().optional() },
+    inputSchema: strictArgs({ key: itemKey, jiraKey: z.string().min(1), jiraId: z.string().optional() }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, jiraKey, jiraId }) => {

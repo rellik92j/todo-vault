@@ -5233,3 +5233,43 @@ rejected. With either spread removed, its test fails. Not verified: the
 desktop app and an MCP server against such a vault, and what a pre-TV-11
 build does with a vault this one has written, which is reject the item, as
 SCHEMA.md says.
+
+## A tool argument the server does not know is refused, not dropped ✅ built
+
+Agents run the agent-vault MCP server from the main checkout's last build,
+which lags what has merged. Every tool handed the SDK a raw shape as its
+`inputSchema`, and the SDK turns a raw shape into a zod object that strips
+unknown keys before the handler sees `args`. So a server built before
+`addLabels` existed accepted a call using it, changed nothing, and reported
+success. It happened twice while TV-5 and TV-8 were being planned. A refusal
+costs the caller one retry; a silent no-op leaves a wrong vault that nobody
+notices.
+
+**The server now matches what it already advertised.** `tools/list` was
+publishing `additionalProperties: false` for every tool all along, because
+the JSON Schema converter writes that for stripping objects too. Refusing
+unknown keys tightens nothing a well-behaved client relied on. MCP carries
+client metadata in `params._meta` and task data in `params.task`, siblings of
+`arguments`, so neither reaches the schema. Clients other than Claude Code
+(Copilot, Claude Desktop) were not checked for keys of their own in
+`arguments`.
+
+**Explicit per tool, enforced by a walk.** Each registration wraps its shape
+in `strictArgs`, which builds `z.object(shape).strict()` with an error map
+that rewrites only the unknown-key issue. The other way was to make the tools
+strict after registration by editing the SDK's private tool registry, whose
+shape already changed once within 1.x. Passing a `ZodObject` keeps the SDK's
+inference of each handler's `args` (a throwaway type probe confirmed it).
+Forgetting the wrapper on a new tool is the risk, so
+`mcp-strict-args.test.ts` lists every tool over a real stdio session, calls
+each with only an unknown argument, and fails if any call does not come back
+refused with the argument named. The vault's files are compared byte for
+byte afterwards to show that no handler ran. The element objects in
+`vault_link_item`'s `targets` are strict too.
+
+**The error says what to do.** It names the argument and the server's
+version, says nothing was done, and points to the likely cause: rebuild core
+(`npm run build -w packages/core`) and restart the session. It also covers a
+plain typo. A missing or mistyped known argument keeps zod's own text. The
+protection starts only once the running servers are rebuilt from a checkout
+that has this, because an older server goes on stripping.
