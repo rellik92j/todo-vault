@@ -1031,18 +1031,65 @@ export class Vault {
   }
 
   async addComment(key: string, body: string, author = "me"): Promise<Item> {
-    const existing = this.getItem(key);
-    if (!body.trim()) {
+    return (await this.addComments([key], body, author))[0];
+  }
+
+  /**
+   * One comment on many items, written and committed once (TV-16). A release
+   * that comments on every item it shipped used to take one call and one
+   * commit per item.
+   *
+   * All or nothing, unlike updateItems' skip-and-report. A comment cannot be
+   * removed, so a call that partly landed and is then retried would leave
+   * duplicates on the items that took the first time. Every key is checked
+   * before anything is written, and one error lists every unknown key.
+   * Repeated keys are folded, keeping the first occurrence's place, so a key
+   * named twice gets one comment.
+   */
+  async addComments(keys: string[], body: string, author = "me"): Promise<Item[]> {
+    this.assertLoaded();
+    if (keys.length === 0) {
+      throw new VaultError("Name at least one item to comment on");
+    }
+    const unique = [...new Set(keys)];
+    // One key keeps getItem's own message, with its "did you mean" hint.
+    if (unique.length === 1) this.getItem(unique[0]);
+    const unknown = unique.filter((k) => !this.items.has(k));
+    if (unknown.length) {
+      throw new VaultError(
+        `No comment was added. ${unknown.length === 1 ? "This item does" : "These items do"} not exist: ${unknown.join(", ")}`,
+      );
+    }
+    const text = body.trim();
+    if (!text) {
       throw new VaultError("A comment needs a body");
     }
-    return this.persist(
-      {
+
+    const at = nowIso();
+    const candidates = unique.map((k) => {
+      const existing = this.getItem(k);
+      return {
         ...existing,
-        comments: [...existing.comments, { author, at: nowIso(), body: body.trim() }],
-        updated: nowIso(),
-      },
-      `Comment on ${key}`,
-    );
+        comments: [...existing.comments, { author, at, body: text }],
+        updated: at,
+      };
+    });
+
+    const written: Item[] = [];
+    try {
+      for (const next of candidates) {
+        written.push(await this.writeAndIndex(markDriftIfChanged(next)));
+      }
+    } finally {
+      // As in updateItems: an I/O failure partway still commits what reached
+      // disk, so the history has no written-but-uncommitted hole.
+      if (written.length) {
+        await this.commit(
+          written.length === 1 ? `Comment on ${written[0].key}` : `Comment on ${written.length} items`,
+        );
+      }
+    }
+    return written;
   }
 
   async addLink(
@@ -1064,40 +1111,83 @@ export class Vault {
     key: string,
     link: { type: string; target: string; label?: string },
   ): Promise<{ item: Item; added: boolean }> {
-    const existing = this.getItem(key);
-    if (link.type === "item" && !this.items.has(link.target)) {
-      throw new VaultError(`Cannot link to ${link.target} — no such item in this vault`);
-    }
-    const duplicate = existing.links.some(
-      (l) =>
-        l.type === link.type &&
-        l.target === link.target &&
-        (l.label ?? "") === (link.label ?? ""),
-    );
-    if (duplicate) return { item: existing, added: false };
+    const { item, results } = await this.addLinks(key, [link]);
+    return { item, added: results[0].added };
+  }
 
-    // Built from the known input fields rather than by spreading `link`. Stored
-    // links keep fields from a newer build (TV-11), so the link schema no longer
-    // rejects an extra key, and a spread would write whatever else the caller's
-    // object carried (the desktop IPC handler passes the renderer's through
-    // unchecked). Keeping unknown fields is for what is already on disk, not
-    // for keys a caller hands in.
-    const added = {
-      type: link.type,
-      target: link.target,
-      ...(link.label !== undefined ? { label: link.label } : {}),
-      addedAt: nowIso(),
-    };
+  /**
+   * Add several links to one item in one write and one commit (TV-16), and
+   * report per link whether it was stored.
+   *
+   * Identity is `(type, target, label)` as in TV-14, with a missing and an
+   * empty label the same. An exact repeat of a link already on the item, or of
+   * one earlier in the same batch, is skipped rather than stored twice.
+   *
+   * All or nothing: every `item` target is checked before anything is written,
+   * and one error names every missing one. If nothing is new, nothing is
+   * written.
+   */
+  async addLinks(
+    key: string,
+    links: Array<{ type: string; target: string; label?: string }>,
+  ): Promise<{ item: Item; results: Array<{ type: string; target: string; label?: string; added: boolean }> }> {
+    const existing = this.getItem(key);
+    if (links.length === 0) {
+      throw new VaultError("Name at least one link to add");
+    }
+    const missing = [
+      ...new Set(links.filter((l) => l.type === "item" && !this.items.has(l.target)).map((l) => l.target)),
+    ];
+    if (missing.length === 1 && links.length === 1) {
+      throw new VaultError(`Cannot link to ${missing[0]} — no such item in this vault`);
+    }
+    if (missing.length) {
+      throw new VaultError(
+        `No link was added. ${missing.length === 1 ? "This item does" : "These items do"} not exist in this vault: ${missing.join(", ")}`,
+      );
+    }
+
+    const identity = (l: { type: string; target: string; label?: string }) =>
+      JSON.stringify([l.type, l.target, l.label ?? ""]);
+    const seen = new Set(existing.links.map(identity));
+    const at = nowIso();
+    const stored: Array<Record<string, unknown>> = [];
+    const results = links.map((link) => {
+      const id = identity(link);
+      const added = !seen.has(id);
+      if (added) {
+        seen.add(id);
+        // Built from the known input fields rather than by spreading `link`.
+        // Stored links keep fields from a newer build (TV-11), so the link
+        // schema no longer rejects an extra key, and a spread would write
+        // whatever else the caller's object carried (the desktop IPC handler
+        // passes the renderer's through unchecked). Keeping unknown fields is
+        // for what is already on disk, not for keys a caller hands in.
+        stored.push({
+          type: link.type,
+          target: link.target,
+          ...(link.label !== undefined ? { label: link.label } : {}),
+          addedAt: at,
+        });
+      }
+      return {
+        type: link.type,
+        target: link.target,
+        ...(link.label !== undefined ? { label: link.label } : {}),
+        added,
+      };
+    });
+    if (stored.length === 0) return { item: existing, results };
 
     const item = await this.persist(
       {
         ...existing,
-        links: [...existing.links, added] as Item["links"],
-        updated: nowIso(),
+        links: [...existing.links, ...stored] as Item["links"],
+        updated: at,
       },
-      `Link ${key} -> ${link.target}`,
+      stored.length === 1 ? `Link ${key} -> ${stored[0].target}` : `Link ${key} -> ${stored.length} targets`,
     );
-    return { item, added: true };
+    return { item, results };
   }
 
   /**

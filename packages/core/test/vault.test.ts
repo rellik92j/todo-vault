@@ -1635,6 +1635,99 @@ test("a second label on a pushed item's link target counts as drift", async () =
   assert.equal(repeat.item.links.length, 2);
 });
 
+test("addLinks stores several links in one commit and skips repeats", async () => {
+  const vault = await gitVault();
+  const blocker = await vault.createItem({ project: "ACME", summary: "Blocker" });
+  const item = await vault.createItem({ project: "ACME", summary: "Has links" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
+  const before = await commitCount(vault.root);
+
+  const { item: linked, results } = await vault.addLinks(item.key, [
+    { type: "url", target: "https://example.com/one", label: "Spec" },
+    { type: "item", target: blocker.key, label: "blocked-by" },
+    { type: "file", target: "C:/shots/one.png" },
+    { type: "file", target: "C:/shots/one.png", label: "" },
+  ]);
+  assert.deepEqual(
+    results.map((r) => r.added),
+    [false, true, true, false],
+    "one already on the item; one repeated in the batch, since no label and \"\" are the same",
+  );
+  assert.equal(linked.links.length, 3);
+  assert.equal(await commitCount(vault.root), before + 1, "one commit for the batch");
+
+  await vault.load();
+  assert.equal(vault.getItem(item.key).links.length, 3);
+  assert.deepEqual(vault.backlinks(blocker.key).map((i) => i.key), [item.key]);
+
+  const again = await vault.addLinks(item.key, [{ type: "file", target: "C:/shots/one.png" }]);
+  assert.equal(again.results[0].added, false);
+  assert.equal(await commitCount(vault.root), before + 1, "nothing new, nothing written");
+});
+
+test("addLinks with a missing item target writes nothing and names it", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Has links" });
+
+  await assert.rejects(
+    () =>
+      vault.addLinks(item.key, [
+        { type: "url", target: "https://example.com/one" },
+        { type: "item", target: "ACME-98" },
+        { type: "item", target: "ACME-99" },
+      ]),
+    (err: Error) => err.message.includes("ACME-98") && err.message.includes("ACME-99"),
+  );
+  await vault.load();
+  assert.equal(vault.getItem(item.key).links.length, 0);
+});
+
+test("addLinks on a pushed item drifts it when it adds a second label", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Original" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
+  await vault.markPushed(item.key, "ENG-9");
+
+  const { item: relabelled } = await vault.addLinks(item.key, [
+    { type: "url", target: "https://example.com/one", label: "Spec" },
+    { type: "url", target: "https://example.com/one", label: "Design" },
+  ]);
+  assert.equal(relabelled.sync.state, "drifted");
+});
+
+test("addComments comments once on each item in one commit", async () => {
+  const vault = await gitVault();
+  const a = await vault.createItem({ project: "ACME", summary: "A" });
+  const b = await vault.createItem({ project: "ACME", summary: "B" });
+  const c = await vault.createItem({ project: "ACME", summary: "C" });
+  const before = await commitCount(vault.root);
+
+  const written = await vault.addComments([a.key, b.key, a.key, c.key], "  Shipped in v1.2  ", "rel");
+  assert.deepEqual(written.map((i) => i.key), [a.key, b.key, c.key], "a repeated key is folded");
+  assert.equal(await commitCount(vault.root), before + 1, "one commit for the batch");
+
+  await vault.load();
+  for (const key of [a.key, b.key, c.key]) {
+    const comments = vault.getItem(key).comments;
+    assert.equal(comments.length, 1);
+    assert.equal(comments[0].body, "Shipped in v1.2");
+    assert.equal(comments[0].author, "rel");
+  }
+});
+
+test("addComments with an unknown key comments on nothing and names it", async () => {
+  const vault = await tmpVault();
+  const a = await vault.createItem({ project: "ACME", summary: "A" });
+
+  await assert.rejects(
+    () => vault.addComments([a.key, "ACME-99"], "Shipped"),
+    /ACME-99/,
+  );
+  await assert.rejects(() => vault.addComments([a.key], "   "), /needs a body/);
+  await vault.load();
+  assert.equal(vault.getItem(a.key).comments.length, 0);
+});
+
 test("a link added after a push counts as drift", async () => {
   const vault = await tmpVault();
   const item = await vault.createItem({ project: "ACME", summary: "Original" });
