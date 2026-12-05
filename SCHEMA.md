@@ -142,7 +142,10 @@ same link. `linkMatch: "exact"` makes both compare the whole value instead
 finding `…/pull/120`; without a link filter it is ignored. A blank or
 whitespace-only `linkTarget` or `linkLabel` is refused rather than read as no
 filter, because a caller that built it from a missing PR URL would otherwise
-get the whole vault back. The filter decides per item, so an item with several
+get the whole vault back. To find the item behind a PR, match the PR's URL
+exactly (`linkTarget` with `linkMatch: "exact"`), not its `PR #N` label:
+a vault can hold several repos' items, and their labels repeat, so `PR #116`
+finds every repo's PR 116 while the URL names one. The filter decides per item, so an item with several
 matching links (several labels on one PR, say) comes back once. This reads
 links only and writes nothing, so it changes nothing an older build sees.
 

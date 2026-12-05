@@ -84,10 +84,14 @@ Item options for new/set:
 
 List options:
   --sort work|rank  work = by urgency (default), rank = manual order
-  --link-target T   items with a link whose target contains T (any case)
-  --link-label L    items with a link whose label contains L, e.g. "PR #12"
+  --link-target T   items with a link whose target matches T (any case);
+                    contains T unless --link-match exact
+  --link-label L    items with a link whose label matches L, e.g. "PR #12";
+                    contains L unless --link-match exact
   --link-match exact|substring  exact: the whole target/label must equal it,
                     so "PR #1" stops finding "PR #12" (default: substring)
+  To find the item behind a PR, use --link-target with the PR's URL and
+  --link-match exact: "PR #N" labels repeat across repos sharing a vault.
 
 Agenda scopes (default: today). Weeks run Monday to Sunday:
   today       week        nextWeek    the calendar periods around now

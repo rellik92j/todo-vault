@@ -225,7 +225,7 @@ Args:
   - startBefore / startAfter (YYYY-MM-DD, optional): by startDate, the day work is meant to begin. "startAfter: <tomorrow>" finds work that is not meant to begin yet. Items with no startDate never match either one.
   - open (boolean, optional): true excludes closed items — both 'done' and 'disregard'
   - text (string, optional): case-insensitive match on summary, description, category, labels, and reporter
-  - linkTarget (string, optional): a link's target — a URL, path, item key or note — matched case-insensitively. "github.com/acme/app/pull/12" finds the items linked to that PR.
+  - linkTarget (string, optional): a link's target — a URL, path, item key or note — matched case-insensitively. To find the item behind a PR, pass the PR's full URL here with linkMatch 'exact', not its "PR #N" label: labels repeat across repos that share a vault, so "PR #116" can return another repo's item, while the URL is unambiguous.
   - linkLabel (string, optional): a link's label, e.g. "PR #12", matched case-insensitively. With linkTarget too, both must hold on the same link. An item with several matching links is still returned once.
   - linkMatch ('substring'|'exact', default 'substring'): how linkTarget and linkLabel match. A substring lets "PR #1" also find "PR #12" and ".../pull/12" find ".../pull/120"; 'exact' compares the whole value (trimmed, any case). Ignored without a link filter.
     A blank or whitespace-only linkTarget or linkLabel is an error, not "no filter" — leave the argument out to list without one.
