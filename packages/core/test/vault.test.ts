@@ -483,6 +483,62 @@ test("bulk labels: add unions without duplicating, remove of an absent label is 
   );
 });
 
+test("updateItem's addLabels keeps the labels an item already has", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "A", labels: ["plan-first", "core"] });
+
+  const added = await vault.updateItem(item.key, { addLabels: ["needs-user"] });
+  assert.deepEqual(added.labels, ["plan-first", "core", "needs-user"], "appended, not replaced");
+
+  const removed = await vault.updateItem(item.key, { removeLabels: ["plan-first"], addLabels: ["plan-review"] });
+  assert.deepEqual(removed.labels, ["core", "needs-user", "plan-review"]);
+
+  // Plain labels still replaces the whole list.
+  const replaced = await vault.updateItem(item.key, { labels: ["only"] });
+  assert.deepEqual(replaced.labels, ["only"]);
+});
+
+test("addLabels and removeLabels apply to the item as it is now, not as the caller saw it", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Shared", labels: ["a"] });
+  const ours = await Vault.open(vault.root);
+  // Another writer adds a label after `ours` loaded.
+  await vault.updateItem(item.key, { addLabels: ["theirs"] });
+
+  await ours.load();
+  const after = await ours.updateItem(item.key, { addLabels: ["mine"] });
+  assert.deepEqual(after.labels, ["a", "theirs", "mine"]);
+});
+
+test("a no-op label edit is silent and leaves a pushed item pushed", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Pushed", labels: ["a", "b"] });
+  await vault.markPushed(item.key, "ENG-9");
+
+  const same = await vault.updateItem(item.key, { addLabels: ["a"], removeLabels: ["never-there"] });
+  assert.deepEqual(same.labels, ["a", "b"]);
+  assert.equal(same.sync.state, "pushed", "the label set did not change, so Jira is not stale");
+
+  const changed = await vault.updateItem(item.key, { addLabels: ["c"] });
+  assert.equal(changed.sync.state, "drifted");
+});
+
+test("labels with addLabels or removeLabels is refused, as is one label in both lists", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "A", labels: ["keep"] });
+
+  await assert.rejects(
+    vault.updateItem(item.key, { labels: ["x"], addLabels: ["y"] }),
+    /either labels .* or addLabels\/removeLabels/,
+  );
+  await assert.rejects(vault.updateItem(item.key, { labels: [], removeLabels: ["keep"] }), /not both/);
+  await assert.rejects(
+    vault.updateItem(item.key, { addLabels: ["z"], removeLabels: ["z"] }),
+    /"z" is in both addLabels and removeLabels/,
+  );
+  assert.deepEqual(vault.getItem(item.key).labels, ["keep"], "a refused edit writes nothing");
+});
+
 test("the in_progress start-date stamp fires through the bulk path too", async () => {
   const vault = await tmpVault();
   const a = await vault.createItem({ project: "ACME", summary: "Bulk pickup A" });

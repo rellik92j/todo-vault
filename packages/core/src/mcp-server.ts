@@ -472,10 +472,14 @@ Args:
   - priority (${PRIORITIES.join("|")}, optional)
   - parent (string or null, optional): null clears it
   - labels (string[], optional): replaces the whole list
+  - addLabels (string[], optional): adds these to the labels the item has now, keeping the rest. One already there is left alone.
+  - removeLabels (string[], optional): takes these out, keeping the rest. One the item does not have is ignored.
   - startDate / dueDate (YYYY-MM-DD or null, optional)
   - cadence, estimate (optional)
 
 Returns: { updated: { key, ... } }
+
+To add or remove a label, use addLabels/removeLabels rather than reading the list and passing labels back: they apply to the item as it is when the write happens, so a label someone else added in between survives. Passing labels together with addLabels or removeLabels is refused, and so is a label named in both addLabels and removeLabels.
 
 Status moves are validated against the workflow. If a move is rejected the error names the statuses reachable from the current one. An item already pushed to Jira is flagged as drifted when its pushable content changes.
 
@@ -491,6 +495,8 @@ Setting status to 'in_progress' also sets startDate to today when the item has n
       assignee: z.string().max(120).nullable().optional(),
       reporter: z.string().max(120).nullable().optional(),
       labels: z.array(z.string().max(60)).optional(),
+      addLabels: z.array(z.string().max(60)).optional(),
+      removeLabels: z.array(z.string().max(60)).optional(),
       startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
       dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
       cadence: z.enum(CADENCES).optional(),
@@ -499,6 +505,8 @@ Setting status to 'in_progress' also sets startDate to today when the item has n
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, ...patch }) => {
+    // addLabels/removeLabels resolve inside updateItem, after the reload, so
+    // they apply to what is on disk now rather than what this process last saw.
     const item = await withFreshVault(() => vault.updateItem(key, patch));
     return ok({ updated: detail(item) }, `Updated ${item.key}.`);
   }),

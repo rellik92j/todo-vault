@@ -76,7 +76,8 @@ Global options:
 Item options for new/set:
   --type epic|story|task|bug|subtask   --status ${STATUSES.join("|")}
   --priority highest|high|medium|low|lowest
-  --parent KEY      --category TEXT    --labels a,b,c
+  --parent KEY      --category TEXT    --labels a,b,c (replaces the list)
+  --add-labels a,b  --remove-labels a,b  (set only: edit the list in place)
   --assignee NAME   --reporter NAME    --start YYYY-MM-DD --due YYYY-MM-DD
   --cadence daily|weekly|monthly|quarterly|none
   --estimate N      --description TEXT
@@ -112,6 +113,12 @@ function nextTurn(item: Item, on: string): string {
   return period ? addDays(period.to, 1) : on;
 }
 
+/** A comma-separated flag as a trimmed list, or undefined when it was not passed. */
+function listFlag(flags: Args["flags"], name: string): string[] | undefined {
+  const value = str(flags, name);
+  return value === undefined ? undefined : value.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
 function fieldPatch(flags: Args["flags"]): Record<string, unknown> {
   const patch: Record<string, unknown> = {};
   const map: Record<string, string> = {
@@ -132,8 +139,8 @@ function fieldPatch(flags: Args["flags"]): Record<string, unknown> {
     const value = str(flags, flag);
     if (value !== undefined) patch[field] = value === "none" && field !== "cadence" ? null : value;
   }
-  const labels = str(flags, "labels");
-  if (labels !== undefined) patch.labels = labels.split(",").map((s) => s.trim()).filter(Boolean);
+  const labels = listFlag(flags, "labels");
+  if (labels) patch.labels = labels;
   const estimate = str(flags, "estimate");
   if (estimate !== undefined) patch.estimate = Number(estimate);
   return patch;
@@ -626,7 +633,13 @@ async function main(): Promise<void> {
     }
 
     case "set": {
-      const item = await vault.updateItem(_[1], fieldPatch(flags));
+      const patch = fieldPatch(flags);
+      // Only on set: a new item has no list to edit, so `new` keeps --labels.
+      const addLabels = listFlag(flags, "add-labels");
+      if (addLabels) patch.addLabels = addLabels;
+      const removeLabels = listFlag(flags, "remove-labels");
+      if (removeLabels) patch.removeLabels = removeLabels;
+      const item = await vault.updateItem(_[1], patch);
       process.stdout.write(`${item.key} updated -> ${item.status}\n`);
       return;
     }

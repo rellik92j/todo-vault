@@ -15,6 +15,7 @@ import {
   ITEM_KEY_RE,
   ItemFilter,
   ItemFrontmatterSchema,
+  LabelEdits,
   PROJECT_FRONTMATTER_ORDER,
   PROJECT_KEY_RE,
   ProjectSchema,
@@ -843,10 +844,55 @@ export class Vault {
     return { ...frontmatter, description };
   }
 
+  /**
+   * `rawPatch` is an UpdateItemInput, optionally with `addLabels` and
+   * `removeLabels` (see LabelEdits). Those two are resolved against the item
+   * as loaded here, at write time, so a caller adding one label never has to
+   * read the list first and cannot clobber a label another writer added in
+   * between. Passing them together with `labels` is refused: a replace and an
+   * edit of the same list in one call has no single obvious meaning.
+   */
   async updateItem(key: string, rawPatch: unknown): Promise<Item> {
     // Drift is recomputed in persist(), not here: addLink and removeLink never
     // come through this method, and a rule at this level silently skipped them.
-    return this.persist(this.mergeUpdate(key, rawPatch), `Update ${key}`);
+    return this.persist(this.mergeUpdate(key, this.applyLabelEdits(key, rawPatch)), `Update ${key}`);
+  }
+
+  /**
+   * Turns `addLabels`/`removeLabels` into the plain `labels` array
+   * mergeUpdate expects, and returns any other patch untouched. Adding a
+   * label the item already has, or removing one it does not, is a silent
+   * no-op, as in the bulk path. A label named in both lists is refused rather
+   * than resolved by an order the caller cannot see.
+   */
+  private applyLabelEdits(key: string, rawPatch: unknown): unknown {
+    if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) return rawPatch;
+    const { addLabels, removeLabels, ...rest } = rawPatch as Record<string, unknown>;
+    if (addLabels === undefined && removeLabels === undefined) return rawPatch;
+
+    const edits = LabelEdits.parse({ addLabels, removeLabels });
+    if (rest.labels !== undefined) {
+      throw new VaultError(
+        "Pass either labels (replaces the whole list) or addLabels/removeLabels (edits it), not both.",
+      );
+    }
+    const both = (edits.addLabels ?? []).filter((label) => edits.removeLabels?.includes(label));
+    if (both.length) {
+      throw new VaultError(
+        `${[...new Set(both)].map((l) => `"${l}"`).join(", ")} is in both addLabels and removeLabels.`,
+      );
+    }
+
+    // Appends only what is missing rather than reusing resolveLabels' "add",
+    // which rebuilds the list through a Set: that would also fold a duplicate
+    // a hand edit left in the file, so a no-op add could still change the
+    // label set and mark a pushed item drifted.
+    const remove = new Set(edits.removeLabels ?? []);
+    const labels = this.getItem(key).labels.filter((label) => !remove.has(label));
+    for (const label of edits.addLabels ?? []) {
+      if (!labels.includes(label)) labels.push(label);
+    }
+    return { ...rest, labels };
   }
 
   /**
