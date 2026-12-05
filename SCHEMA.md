@@ -574,10 +574,12 @@ external Claude. The defences are deliberately simple:
   mutation, so it never writes back stale state it read minutes ago.
 - **Edits, not replacements, for labels.** `labels` on an update replaces the
   whole list, so adding one that way means reading the list first and writing
-  it back, and a label another writer added in between is lost.
+  it back, and a label another writer added since that read is lost.
   `updateItem` (and so `vault_update_item` and `vault set`) also takes
-  `addLabels` and `removeLabels`, resolved against the item as loaded at write
-  time. Adding a label already there, or removing one that is not, is a silent
+  `addLabels` and `removeLabels`, resolved against the item as last loaded
+  (the MCP server reloads just before the call). That closes the gap between
+  a caller's read and its call, not a concurrent write during the call:
+  `updateItem` does not reload, so that is still last-write-wins. Adding a label already there, or removing one that is not, is a silent
   no-op, and the existing order is kept, so an edit that changes nothing does
   not mark a pushed item drifted. `labels` together with either of them is
   refused, as is a label named in both. These are input only: what is written

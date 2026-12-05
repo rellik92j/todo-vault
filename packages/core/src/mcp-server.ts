@@ -479,7 +479,7 @@ Args:
 
 Returns: { updated: { key, ... } }
 
-To add or remove a label, use addLabels/removeLabels rather than reading the list and passing labels back: they apply to the item as it is when the write happens, so a label someone else added in between survives. Passing labels together with addLabels or removeLabels is refused, and so is a label named in both addLabels and removeLabels.
+To add or remove a label, use addLabels/removeLabels rather than reading the list and passing labels back: they apply to the item as the server last loaded it (it reloads just before the call), so a label someone else added since your read survives. A write landing during the call is still last-write-wins. Passing labels together with addLabels or removeLabels is refused, and so is a label named in both addLabels and removeLabels.
 
 Status moves are validated against the workflow. If a move is rejected the error names the statuses reachable from the current one. An item already pushed to Jira is flagged as drifted when its pushable content changes.
 

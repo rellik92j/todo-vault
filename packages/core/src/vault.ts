@@ -847,9 +847,11 @@ export class Vault {
   /**
    * `rawPatch` is an UpdateItemInput, optionally with `addLabels` and
    * `removeLabels` (see LabelEdits). Those two are resolved against the item
-   * as loaded here, at write time, so a caller adding one label never has to
-   * read the list first and cannot clobber a label another writer added in
-   * between. Passing them together with `labels` is refused: a replace and an
+   * as last loaded (the MCP server reloads just before the call), so a caller
+   * adding one label never has to read the list first and cannot clobber a
+   * label another writer added since the caller's own read. This does not
+   * reload, so a write landing during the call is still last-write-wins.
+   * Passing them together with `labels` is refused: a replace and an
    * edit of the same list in one call has no single obvious meaning.
    */
   async updateItem(key: string, rawPatch: unknown): Promise<Item> {
