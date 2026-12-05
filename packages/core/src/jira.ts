@@ -809,6 +809,14 @@ function checkAgainstScreen(
  * Appends a provenance footer so the Jira issue points back at the vault item.
  * Links that Jira cannot resolve (local file paths, Outlook deep links) go here
  * as text rather than being silently dropped.
+ *
+ * An item link names its label, because one item can link to the same target
+ * under two labels (`discovered-from` and `blocked-by`) and those must read as
+ * two different lines. An empty label reads as no label, the same rule that
+ * makes the two one link in the vault. The label is not part of what is hashed
+ * for drift here: `pushableFields` already hashes every link with its label, so
+ * an issue pushed before labels were shown keeps its old line until it next
+ * drifts for a real change.
  */
 function buildDescription(item: Item, vault: Vault): string {
   const parts = [item.description.trim()];
@@ -818,7 +826,11 @@ function buildDescription(item: Item, vault: Vault): string {
     if (link.type === "url") {
       notes.push(`- [${link.label ?? link.target}](${link.target})`);
     } else if (link.type === "item") {
-      notes.push(`- Related vault item: ${link.target}`);
+      notes.push(
+        link.label
+          ? `- Related vault item (${link.label}): ${link.target}`
+          : `- Related vault item: ${link.target}`,
+      );
     } else {
       notes.push(`- ${link.label ?? link.type}: \`${link.target}\``);
     }

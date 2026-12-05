@@ -119,7 +119,7 @@ The mechanism for associating arbitrary content with an item.
 | `url` | a web address; also the right type for a cloud share link (OneDrive, SharePoint, Google Drive, Dropbox) | Passed through to Jira as a real link |
 | `file` | absolute path | File stays where it is; the vault stores a pointer |
 | `folder` | absolute path | Same, for directories |
-| `item` | another item key | Validated; produces a backlink on the other item |
+| `item` | another item key | Validated; produces a backlink on the other item. Jira gets it in the description, with its label: `Related vault item (blocked-by): ACME-2` |
 | `outlook` | deep link or entry id | Preserved as text; Jira gets it in the description |
 | `note` | free text | Escape hatch |
 
