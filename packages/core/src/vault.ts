@@ -982,14 +982,32 @@ export class Vault {
     key: string,
     link: { type: string; target: string; label?: string },
   ): Promise<Item> {
+    return (await this.addLinkIfNew(key, link)).item;
+  }
+
+  /**
+   * `addLink`, reporting whether a link was actually stored. A link is
+   * identified by `(type, target, label)`, so one item can be both
+   * `discovered-from` and `blocked-by` the same item (TV-14). Only an exact
+   * repeat is a no-op, and `added: false` says so rather than letting the
+   * caller read success into it. A missing label and an empty one are the same
+   * label.
+   */
+  async addLinkIfNew(
+    key: string,
+    link: { type: string; target: string; label?: string },
+  ): Promise<{ item: Item; added: boolean }> {
     const existing = this.getItem(key);
     if (link.type === "item" && !this.items.has(link.target)) {
       throw new VaultError(`Cannot link to ${link.target} — no such item in this vault`);
     }
     const duplicate = existing.links.some(
-      (l) => l.type === link.type && l.target === link.target,
+      (l) =>
+        l.type === link.type &&
+        l.target === link.target &&
+        (l.label ?? "") === (link.label ?? ""),
     );
-    if (duplicate) return existing;
+    if (duplicate) return { item: existing, added: false };
 
     // Built from the known input fields rather than by spreading `link`. Stored
     // links keep fields from a newer build (TV-11), so the link schema no longer
@@ -1004,7 +1022,7 @@ export class Vault {
       addedAt: nowIso(),
     };
 
-    return this.persist(
+    const item = await this.persist(
       {
         ...existing,
         links: [...existing.links, added] as Item["links"],
@@ -1012,29 +1030,52 @@ export class Vault {
       },
       `Link ${key} -> ${link.target}`,
     );
+    return { item, added: true };
   }
 
   /**
-   * Remove links to `target`. Without `type` this removes every link sharing
-   * that target regardless of type, which is what the desktop ✕ has always done
-   * — the person clicked a row they could see. `addLink` dedupes on
-   * `(type, target)`, though, so two links can legitimately share a target, and
-   * a caller that cannot see the rows needs to name which one it meant. The MCP
-   * tool always passes a type; the default stays wide so the desktop path is
-   * unchanged.
+   * Remove links to `target`, narrowed by `type` and `label` when given. A
+   * label of `""` names the unlabelled link.
+   *
+   * With neither, this removes every link sharing that target, which is what
+   * the desktop ✕ has always done — the person clicked a row they could see,
+   * and the renderer passes only the target. That default stays wide so the
+   * desktop path is unchanged.
+   *
+   * A caller that names a type cannot see the rows (the MCP tool always passes
+   * one), and links are identified by `(type, target, label)`, so one type and
+   * target can carry several labels. If the label is left out and more than one
+   * link still matches, this refuses and lists the labels rather than guessing
+   * or taking them all.
    */
   async removeLink(
     key: string,
     target: string,
     type?: Item["links"][number]["type"],
+    label?: string,
   ): Promise<Item> {
     const existing = this.getItem(key);
-    const links = existing.links.filter((l) => l.target !== target || (type && l.type !== type));
-    if (links.length === existing.links.length) {
+    const matches = (l: Item["links"][number]) =>
+      l.target === target &&
+      (type === undefined || l.type === type) &&
+      (label === undefined || (l.label ?? "") === label);
+    const matched = existing.links.filter(matches);
+    if (matched.length === 0) {
+      const what = [
+        type ? `${type} link` : "link",
+        `to ${target}`,
+        label === undefined ? "" : label === "" ? "without a label" : `labelled "${label}"`,
+      ];
+      throw new VaultError(`${key} has no ${what.filter(Boolean).join(" ")}`);
+    }
+    if (type !== undefined && label === undefined && matched.length > 1) {
+      const labels = matched.map((l) => (l.label ? `"${l.label}"` : `"" (no label)`));
       throw new VaultError(
-        type ? `${key} has no ${type} link to ${target}` : `${key} has no link to ${target}`,
+        `${key} has ${matched.length} ${type} links to ${target}, labelled ${labels.join(", ")}. ` +
+          `Name the label of the one to remove.`,
       );
     }
+    const links = existing.links.filter((l) => !matches(l));
     return this.persist({ ...existing, links, updated: nowIso() }, `Unlink ${key} -> ${target}`);
   }
 

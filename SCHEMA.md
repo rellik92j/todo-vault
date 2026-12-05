@@ -123,11 +123,21 @@ The mechanism for associating arbitrary content with an item.
 | `outlook` | deep link or entry id | Preserved as text; Jira gets it in the description |
 | `note` | free text | Escape hatch |
 
-Removal matches on target, and additionally on type when one is given. Links are
-deduped on `(type, target)`, so a target can legitimately appear twice under two
-types; the desktop ✕ passes no type and clears both, because the person clicked
-a row they could see, while `vault_unlink_item` always names a type, because an
-agent undoing its own write cannot see the rows.
+A link is identified by `(type, target, label)`, with a missing label and an
+empty one counting as the same. One item can therefore carry several links to
+one target, under different types or under one type with different labels (an
+item both `discovered-from` and `blocked-by` the same item). Adding an exact
+repeat stores nothing, and `vault_link_item` answers `added: false`.
+
+Removal matches on target, and additionally on type and label when given. The
+desktop ✕ passes neither and clears every link to that target, because the
+person clicked a row they could see. `vault_unlink_item` always names a type,
+because an agent undoing its own write cannot see the rows; if several labels
+still match and it names none, the removal is refused and the error lists them.
+
+A build from before labels counted towards identity reads these files
+unchanged, but treats a second label on the same type and target as already
+present and will not add one, and its typed removal takes every label at once.
 
 `file` links versus attachments is a real decision, not a duplicate feature.
 Attaching with `copy: true` brings the file into `attachments/<key>/` so it is
@@ -600,8 +610,8 @@ rebuild one of those blocks keep it as well:
   replaces before setting path, title, size and time.
 - A re-key rewrites link targets and attachment paths by spreading each entry.
 - `addLink` and `addComment` append a new entry and leave the others as they
-  are. A link that already exists is not rebuilt: `addLink` with the same type
-  and target returns the item unchanged.
+  are. A link that already exists is not rebuilt: `addLink` with the same type,
+  target and label returns the item unchanged.
 - `removeLink` drops the whole entry, unknown fields included, because removing
   it was the request. There is no relabel in place; relabelling a link is a
   remove and an add, so the new entry starts without the old one's unknown
