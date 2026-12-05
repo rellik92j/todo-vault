@@ -804,7 +804,10 @@ for. Due *today* still stamps, since the check is strict `>`.
 no transition to hang the rule on. `vault new --status in_progress` is the only
 live route in — `vault_create_item` has no `status`, the desktop dialog sends
 none, and `DRAFT_SCHEMA` has neither `status` nor `startDate` — but discovering
-that gap later would have been worse than closing it now.
+that gap later would have been worse than closing it now. (It was not later
+for long: `vault_create_item` and `vault_scratch_promote` took `status` once
+agents needed to file a release record straight into `in_review`, and an item
+born `in_progress` through them is dated by this same rule.)
 
 Two writers were left alone deliberately. `restoreItem` and `rekeyItems`
 re-serialize frontmatter straight through `writeAndIndex`, carrying `status`
