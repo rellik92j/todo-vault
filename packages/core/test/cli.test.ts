@@ -1,0 +1,143 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promises as fs } from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import test from "node:test";
+
+import { gitEnabled, parseArgs } from "../src/cli-args.js";
+import { Vault } from "../src/vault.js";
+
+const execFileAsync = promisify(execFile);
+const tsx = createRequire(import.meta.url).resolve("tsx/cli");
+const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+
+// --- parseArgs ---------------------------------------------------------------
+
+test("--git before a subcommand is a switch and leaves the command alone", () => {
+  const { _, flags } = parseArgs(["--git", "comment", "ACME-1", "hello"]);
+  assert.equal(flags.git, true);
+  assert.deepEqual(_, ["comment", "ACME-1", "hello"]);
+});
+
+test("every boolean flag leaves the next word as a positional", () => {
+  for (const flag of ["git", "json", "open", "all", "cascade", "undo", "no-copy", "dry", "diff", "projects"]) {
+    const { _, flags } = parseArgs([`--${flag}`, "show", "ACME-1"]);
+    assert.equal(flags[flag], true, flag);
+    assert.deepEqual(_, ["show", "ACME-1"], flag);
+  }
+});
+
+test("--git=false and --git=0 switch it off; --git=true switches it on", () => {
+  assert.equal(parseArgs(["--git=false"]).flags.git, false);
+  assert.equal(parseArgs(["--git=0"]).flags.git, false);
+  assert.equal(parseArgs(["--git=true"]).flags.git, true);
+});
+
+test("value flags still take the next word", () => {
+  const { _, flags } = parseArgs(["comment", "ACME-1", "hi", "--author", "core-worker", "--vault", "./v"]);
+  assert.equal(flags.author, "core-worker");
+  assert.equal(flags.vault, "./v");
+  assert.deepEqual(_, ["comment", "ACME-1", "hi"]);
+});
+
+test("--reporter still takes a name for new and set", () => {
+  assert.equal(parseArgs(["new", "--reporter", "Priya"]).flags.reporter, "Priya");
+});
+
+// --- gitEnabled --------------------------------------------------------------
+
+test("VAULT_GIT=1 turns git on, like the MCP server", () => {
+  assert.equal(gitEnabled({}, { VAULT_GIT: "1" }), true);
+  assert.equal(gitEnabled({}, {}), false);
+  // Matches mcp-server.ts, which accepts only "1".
+  assert.equal(gitEnabled({}, { VAULT_GIT: "true" }), false);
+});
+
+test("an explicit --git flag wins over VAULT_GIT either way", () => {
+  assert.equal(gitEnabled({ git: true }, {}), true);
+  assert.equal(gitEnabled({ git: false }, { VAULT_GIT: "1" }), false);
+});
+
+// --- end to end --------------------------------------------------------------
+
+/** A git-backed vault with one item, ACME-1. Returns its directory. */
+async function gitVault(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vault-cli-test-"));
+  await execFileAsync("git", ["init"], { cwd: dir });
+  await execFileAsync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  await execFileAsync("git", ["config", "user.name", "Test"], { cwd: dir });
+  const vault = await Vault.init(dir, { git: true });
+  await vault.createProject({ key: "ACME", name: "Acme rollout" });
+  await vault.createItem({ project: "ACME", summary: "First" });
+  return dir;
+}
+
+async function commitCount(dir: string): Promise<number> {
+  const { stdout } = await execFileAsync("git", ["rev-list", "--count", "HEAD"], { cwd: dir });
+  return Number.parseInt(stdout.trim(), 10);
+}
+
+/** Runs the CLI with VAULT_GIT controlled by the test, not by whoever runs it. */
+async function vault(args: string[], vaultGit?: string): Promise<string> {
+  const env = { ...process.env };
+  delete env.VAULT_GIT;
+  if (vaultGit !== undefined) env.VAULT_GIT = vaultGit;
+  const { stdout } = await execFileAsync(process.execPath, [tsx, cli, ...args], { env });
+  return stdout;
+}
+
+async function lastComment(dir: string) {
+  const v = await Vault.open(dir);
+  const item = v.getItem("ACME-1");
+  return item.comments[item.comments.length - 1];
+}
+
+test("vault --git comment ... --author commits the comment under that author", async () => {
+  const dir = await gitVault();
+  const before = await commitCount(dir);
+  const out = await vault(["--git", "comment", "ACME-1", "hello", "there", "--author", "core-worker@x", "--vault", dir]);
+  assert.match(out, /Comment added to ACME-1/);
+  assert.equal(await commitCount(dir), before + 1);
+  const comment = await lastComment(dir);
+  assert.equal(comment.author, "core-worker@x");
+  assert.equal(comment.body, "hello there");
+});
+
+test("a comment without --author is still signed me", async () => {
+  const dir = await gitVault();
+  await vault(["comment", "ACME-1", "plain", "--vault", dir]);
+  assert.equal((await lastComment(dir)).author, "me");
+});
+
+test("VAULT_GIT=1 commits a CLI write with no --git flag", async () => {
+  const dir = await gitVault();
+  const before = await commitCount(dir);
+  await vault(["comment", "ACME-1", "from env", "--vault", dir], "1");
+  assert.equal(await commitCount(dir), before + 1);
+});
+
+test("with neither --git nor VAULT_GIT, a CLI write is not committed", async () => {
+  const dir = await gitVault();
+  const before = await commitCount(dir);
+  await vault(["comment", "ACME-1", "uncommitted", "--vault", dir]);
+  assert.equal(await commitCount(dir), before);
+});
+
+test("--git=false keeps VAULT_GIT=1 from committing", async () => {
+  const dir = await gitVault();
+  const before = await commitCount(dir);
+  await vault(["--git=false", "comment", "ACME-1", "opted out", "--vault", dir], "1");
+  assert.equal(await commitCount(dir), before);
+});
+
+test("vault --git git-status reports auto-commit as requested", async () => {
+  const dir = await gitVault();
+  const status = JSON.parse(await vault(["--git", "--json", "git-status", "--vault", dir])) as {
+    enabled: boolean;
+  };
+  assert.equal(status.enabled, true);
+});
