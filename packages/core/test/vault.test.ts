@@ -149,6 +149,55 @@ test("filters by reporter, folding case the way the app's menu does", async () =
   );
 });
 
+/*
+ * Ship mode needs "which items sit behind this PR" in one call. Neither the
+ * PR URL nor its "PR #N" label is in the text filter's haystack, so before
+ * linkTarget/linkLabel that question meant fetching every item.
+ */
+test("filters by link target and link label, matching each item once", async () => {
+  const vault = await tmpVault();
+  const pr = "https://github.com/acme/app/pull/12";
+  const both = await vault.createItem({ project: "ACME", summary: "Behind the PR twice" });
+  const one = await vault.createItem({ project: "ACME", summary: "Behind the PR" });
+  const other = await vault.createItem({ project: "ACME", summary: "Behind another PR" });
+  await vault.createItem({ project: "ACME", summary: "No links" });
+
+  // Since one target can carry several labelled links, this item has two links
+  // to the same PR. It must still come back once, not once per link.
+  await vault.addLink(both.key, { type: "url", target: pr, label: "PR #12" });
+  await vault.addLink(both.key, { type: "url", target: pr, label: "reviewed-in" });
+  await vault.addLink(one.key, { type: "url", target: pr, label: "PR #12" });
+  await vault.addLink(one.key, { type: "item", target: other.key, label: "blocked-by" });
+  await vault.addLink(other.key, { type: "url", target: "https://github.com/acme/app/pull/34", label: "PR #34" });
+
+  const keys = (filter: Parameters<Vault["listItems"]>[0]): string[] =>
+    vault
+      .listItems(filter)
+      .items.map((i) => i.key)
+      .sort();
+
+  const result = vault.listItems({ linkTarget: pr });
+  assert.equal(result.total, 2, "the item with two links to the PR counts once");
+  assert.deepEqual(keys({ linkTarget: pr }), [both.key, one.key].sort());
+  assert.deepEqual(keys({ linkTarget: "GITHUB.COM/ACME/APP/PULL/12" }), [both.key, one.key].sort(), "any case");
+
+  // Substring, as the item asks: part of a URL finds every PR under it.
+  assert.deepEqual(keys({ linkTarget: "acme/app/pull/" }), [both.key, one.key, other.key].sort());
+
+  assert.deepEqual(keys({ linkLabel: "pr #12" }), [both.key, one.key].sort());
+  assert.deepEqual(keys({ linkLabel: "PR #" }), [both.key, one.key, other.key].sort());
+  assert.deepEqual(keys({ linkLabel: "reviewed" }), [both.key]);
+
+  // Both filters must hold on the same link: `one` links to the PR and has a
+  // blocked-by link, but no single link is both.
+  assert.deepEqual(keys({ linkTarget: pr, linkLabel: "blocked-by" }), []);
+  assert.deepEqual(keys({ linkTarget: pr, linkLabel: "reviewed" }), [both.key]);
+
+  // Item links are matched by key like any other target.
+  assert.deepEqual(keys({ linkTarget: other.key }), [one.key]);
+  assert.deepEqual(keys({ linkLabel: "nothing like this" }), [], "an unused label matches nothing");
+});
+
 test("filters by assignee, folding case the way the app's menu does", async () => {
   const vault = await tmpVault();
   await vault.createItem({ project: "ACME", summary: "Doing it properly", assignee: "Dan Okafor" });

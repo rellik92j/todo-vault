@@ -225,6 +225,8 @@ Args:
   - startBefore / startAfter (YYYY-MM-DD, optional): by startDate, the day work is meant to begin. "startAfter: <tomorrow>" finds work that is not meant to begin yet. Items with no startDate never match either one.
   - open (boolean, optional): true excludes closed items — both 'done' and 'disregard'
   - text (string, optional): case-insensitive match on summary, description, category, labels, and reporter
+  - linkTarget (string, optional): case-insensitive substring of a link's target — a URL, path, item key or note. "github.com/acme/app/pull/12" finds the items linked to that PR.
+  - linkLabel (string, optional): case-insensitive substring of a link's label, e.g. "PR #12". A substring, so "PR #1" also finds "PR #12". With linkTarget too, both must hold on the same link. An item with several matching links is still returned once.
   - limit (number, 1-500, default 100), offset (number, default 0)
 
 Returns: { total, count, offset, items: [{ key, type, summary, status, priority, dueDate?, ... }], has_more }
@@ -247,6 +249,8 @@ Don't use when: you want today's or this week's priorities — vault_get_agenda 
       startAfter: z.string().optional(),
       open: z.boolean().optional(),
       text: z.string().optional(),
+      linkTarget: z.string().optional(),
+      linkLabel: z.string().optional(),
       limit: z.number().int().min(1).max(500).default(100),
       offset: z.number().int().min(0).default(0),
     },
