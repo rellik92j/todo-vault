@@ -991,10 +991,23 @@ export class Vault {
     );
     if (duplicate) return existing;
 
+    // Built from the known input fields rather than by spreading `link`. Stored
+    // links keep fields from a newer build (TV-11), so the link schema no longer
+    // rejects an extra key, and a spread would write whatever else the caller's
+    // object carried (the desktop IPC handler passes the renderer's through
+    // unchecked). Keeping unknown fields is for what is already on disk, not
+    // for keys a caller hands in.
+    const added = {
+      type: link.type,
+      target: link.target,
+      ...(link.label !== undefined ? { label: link.label } : {}),
+      addedAt: nowIso(),
+    };
+
     return this.persist(
       {
         ...existing,
-        links: [...existing.links, { ...link, addedAt: nowIso() }] as Item["links"],
+        links: [...existing.links, added] as Item["links"],
         updated: nowIso(),
       },
       `Link ${key} -> ${link.target}`,

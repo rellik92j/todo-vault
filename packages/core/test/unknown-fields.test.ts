@@ -459,6 +459,31 @@ test("a link's unknown field survives adding, re-adding and removing other links
   assert.deepEqual(await nestedExtrasOn(moved), ALL_NESTED_EXTRAS);
 });
 
+test("addLink stores only the known fields when the caller's link carries an extra key", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Linked by a loose caller" });
+  const file = vault.itemPath(item.key);
+
+  // The desktop IPC handler passes the renderer's object through unchecked, so
+  // nothing upstream of core stops an extra key from arriving here.
+  const loose = { type: "url", target: "https://example.com/spec", label: "Spec", pinned: true };
+  const linked = await vault.addLink(item.key, loose);
+  assert.deepEqual(Object.keys(linked.links[0]).sort(), ["addedAt", "label", "target", "type"]);
+
+  const unlabelled = { type: "url", target: "https://example.com/other", pinned: true };
+  await vault.addLink(item.key, unlabelled);
+
+  const links = (await frontmatterOf(file)).links as Array<Record<string, unknown>>;
+  assert.deepEqual(Object.keys(links[0]).sort(), ["addedAt", "label", "target", "type"]);
+  assert.deepEqual(Object.keys(links[1]).sort(), ["addedAt", "target", "type"]);
+  assert.equal(links[0].label, "Spec");
+
+  // And a fresh reader finds nothing it would report as a newer build's field.
+  const { errors, notices } = await vault.load();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(notices, []);
+});
+
 test("re-attaching a file of the same name keeps the old entry's unknown field", async () => {
   const { vault, item, file, source } = await vaultWithNewerNestedFields();
   await vault.load();
