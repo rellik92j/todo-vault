@@ -127,7 +127,10 @@ A link is identified by `(type, target, label)`, with a missing label and an
 empty one counting as the same. One item can therefore carry several links to
 one target, under different types or under one type with different labels (an
 item both `discovered-from` and `blocked-by` the same item). Adding an exact
-repeat stores nothing, and `vault_link_item` answers `added: false`.
+repeat stores nothing, and `vault_link_item` counts it as skipped (`added: 0`
+for a single link, and `added: false` in that link's entry of `results`). A
+repeat within one `targets` batch is skipped the same way. A batch is checked
+whole before it is written: one missing `item` target and none of it is stored.
 
 Removal matches on target, and additionally on type and label when given. The
 desktop ✕ passes neither and clears every link to that target, because the

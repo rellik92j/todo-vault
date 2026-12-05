@@ -12,7 +12,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { Vault } from "../src/vault.js";
 
 /**
- * vault_link_item's `added` flag and vault_unlink_item's `label` argument,
+ * vault_link_item's counted result and targets[] form, vault_unlink_item's
+ * `label` argument and counted result, and vault_add_comment's keys[] form,
  * driven through a real stdio MCP session. Core's behaviour is tested
  * directly; these check that the tool schemas pass the arguments through and
  * that the result and the refusal reach the caller intact.
@@ -49,23 +50,28 @@ async function session(t: test.TestContext): Promise<{ client: Client; key: stri
 
 const pr = "https://github.com/acme/app/pull/7";
 
-test("vault_link_item reports added true, then false for an exact repeat", async (t) => {
+test("vault_link_item counts added 1, then 0 for an exact repeat", async (t) => {
   const { client, key } = await session(t);
   const args = { key, type: "url", target: pr, label: "PR #7" };
 
   const first = await call(client, "vault_link_item", args);
   assert.equal(first.isError, undefined, first.content[0]?.text);
-  assert.equal(first.structuredContent.added, true);
-  assert.equal(first.structuredContent.links.length, 1);
+  assert.equal(first.structuredContent.added, 1);
+  assert.equal(first.structuredContent.skipped, 0);
+  assert.equal(first.structuredContent.results[0].added, true);
+  assert.equal(first.structuredContent.linkCount, 1);
+  assert.equal(first.structuredContent.links, undefined, "the whole links list is no longer echoed");
 
   const second = await call(client, "vault_link_item", args);
   assert.equal(second.isError, undefined, second.content[0]?.text);
-  assert.equal(second.structuredContent.added, false);
-  assert.equal(second.structuredContent.links.length, 1, "the repeat stored nothing");
+  assert.equal(second.structuredContent.added, 0);
+  assert.equal(second.structuredContent.skipped, 1);
+  assert.equal(second.structuredContent.results[0].added, false);
+  assert.equal(second.structuredContent.linkCount, 1, "the repeat stored nothing");
 
   const otherLabel = await call(client, "vault_link_item", { ...args, label: "reviewed-in" });
-  assert.equal(otherLabel.structuredContent.added, true, "a new label is a new link");
-  assert.equal(otherLabel.structuredContent.links.length, 2);
+  assert.equal(otherLabel.structuredContent.added, 1, "a new label is a new link");
+  assert.equal(otherLabel.structuredContent.linkCount, 2);
 });
 
 test("vault_unlink_item with a label removes only that one of two", async (t) => {
@@ -75,10 +81,9 @@ test("vault_unlink_item with a label removes only that one of two", async (t) =>
 
   const result = await call(client, "vault_unlink_item", { key, type: "url", target: pr, label: "PR #7" });
   assert.equal(result.isError, undefined, result.content[0]?.text);
-  assert.deepEqual(
-    result.structuredContent.links.map((l: { label?: string }) => l.label),
-    ["reviewed-in"],
-  );
+  assert.equal(result.structuredContent.removed, 1);
+  assert.equal(result.structuredContent.linkCount, 1);
+  assert.equal(result.structuredContent.links, undefined);
 
   const got = await call(client, "vault_get_item", { key });
   assert.deepEqual(
@@ -101,4 +106,117 @@ test("vault_unlink_item refuses an ambiguous call and names the labels", async (
 
   const got = await call(client, "vault_get_item", { key });
   assert.equal(got.structuredContent.item.links.length, 2, "nothing was removed");
+});
+
+test("vault_link_item takes several targets, each with its own type and label", async (t) => {
+  const { client, key } = await session(t);
+  const other = await call(client, "vault_create_item", { project: "ACME", summary: "Blocker" });
+  const otherKey = other.structuredContent.created.key;
+  await call(client, "vault_link_item", { key, type: "url", target: pr, label: "PR #7" });
+
+  const result = await call(client, "vault_link_item", {
+    key,
+    targets: [
+      { type: "url", target: pr, label: "PR #7" },
+      { type: "item", target: otherKey, label: "blocked-by" },
+      { type: "file", target: "C:/shots/one.png" },
+      { type: "item", target: otherKey, label: "blocked-by" },
+    ],
+  });
+  assert.equal(result.isError, undefined, result.content[0]?.text);
+  assert.equal(result.structuredContent.added, 2);
+  assert.equal(result.structuredContent.skipped, 2);
+  assert.equal(result.structuredContent.linkCount, 3);
+  assert.deepEqual(
+    result.structuredContent.results.map((r: { added: boolean }) => r.added),
+    [false, true, true, false],
+    "one already on the item, one repeated within the call",
+  );
+  assert.equal(result.structuredContent.links, undefined);
+  assert.match(result.content[0].text, /Linked 2 of 4/);
+
+  const got = await call(client, "vault_get_item", { key });
+  assert.deepEqual(
+    got.structuredContent.item.links.map((l: { type: string; label?: string }) => [l.type, l.label]),
+    [
+      ["url", "PR #7"],
+      ["item", "blocked-by"],
+      ["file", undefined],
+    ],
+  );
+});
+
+test("vault_link_item with a missing item target adds none of the batch", async (t) => {
+  const { client, key } = await session(t);
+  const refused = await call(client, "vault_link_item", {
+    key,
+    targets: [
+      { type: "url", target: pr },
+      { type: "item", target: "ACME-99" },
+    ],
+  });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0]?.text ?? "", /ACME-99/);
+  const got = await call(client, "vault_get_item", { key });
+  assert.equal(got.structuredContent.item.links.length, 0);
+});
+
+test("vault_link_item refuses both forms at once, and neither", async (t) => {
+  const { client, key } = await session(t);
+  const both = await call(client, "vault_link_item", {
+    key,
+    type: "url",
+    target: pr,
+    targets: [{ type: "url", target: "https://example.com" }],
+  });
+  assert.equal(both.isError, true);
+  assert.match(both.content[0]?.text ?? "", /not both/);
+
+  const neither = await call(client, "vault_link_item", { key });
+  assert.equal(neither.isError, true);
+
+  const half = await call(client, "vault_link_item", { key, type: "url" });
+  assert.equal(half.isError, true);
+  assert.match(half.content[0]?.text ?? "", /both type and target/);
+
+  const got = await call(client, "vault_get_item", { key });
+  assert.equal(got.structuredContent.item.links.length, 0);
+});
+
+test("vault_add_comment with keys comments once on each item", async (t) => {
+  const { client, key } = await session(t);
+  const other = await call(client, "vault_create_item", { project: "ACME", summary: "Second" });
+  const otherKey = other.structuredContent.created.key;
+
+  const result = await call(client, "vault_add_comment", {
+    keys: [key, otherKey, key],
+    body: "Shipped in v1.2",
+    author: "tester",
+  });
+  assert.equal(result.isError, undefined, result.content[0]?.text);
+  assert.equal(result.structuredContent.commented, 2, "a repeated key is commented on once");
+  assert.deepEqual(result.structuredContent.items, [
+    { key, commentCount: 1 },
+    { key: otherKey, commentCount: 1 },
+  ]);
+
+  const single = await call(client, "vault_add_comment", { key, body: "Again" });
+  assert.deepEqual(single.structuredContent, { key, commentCount: 2 }, "the single form is unchanged");
+});
+
+test("vault_add_comment refuses key and keys together, and an unknown key in keys", async (t) => {
+  const { client, key } = await session(t);
+  const both = await call(client, "vault_add_comment", { key, keys: [key], body: "x" });
+  assert.equal(both.isError, true);
+  assert.match(both.content[0]?.text ?? "", /not both/);
+
+  const neither = await call(client, "vault_add_comment", { body: "x" });
+  assert.equal(neither.isError, true);
+
+  const unknown = await call(client, "vault_add_comment", { keys: [key, "ACME-99"], body: "x" });
+  assert.equal(unknown.isError, true);
+  assert.match(unknown.content[0]?.text ?? "", /ACME-99/);
+
+  const got = await call(client, "vault_get_item", { key });
+  assert.equal(got.structuredContent.item.comments.length, 0, "no item was commented on");
 });

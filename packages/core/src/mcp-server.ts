@@ -40,6 +40,9 @@ import path from "node:path";
 
 const VAULT_DIR = process.env.VAULT_DIR ?? process.argv[2] ?? "./vault";
 const CHARACTER_LIMIT = 24_000;
+/** Most links or keys one vault_link_item or vault_add_comment call takes. */
+const BULK_MAX = 200;
+const linkType = z.enum(["url", "file", "folder", "item", "outlook", "note"]);
 
 /**
  * The `instructions` block, built at startup rather than declared as a const.
@@ -610,18 +613,41 @@ server.registerTool(
     title: "Comment on an item",
     description: `Append a timestamped comment. Comments are the running log of what happened, distinct from the description, which is what the work is.
 
+Pass key for one item, or keys for the same comment on several items (say every item a release shipped). Use one form or the other, not both.
+
 Args:
-  - key (string, required)
+  - key (string): one item
+  - keys (string[], 1-${BULK_MAX}): several items, commented on in one commit; a key named twice gets one comment
   - body (string, required)
   - author (string, default 'me')
 
-Returns: { key, commentCount }`,
-    inputSchema: { key: itemKey, body: z.string().min(1), author: z.string().default("me") },
+Returns: { key, commentCount } for key; { commented, items: [{ key, commentCount }] } for keys
+
+All or nothing: if any key does not exist, no item is commented on and the error lists the unknown keys. A comment cannot be removed, so check the keys before a large call.`,
+    inputSchema: {
+      key: itemKey.optional(),
+      keys: z.array(itemKey).min(1).max(BULK_MAX).optional(),
+      body: z.string().min(1),
+      author: z.string().default("me"),
+    },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
-  guard(async ({ key, body, author }) => {
-    const item = await withFreshVault(() => vault.addComment(key, body, author));
-    return ok({ key: item.key, commentCount: item.comments.length }, `Comment added to ${item.key}.`);
+  guard(async ({ key, keys, body, author }) => {
+    if ((key === undefined) === (keys === undefined)) {
+      throw new VaultError("Pass key for one item or keys for several, not both and not neither.");
+    }
+    if (key !== undefined) {
+      const item = await withFreshVault(() => vault.addComment(key, body, author));
+      return ok({ key: item.key, commentCount: item.comments.length }, `Comment added to ${item.key}.`);
+    }
+    const items = await withFreshVault(() => vault.addComments(keys!, body, author));
+    return ok(
+      {
+        commented: items.length,
+        items: items.map((i) => ({ key: i.key, commentCount: i.comments.length })),
+      },
+      `Comment added to ${items.length} item${items.length === 1 ? "" : "s"}: ${items.map((i) => i.key).join(", ")}.`,
+    );
   }),
 );
 
@@ -640,33 +666,67 @@ Args:
       item    — another vault item key, creating a two-way relationship
       outlook — an Outlook deep link or message id
       note    — free text
-  - target (string, required)
+  - target (string)
   - label (string, optional)
+  - targets ([{ type, target, label? }], 1-${BULK_MAX}): several links at once, each with its own type and label, stored in one commit
 
-Returns: { key, added, links: [...] }
+Pass type and target (and label) for one link, or targets for several. Use one form or the other, not both.
 
-A link is identified by type, target and label together, so one item can carry several links to the same target under different labels (say both 'discovered-from' and 'blocked-by' the same item). Repeating a link that already exists with the same label stores nothing and returns added: false.
+Returns: { key, added, skipped, linkCount, results: [{ type, target, label?, added }] }
+  added and skipped are counts; linkCount is how many links the item now has; results has one entry per link you passed, in order, with added false for one that was already there. Call vault_get_item to see the item's whole links list.
 
-Links of type 'item' are validated against the vault and produce backlinks on the other item.`,
+A link is identified by type, target and label together, so one item can carry several links to the same target under different labels (say both 'discovered-from' and 'blocked-by' the same item). Repeating a link that already exists with the same label stores nothing and counts as skipped.
+
+Links of type 'item' are validated against the vault and produce backlinks on the other item. All or nothing: if any 'item' target does not exist, no link is added and the error lists the missing keys.`,
     inputSchema: {
       key: itemKey,
-      type: z.enum(["url", "file", "folder", "item", "outlook", "note"]),
-      target: z.string().min(1),
+      type: linkType.optional(),
+      target: z.string().min(1).optional(),
       label: z.string().max(200).optional(),
+      targets: z
+        .array(
+          z.object({
+            type: linkType,
+            target: z.string().min(1),
+            label: z.string().max(200).optional(),
+          }),
+        )
+        .min(1)
+        .max(BULK_MAX)
+        .optional(),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
-  guard(async ({ key, type, target, label }) => {
-    const { item, added } = await withFreshVault(() =>
-      vault.addLinkIfNew(key, { type, target, label }),
-    );
-    const labelled = label ? ` labelled "${label}"` : "";
-    return ok(
-      { key: item.key, added, links: item.links },
-      added
+  guard(async ({ key, type, target, label, targets }) => {
+    const single = type !== undefined || target !== undefined || label !== undefined;
+    if (single === (targets !== undefined)) {
+      throw new VaultError(
+        "Pass type and target for one link or targets for several, not both and not neither.",
+      );
+    }
+    if (single && (type === undefined || target === undefined)) {
+      throw new VaultError("A single link needs both type and target.");
+    }
+    const links = targets ?? [{ type: type!, target: target!, label }];
+    const { item, results } = await withFreshVault(() => vault.addLinks(key, links));
+    const added = results.filter((r) => r.added).length;
+    const skipped = results.length - added;
+    const describe = (r: { type: string; target: string; label?: string }) =>
+      `${r.type} ${r.target}${r.label ? ` labelled "${r.label}"` : ""}`;
+
+    let text: string;
+    if (single) {
+      const labelled = label ? ` labelled "${label}"` : "";
+      text = added
         ? `Linked ${type}${labelled} to ${item.key}.`
-        : `${item.key} already has that ${type} link${labelled}; nothing was added.`,
-    );
+        : `${item.key} already has that ${type} link${labelled}; nothing was added.`;
+    } else {
+      const already = results.filter((r) => !r.added).map(describe);
+      text =
+        `Linked ${added} of ${results.length} to ${item.key}.` +
+        (already.length ? ` ${already.length} already there: ${already.join("; ")}.` : "");
+    }
+    return ok({ key: item.key, added, skipped, linkCount: item.links.length, results }, text);
   }),
 );
 
@@ -682,7 +742,7 @@ Args:
   - target (string, required): must match the recorded target exactly
   - label (string, optional): which of several links to this target to remove; "" names the unlabelled one
 
-Returns: { key, links: [...] } — the links that remain
+Returns: { key, removed, linkCount } — how many links went, and how many the item has left. Call vault_get_item to see them.
 
 Both type and target are required because two links may share a target under different types; only the one you name is removed. One type and target can also carry several labels (say 'discovered-from' and 'blocked-by' to the same item). If more than one matches and no label is given, nothing is removed and the error lists the labels to choose from. Call vault_get_item first if you are unsure of the exact target string.
 
@@ -696,9 +756,16 @@ Removing an 'item' link removes the backlink on the other item with it. A file a
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, type, target, label }) => {
-    const item = await withFreshVault(() => vault.removeLink(key, target, type, label));
+    const { item, removed } = await withFreshVault(async () => {
+      const before = vault.getItem(key).links.length;
+      const item = await vault.removeLink(key, target, type, label);
+      return { item, removed: before - item.links.length };
+    });
     const labelled = label === undefined ? "" : label === "" ? " without a label" : ` labelled "${label}"`;
-    return ok({ key: item.key, links: item.links }, `Removed ${type} link${labelled} from ${item.key}.`);
+    return ok(
+      { key: item.key, removed, linkCount: item.links.length },
+      `Removed ${type} link${labelled} from ${item.key}.`,
+    );
   }),
 );
 
