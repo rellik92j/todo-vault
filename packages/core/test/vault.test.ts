@@ -198,6 +198,60 @@ test("filters by link target and link label, matching each item once", async () 
   assert.deepEqual(keys({ linkLabel: "nothing like this" }), [], "an unused label matches nothing");
 });
 
+/*
+ * Substring matching let "PR #1" find "PR #12", and list results carry no
+ * links to weed the extras out with, so ship mode's "Released in" comments
+ * would land on the wrong items.
+ */
+test("linkMatch exact compares the whole target or label", async () => {
+  const vault = await tmpVault();
+  const pr1 = "https://github.com/acme/app/pull/1";
+  const pr12 = "https://github.com/acme/app/pull/12";
+  const pr120 = "https://github.com/acme/app/pull/120";
+  const one = await vault.createItem({ project: "ACME", summary: "In PR 1" });
+  const twelve = await vault.createItem({ project: "ACME", summary: "In PR 12" });
+  const hundredTwenty = await vault.createItem({ project: "ACME", summary: "In PR 120" });
+  const unlabelled = await vault.createItem({ project: "ACME", summary: "Linked, no label" });
+  await vault.addLink(one.key, { type: "url", target: pr1, label: "PR #1" });
+  await vault.addLink(one.key, { type: "url", target: pr1, label: "pr #1" });
+  await vault.addLink(twelve.key, { type: "url", target: pr12, label: "PR #12" });
+  await vault.addLink(hundredTwenty.key, { type: "url", target: pr120, label: "PR #120" });
+  await vault.addLink(unlabelled.key, { type: "url", target: pr12 });
+
+  const keys = (filter: Parameters<Vault["listItems"]>[0]): string[] =>
+    vault
+      .listItems(filter)
+      .items.map((i) => i.key)
+      .sort();
+
+  // The default is still substring, so the over-match is there to be fixed.
+  assert.deepEqual(keys({ linkLabel: "PR #1" }), [one.key, twelve.key, hundredTwenty.key].sort());
+  assert.deepEqual(keys({ linkLabel: "PR #1", linkMatch: "substring" }), [one.key, twelve.key, hundredTwenty.key].sort());
+
+  assert.deepEqual(keys({ linkLabel: "PR #1", linkMatch: "exact" }), [one.key], "two matching links, one result");
+  assert.deepEqual(keys({ linkLabel: "  pr #1 ", linkMatch: "exact" }), [one.key], "trimmed, any case");
+  assert.deepEqual(keys({ linkTarget: pr12, linkMatch: "exact" }), [twelve.key, unlabelled.key].sort());
+  assert.deepEqual(keys({ linkTarget: pr12.toUpperCase(), linkMatch: "exact" }), [twelve.key, unlabelled.key].sort());
+  assert.deepEqual(keys({ linkTarget: "acme/app/pull/12", linkMatch: "exact" }), [], "part of a URL is not the URL");
+
+  // Both still have to hold on the same link, and a missing label is never an
+  // exact match for a named one.
+  assert.deepEqual(keys({ linkTarget: pr12, linkLabel: "PR #12", linkMatch: "exact" }), [twelve.key]);
+  assert.deepEqual(keys({ linkTarget: pr12, linkLabel: "PR #1", linkMatch: "exact" }), []);
+
+  // Without a link filter it has nothing to modify.
+  assert.equal(vault.listItems({ linkMatch: "exact" }).total, 4);
+});
+
+test("a blank link filter is refused, not read as no filter", async () => {
+  const vault = await tmpVault();
+  await vault.createItem({ project: "ACME", summary: "Anything" });
+  for (const filter of [{ linkTarget: "" }, { linkTarget: "   " }, { linkLabel: " " }, { linkLabel: "\t" }]) {
+    const field = Object.keys(filter)[0];
+    assert.throws(() => vault.listItems(filter), new RegExp(`${field} is blank`), JSON.stringify(filter));
+  }
+});
+
 test("filters by assignee, folding case the way the app's menu does", async () => {
   const vault = await tmpVault();
   await vault.createItem({ project: "ACME", summary: "Doing it properly", assignee: "Dan Okafor" });

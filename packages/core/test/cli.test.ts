@@ -141,6 +141,38 @@ test("--git=false keeps VAULT_GIT=1 from committing", async () => {
   assert.equal(await commitCount(dir), before);
 });
 
+test("vault list --link-match exact finds PR #1 and not PR #12", async () => {
+  const dir = await gitVault();
+  const v = await Vault.open(dir);
+  const twelve = await v.createItem({ project: "ACME", summary: "Second" });
+  await v.addLink("ACME-1", { type: "url", target: "https://github.com/acme/app/pull/1", label: "PR #1" });
+  await v.addLink(twelve.key, { type: "url", target: "https://github.com/acme/app/pull/12", label: "PR #12" });
+  const listed = async (...extra: string[]) =>
+    (JSON.parse(await vault(["list", "--json", "--link-label", "PR #1", ...extra, "--vault", dir])) as {
+      items: Array<{ key: string }>;
+    }).items
+      .map((i) => i.key)
+      .sort();
+  assert.deepEqual(await listed(), ["ACME-1", twelve.key].sort());
+  assert.deepEqual(await listed("--link-match", "exact"), ["ACME-1"]);
+});
+
+/*
+ * parseArgs reads `--link-target ""` and a trailing `--link-target` as a bare
+ * switch, which used to mean "no filter" and list the whole vault.
+ */
+test("vault list refuses a link filter flag with no value", async () => {
+  const dir = await gitVault();
+  for (const args of [
+    ["--link-target", ""],
+    ["--link-label", "   "],
+    ["--link-target"],
+    ["--link-match"],
+  ]) {
+    await assert.rejects(vault(["list", "--vault", dir, ...args]), /needs a value/, JSON.stringify(args));
+  }
+});
+
 test("vault --git git-status reports auto-commit as requested", async () => {
   const dir = await gitVault();
   const status = JSON.parse(await vault(["--git", "--json", "git-status", "--vault", dir])) as {

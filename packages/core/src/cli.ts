@@ -86,6 +86,8 @@ List options:
   --sort work|rank  work = by urgency (default), rank = manual order
   --link-target T   items with a link whose target contains T (any case)
   --link-label L    items with a link whose label contains L, e.g. "PR #12"
+  --link-match exact|substring  exact: the whole target/label must equal it,
+                    so "PR #1" stops finding "PR #12" (default: substring)
 
 Agenda scopes (default: today). Weeks run Monday to Sunday:
   today       week        nextWeek    the calendar periods around now
@@ -113,6 +115,21 @@ function itemLine(item: Item): string {
 function nextTurn(item: Item, on: string): string {
   const period = cadencePeriod(item.cadence, on);
   return period ? addDays(period.to, 1) : on;
+}
+
+/**
+ * A flag that must carry a non-blank value when it is given at all. parseArgs
+ * reads `--link-target ""` and a trailing `--link-target` as the switch
+ * `true`, which str() would turn into "not passed", so `vault list` silently
+ * listed the whole vault for a link filter built from a missing value.
+ */
+function requiredValue(flags: Args["flags"], name: string): string | undefined {
+  if (!(name in flags)) return undefined;
+  const value = flags[name];
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new VaultError(`--${name} needs a value; leave it out to list without it`);
+  }
+  return value;
 }
 
 /** A comma-separated flag as a trimmed list, or undefined when it was not passed. */
@@ -569,8 +586,9 @@ async function main(): Promise<void> {
         label: str(flags, "label"),
         parent: str(flags, "parent"),
         text: str(flags, "text"),
-        linkTarget: str(flags, "link-target"),
-        linkLabel: str(flags, "link-label"),
+        linkTarget: requiredValue(flags, "link-target"),
+        linkLabel: requiredValue(flags, "link-label"),
+        linkMatch: requiredValue(flags, "link-match") as never,
         open: flags.open === true ? true : undefined,
         sort: str(flags, "sort") as never,
         limit: Number(str(flags, "limit") ?? 100),
