@@ -42,6 +42,8 @@ Usage: vault <command> [options]
   project restore FILE              Restore a trashed project
   new --project KEY --summary "..." Create an item
   list                              List items
+  ready                             Items ready to start, in work order
+                                    (todo, unassigned, dependencies closed)
   show KEY                          Show one item with children and backlinks
   set KEY --status done             Update fields on an item
   claim KEY --agent NAME            Assign a todo item and start it, unless
@@ -80,12 +82,15 @@ Item options for new/set:
   --priority highest|high|medium|low|lowest
   --parent KEY      --category TEXT    --labels a,b,c (replaces the list)
   --add-labels a,b  --remove-labels a,b  (set only: edit the list in place)
+  --depends-on K,K  items that must close first (replaces the list)
+  --add-depends-on K,K  --remove-depends-on K,K  (set only)
   --assignee NAME   --reporter NAME    --start YYYY-MM-DD --due YYYY-MM-DD
   --cadence daily|weekly|monthly|quarterly|none
   --estimate N      --description TEXT
 
 List options:
   --sort work|rank  work = by urgency (default), rank = manual order
+  --ready           only items ready to start (what "vault ready" lists)
   --link-target T   items with a link whose target matches T (any case);
                     contains T unless --link-match exact
   --link-label L    items with a link whose label matches L, e.g. "PR #12";
@@ -166,6 +171,8 @@ function fieldPatch(flags: Args["flags"]): Record<string, unknown> {
   }
   const labels = listFlag(flags, "labels");
   if (labels) patch.labels = labels;
+  const dependsOn = listFlag(flags, "depends-on");
+  if (dependsOn) patch.dependsOn = dependsOn;
   const estimate = str(flags, "estimate");
   if (estimate !== undefined) patch.estimate = Number(estimate);
   return patch;
@@ -360,6 +367,11 @@ async function main(): Promise<void> {
           if (item.parent && !vault.hasItem(item.parent)) {
             dangling.push(`${item.key} points at missing parent ${item.parent}`);
           }
+          for (const dep of item.dependsOn) {
+            if (!vault.hasItem(dep)) {
+              dangling.push(`${item.key} depends on missing item ${dep}, so it is never ready`);
+            }
+          }
           for (const link of item.links) {
             if (link.type === "item" && !vault.hasItem(link.target)) {
               dangling.push(`${item.key} links to missing item ${link.target}`);
@@ -383,6 +395,16 @@ async function main(): Promise<void> {
         offset += page.items.length;
         // Belt-and-suspenders: stops the loop if total and the page ever disagree.
         if (offset >= page.total || !page.items.length) break;
+      }
+      // A write refuses to close a loop, but a hand edit, or two builds writing
+      // at once, can still leave one on disk, and no item in it is ever ready.
+      for (const cycle of vault.dependencyCycles()) {
+        dangling.push(`dependency cycle, so none of these is ever ready: ${cycle.join(" -> ")}`);
+      }
+      // Likewise a dependency on one's own parent: refused on write, but an
+      // older build's re-parent or a hand edit can still make one.
+      for (const { key, ancestor } of vault.dependenciesOnAncestors()) {
+        dangling.push(`${key} depends on ${ancestor}, one of its own parents, so it is never ready`);
       }
       const problems = [...errors, ...scratch.errors, ...dangling];
       if (!problems.length) {
@@ -596,6 +618,7 @@ async function main(): Promise<void> {
         linkLabel: requiredValue(flags, "link-label"),
         linkMatch: requiredValue(flags, "link-match") as never,
         open: flags.open === true ? true : undefined,
+        ready: flags.ready === true ? true : undefined,
         sort: str(flags, "sort") as never,
         limit: Number(str(flags, "limit") ?? 100),
       });
@@ -605,6 +628,24 @@ async function main(): Promise<void> {
       }
       for (const item of items) process.stdout.write(`${itemLine(item)}\n`);
       process.stdout.write(`\n${items.length} of ${total} shown\n`);
+      return;
+    }
+
+    case "ready": {
+      const { total, items } = vault.listItems({
+        project: str(flags, "project"),
+        type: str(flags, "type") as never,
+        category: str(flags, "category"),
+        label: str(flags, "label"),
+        ready: true,
+        limit: Number(str(flags, "limit") ?? 100),
+      });
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify({ total, items }, null, 2)}\n`);
+        return;
+      }
+      for (const item of items) process.stdout.write(`${itemLine(item)}\n`);
+      process.stdout.write(`\n${items.length} of ${total} ready\n`);
       return;
     }
 
@@ -633,6 +674,11 @@ async function main(): Promise<void> {
         );
       }
       if (item.labels.length) process.stdout.write(`labels    ${item.labels.join(", ")}\n`);
+      for (const { key: dep, item: blocker } of vault.dependencies(item.key)) {
+        process.stdout.write(
+          `waits on  ${dep} ${blocker ? `(${blocker.status}) ${blocker.summary}` : "(no such item: counts as unmet)"}\n`,
+        );
+      }
       if (item.sync.jiraKey) process.stdout.write(`jira      ${item.sync.jiraKey} (${item.sync.state})\n`);
       if (item.description) process.stdout.write(`\n${item.description}\n`);
 
@@ -667,6 +713,10 @@ async function main(): Promise<void> {
       if (addLabels) patch.addLabels = addLabels;
       const removeLabels = listFlag(flags, "remove-labels");
       if (removeLabels) patch.removeLabels = removeLabels;
+      const addDependsOn = listFlag(flags, "add-depends-on");
+      if (addDependsOn) patch.addDependsOn = addDependsOn;
+      const removeDependsOn = listFlag(flags, "remove-depends-on");
+      if (removeDependsOn) patch.removeDependsOn = removeDependsOn;
       const item = await vault.updateItem(_[1], patch);
       process.stdout.write(`${item.key} updated -> ${item.status}\n`);
       return;

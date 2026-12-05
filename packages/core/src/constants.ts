@@ -64,6 +64,13 @@ export type AgendaScope = (typeof AGENDA_SCOPES)[number];
 export const DONE_STATUSES: readonly Status[] = ["done", "disregard"];
 
 /**
+ * The one reserved label. An item carrying it is never ready to start
+ * (Vault.isReady): it names a goal whose work lives in other items, like an
+ * epic, but is a task or story so it can sit under one.
+ */
+export const UMBRELLA_LABEL = "umbrella";
+
+/**
  * Allowed status transitions. Kept deliberately permissive except that
  * nothing jumps straight from todo to done without passing through work,
  * which is what makes the daily/weekly rollups meaningful.
@@ -113,6 +120,7 @@ export const FRONTMATTER_ORDER: readonly string[] = [
   "cadence",
   "completions",
   "rank",
+  "dependsOn",
   "links",
   "attachments",
   "comments",

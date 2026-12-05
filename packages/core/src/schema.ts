@@ -37,6 +37,25 @@ export const itemKey = z
   .string()
   .regex(ITEM_KEY_RE, "Item keys look like ACME-42");
 
+/**
+ * Reads a hand-editable list of item keys without ever rejecting the file:
+ * an empty value (null) is no keys, a single string is a list of one, and a
+ * number is kept as its text. Anything else in the list is dropped, and a
+ * value of any other shape reads as no keys. The keys themselves are not
+ * checked here; that happens on write (checkDependsOn), and a string naming
+ * no item counts as unmet and is reported by doctor.
+ */
+function lenientKeyList(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  const asText = (v: unknown) =>
+    typeof v === "string" ? v : typeof v === "number" ? String(v) : undefined;
+  if (Array.isArray(value)) {
+    return value.map(asText).filter((v): v is string => v !== undefined);
+  }
+  const single = asText(value);
+  return single === undefined ? [] : [single];
+}
+
 /*
  * Each nested block is declared as a `...Shape`, which is its field list and
  * gives the exported types, and a passthrough `...Schema`, which is what a file
@@ -180,6 +199,11 @@ const ItemFrontmatterShape = z
       .optional()
       .describe(
         "Manual sort position within the project. Sparse by design — gaps of ~1000 — so a drag rewrites one file. Local only.",
+      ),
+    dependsOn: z
+      .preprocess(lenientKeyList, z.array(z.string()).default([]))
+      .describe(
+        "Keys of items that must be done or disregarded before this one is ready to start. Checked on write (each key exists, no cycle, not the item itself or one of its ancestors); tolerated on read, where a key naming no item counts as unmet. Local only.",
       ),
     links: z.array(LinkShape).default([]),
     attachments: z.array(AttachmentShape).default([]),
@@ -388,6 +412,7 @@ export const CreateItemInput = z
     dueDate: isoDate.optional(),
     estimate: z.number().nonnegative().optional(),
     cadence: z.enum(CADENCES).optional(),
+    dependsOn: z.array(itemKey).optional(),
     // Strict, unlike a link read from disk. A caller is not a newer build with
     // a field to carry, so an unknown key here is a mistake to report.
     links: z.array(LinkShape.strict()).optional(),
@@ -414,12 +439,29 @@ export const UpdateItemInput = z
     dueDate: isoDate.nullable().optional(),
     estimate: z.number().nonnegative().nullable().optional(),
     cadence: z.enum(CADENCES).optional(),
+    /** Replaces the whole list; [] clears it. See DependsOnEdits for add/remove. */
+    dependsOn: z.array(itemKey).optional(),
     /** Normally set via Vault.moveItem, which keeps the gaps sane. Null clears it. */
     rank: z.number().int().nonnegative().nullable().optional(),
   })
   .strict();
 
 export type UpdateItemInput = z.infer<typeof UpdateItemInput>;
+
+/**
+ * Dependency edits `Vault.updateItem` accepts beside an UpdateItemInput patch,
+ * resolved against the item as last loaded, exactly as LabelEdits are. They
+ * exist for the same reason: two planners each adding a dependency to one item
+ * must not overwrite each other's list.
+ */
+export const DependsOnEdits = z
+  .object({
+    addDependsOn: z.array(itemKey).optional(),
+    removeDependsOn: z.array(itemKey).optional(),
+  })
+  .strict();
+
+export type DependsOnEdits = z.infer<typeof DependsOnEdits>;
 
 /**
  * Label edits `Vault.updateItem` accepts beside an UpdateItemInput patch:
@@ -497,6 +539,12 @@ export const ItemFilter = z
       .optional()
       .describe("Items whose startDate is on or after this date. An item with no startDate never matches."),
     open: z.boolean().optional().describe("true = exclude done items"),
+    ready: z
+      .boolean()
+      .optional()
+      .describe(
+        "true = only items ready to start (Vault.isReady): todo, unassigned, every dependsOn item done or disregarded, and not an umbrella, a recurring item, or one whose startDate is still ahead. false or absent = no filter.",
+      ),
     text: z
       .string()
       .optional()

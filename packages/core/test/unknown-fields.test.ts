@@ -561,6 +561,26 @@ test("a link passed to createItem is still checked strictly", async () => {
   );
 });
 
+test("dependsOn survives a save by a build whose field list predates it (TV-4)", async () => {
+  // An older build's serializer is this one with dependsOn missing from the
+  // order list, and its schema keeps the key through passthrough. Checked by
+  // hand against the fdc3afd build as well: update, transition, comment, link
+  // and label edits all wrote dependsOn back unchanged.
+  const vault = await tmpVault();
+  const a = await vault.createItem({ project: "ACME", summary: "A" });
+  const b = await vault.createItem({ project: "ACME", summary: "B", dependsOn: [a.key] });
+  const { data, body } = parseFrontmatter(await fs.readFile(vault.itemPath(b.key), "utf8"));
+  const olderOrder = FRONTMATTER_ORDER.filter((k) => k !== "dependsOn");
+  const resaved = serializeFrontmatter({ ...data, priority: "high" }, body, olderOrder);
+  await fs.writeFile(vault.itemPath(b.key), resaved, "utf8");
+
+  const { errors } = await vault.load();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(vault.getItem(b.key).dependsOn, [a.key]);
+  assert.equal(vault.getItem(b.key).priority, "high");
+  assert.equal(vault.isReady(vault.getItem(b.key)), false);
+});
+
 test("the item serializer keeps fields it does not know, after the known ones", () => {
   const text = serializeFrontmatter(
     { key: "ACME-1", summary: "x", claimedBy: "core-worker@x" },

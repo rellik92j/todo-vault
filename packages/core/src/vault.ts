@@ -10,6 +10,7 @@ import {
   BulkUpdateInput,
   CADENCES,
   CreateItemInput,
+  DependsOnEdits,
   DONE_STATUSES,
   FRONTMATTER_ORDER,
   ITEM_KEY_RE,
@@ -24,6 +25,7 @@ import {
   SCRATCH_ID_RE,
   ScratchFrontmatterSchema,
   TRANSITIONS,
+  UMBRELLA_LABEL,
   UpdateItemInput,
   UpdateProjectInput,
   unknownFrontmatterKeys,
@@ -199,6 +201,13 @@ export interface RemoveScratchResult {
 
 /** Longer than any sane note, short enough that a runaway paste is refused. */
 export const SCRATCH_MAX_CHARS = 100_000;
+
+/** What Vault.isReady needs beyond the item, built once per listing. */
+interface ReadinessContext {
+  today: string;
+  /** Keys of items that have at least one child still open. */
+  openParents: Set<string>;
+}
 
 export interface GitStatus {
   /** Whether auto-commit was requested when the vault was opened. */
@@ -510,11 +519,15 @@ export class Vault {
       filter.linkMatch === "exact"
         ? (value: string, needle: string) => value.trim().toLowerCase() === needle
         : (value: string, needle: string) => value.toLowerCase().includes(needle);
+    // Built once for the whole list: the open-children rule would otherwise
+    // scan every item once per candidate.
+    const readiness = filter.ready ? this.readinessContext() : undefined;
 
     const matched = [...this.items.values()].filter((item) => {
       if (filter.project && item.project !== filter.project) return false;
       if (filter.type && item.type !== filter.type) return false;
       if (statuses && !statuses.has(item.status)) return false;
+      if (readiness && !this.readyGiven(item, readiness)) return false;
       if (filter.priority && item.priority !== filter.priority) return false;
       if (filter.cadence && item.cadence !== filter.cadence) return false;
       if (filter.category && item.category !== filter.category) return false;
@@ -566,12 +579,76 @@ export class Vault {
     return [...this.items.values()].filter((i) => i.parent === key).sort(sortByWorkOrder);
   }
 
-  /** Items that link to this one, so the UI can show backlinks. */
+  /**
+   * Items that link to this one, or name it in `dependsOn`, so the UI can
+   * show backlinks. Each item appears once, whichever way it refers here.
+   */
   backlinks(key: string): Item[] {
     this.assertLoaded();
     return [...this.items.values()].filter(
-      (i) => i.key !== key && i.links.some((l) => l.type === "item" && l.target === key),
+      (i) =>
+        i.key !== key &&
+        (i.dependsOn.includes(key) || i.links.some((l) => l.type === "item" && l.target === key)),
     );
+  }
+
+  /** Items whose `dependsOn` names this one: what is waiting on it. */
+  dependents(key: string): Item[] {
+    this.assertLoaded();
+    return [...this.items.values()]
+      .filter((i) => i.key !== key && i.dependsOn.includes(key))
+      .sort(sortByWorkOrder);
+  }
+
+  /**
+   * This item's `dependsOn` keys, each resolved to the item it names, or to
+   * `undefined` for a key that names no item (an older build's re-key, a hand
+   * edit, a trashed item). In the order the list holds them.
+   */
+  dependencies(key: string): Array<{ key: string; item: Item | undefined }> {
+    const item = this.getItem(key);
+    return item.dependsOn.map((dep) => ({ key: dep, item: this.items.get(dep) }));
+  }
+
+  /**
+   * Whether an item is ready to start: what `vault_ready` and `vault ready`
+   * list. All of these must hold:
+   *
+   * - it is `todo` and nobody is assigned;
+   * - every `dependsOn` key names an item that is `done` or `disregard`. A key
+   *   naming no item counts as unmet, never as met: an item whose blocker was
+   *   lost should stay out of the ready set until someone looks;
+   * - it is not an umbrella: not an epic, not an item with open children (the
+   *   work is in the children), and not labelled `umbrella` (for a task that
+   *   is one in practice, which neither structural rule catches);
+   * - it is not recurring, since a cadence item is ticked off, not claimed;
+   * - its `startDate`, if any, is not after `today`.
+   */
+  isReady(item: Item, today: string = todayIso()): boolean {
+    this.assertLoaded();
+    return this.readyGiven(item, this.readinessContext(today));
+  }
+
+  private readinessContext(today: string = todayIso()): ReadinessContext {
+    const openParents = new Set<string>();
+    for (const i of this.items.values()) {
+      if (i.parent && !DONE_STATUSES.includes(i.status)) openParents.add(i.parent);
+    }
+    return { today, openParents };
+  }
+
+  private readyGiven(item: Item, ctx: ReadinessContext): boolean {
+    if (item.status !== "todo") return false;
+    if (item.assignee?.trim()) return false;
+    if (item.type === "epic") return false;
+    if (item.labels.includes(UMBRELLA_LABEL)) return false;
+    if (ctx.openParents.has(item.key)) return false;
+    if (item.cadence !== "none") return false;
+    if (item.startDate && item.startDate > ctx.today) return false;
+    return item.dependsOn.every((dep) => {
+      const blocker = this.items.get(dep);
+      return blocker !== undefined && DONE_STATUSES.includes(blocker.status);
+    });
   }
 
   agenda(scope: AgendaScope, reference = todayIso()): AgendaSection[] {
@@ -764,6 +841,7 @@ export class Vault {
       );
     }
     if (input.parent) this.assertParentValid(input.type, input.parent);
+    const dependsOn = this.checkDependsOn(undefined, input.parent, input.dependsOn ?? [], [], false);
 
     const now = nowIso();
 
@@ -792,6 +870,7 @@ export class Vault {
       dueDate: input.dueDate,
       estimate: input.estimate,
       cadence: input.cadence ?? "none",
+      dependsOn,
       links: (input.links ?? []).map((l) => ({ ...l, addedAt: l.addedAt ?? now })),
       attachments: [],
       comments: [],
@@ -809,6 +888,11 @@ export class Vault {
     let above = 0;
     for (let attempt = 1; ; attempt++) {
       const key = await this.allocateKey(input.project, above);
+      // Only now is there a key to close a cycle on. An existing item can
+      // already name this key, left dangling by a hand edit or a re-key. A
+      // refusal here has advanced the counter, so it burns this one key; it
+      // takes a dangling dependency on the very next key to get here at all.
+      this.assertNoDependencyCycle(key, dependsOn);
       const frontmatter = ItemFrontmatterSchema.parse({ ...draft, key });
       try {
         return await this.writeAndIndex(
@@ -848,6 +932,23 @@ export class Vault {
     const nextType = patch.type ?? existing.type;
     const nextParent = patch.parent === undefined ? existing.parent : patch.parent ?? undefined;
     if (nextParent) this.assertParentValid(nextType, nextParent, key);
+    // A new parent is checked against the dependencies already held as well,
+    // since re-parenting under an item this one waits on is the same deadlock
+    // as adding that dependency.
+    const parentChanged = nextParent !== existing.parent;
+    const dependsOn =
+      patch.dependsOn !== undefined || parentChanged
+        ? this.checkDependsOn(
+            key,
+            nextParent,
+            patch.dependsOn ?? existing.dependsOn,
+            existing.dependsOn,
+            parentChanged,
+          )
+        : undefined;
+    // Moving this item also gives everything beneath it new ancestors, and a
+    // descendant already waiting on one of them would never become ready.
+    if (parentChanged) this.assertNoDescendantWaitsOnAncestor(key, nextParent);
 
     const merged: Record<string, unknown> = { ...existing };
     for (const [field, value] of Object.entries(patch)) {
@@ -855,6 +956,7 @@ export class Vault {
       if (field === "description") continue;
       merged[field] = value === null ? undefined : value;
     }
+    if (patch.dependsOn !== undefined) merged.dependsOn = dependsOn;
     // Picking work up dates it. This sits here rather than in transition()
     // because vault_update_item and `vault set --status` both patch status
     // directly, and a rule one level up would silently skip them.
@@ -884,7 +986,41 @@ export class Vault {
   async updateItem(key: string, rawPatch: unknown): Promise<Item> {
     // Drift is recomputed in persist(), not here: addLink and removeLink never
     // come through this method, and a rule at this level silently skipped them.
-    return this.persist(this.mergeUpdate(key, this.applyLabelEdits(key, rawPatch)), `Update ${key}`);
+    const patch = this.applyDependsOnEdits(key, this.applyLabelEdits(key, rawPatch));
+    return this.persist(this.mergeUpdate(key, patch), `Update ${key}`);
+  }
+
+  /**
+   * Turns `addDependsOn`/`removeDependsOn` (see DependsOnEdits) into the
+   * plain `dependsOn` list mergeUpdate expects, by the same rules as
+   * applyLabelEdits: resolved against the item as last loaded, a no-op add or
+   * remove is silent, and a key in both lists, or either list beside
+   * `dependsOn`, is refused. mergeUpdate then checks what was added.
+   */
+  private applyDependsOnEdits(key: string, rawPatch: unknown): unknown {
+    if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) return rawPatch;
+    const { addDependsOn, removeDependsOn, ...rest } = rawPatch as Record<string, unknown>;
+    if (addDependsOn === undefined && removeDependsOn === undefined) return rawPatch;
+
+    const edits = DependsOnEdits.parse({ addDependsOn, removeDependsOn });
+    if (rest.dependsOn !== undefined) {
+      throw new VaultError(
+        "Pass either dependsOn (replaces the whole list) or addDependsOn/removeDependsOn (edits it), not both.",
+      );
+    }
+    const both = (edits.addDependsOn ?? []).filter((k) => edits.removeDependsOn?.includes(k));
+    if (both.length) {
+      throw new VaultError(
+        `${[...new Set(both)].join(", ")} is in both addDependsOn and removeDependsOn.`,
+      );
+    }
+
+    const remove = new Set(edits.removeDependsOn ?? []);
+    const dependsOn = this.getItem(key).dependsOn.filter((dep) => !remove.has(dep));
+    for (const dep of edits.addDependsOn ?? []) {
+      if (!dependsOn.includes(dep)) dependsOn.push(dep);
+    }
+    return { ...rest, dependsOn };
   }
 
   /**
@@ -2171,6 +2307,14 @@ export class Vault {
         throw new VaultError(`${opts.parent} is inside the subtree being moved`);
       }
       this.assertParentValid(item.type, opts.parent, key);
+      const newAncestors = new Set(this.ancestorChain(opts.parent));
+      const waitsOnParent = item.dependsOn.find((d) => newAncestors.has(d));
+      if (waitsOnParent) {
+        throw new VaultError(
+          `${key} cannot go under ${opts.parent}: it depends on ${waitsOnParent}, which would become one of its parents and cannot close until it does`,
+        );
+      }
+      this.assertNoDescendantWaitsOnAncestor(key, opts.parent);
       finalParent = opts.parent;
     } else if (leavingParent) {
       if (item.type === "subtask") {
@@ -2353,8 +2497,9 @@ export class Vault {
    *
    * Shared by renameProject and moveItemsToProject, which both have to fix the
    * same five things: the item's own key and project, its filename, its
-   * attachment folder plus the paths recorded inside it, and every `parent` and
-   * item-link elsewhere in the vault that pointed at the old key.
+   * attachment folder plus the paths recorded inside it, and every `parent`,
+   * item-link and `dependsOn` key elsewhere in the vault that pointed at the
+   * old key.
    *
    * `overrides` are keyed by the OLD key and applied as the item is rewritten —
    * needed because some changes cannot be made before or after. Clearing a
@@ -2398,9 +2543,20 @@ export class Vault {
           }))
         : item.attachments;
 
+      const dependsOn = item.dependsOn.map((dep) => mapping.get(dep) ?? dep);
+
       const override = overrides.get(item.key);
       const linksChanged = links.some((l, i) => l.target !== item.links[i].target);
-      if (!keyChanged && !linksChanged && mappedParent === item.parent && !override) continue;
+      const depsChanged = dependsOn.some((dep, i) => dep !== item.dependsOn[i]);
+      if (
+        !keyChanged &&
+        !linksChanged &&
+        !depsChanged &&
+        mappedParent === item.parent &&
+        !override
+      ) {
+        continue;
+      }
 
       if (keyChanged) {
         arriving.add(newKey);
@@ -2416,6 +2572,7 @@ export class Vault {
         key: newKey,
         project: newKey.split("-")[0],
         parent: mappedParent,
+        dependsOn,
         links,
         attachments,
         ...override,
@@ -2762,6 +2919,172 @@ export class Vault {
       seen.add(cursor);
       cursor = this.items.get(cursor)?.parent;
     }
+  }
+
+  /**
+   * Checks a `dependsOn` list about to be written and returns it with
+   * duplicates folded. `selfKey` is undefined for an item not created yet,
+   * whose cycle check waits for its key (assertNoDependencyCycle).
+   *
+   * Only keys not already in `previous` are checked for existence and
+   * cycles, so a key an older build left dangling does not block every later
+   * edit of the list; doctor reports it instead. When `checkAllAncestors` is
+   * set (the parent is changing), every key is checked against the new
+   * ancestors, not just the added ones.
+   *
+   * Refused, so nothing is written:
+   * - a key naming no item in the vault (any project: SA can wait on TV);
+   * - the item's own key;
+   * - one of its ancestors. The ancestor cannot close until this item does,
+   *   so this item could never become ready;
+   * - a key whose own dependencies lead back here. The error names the path.
+   */
+  private checkDependsOn(
+    selfKey: string | undefined,
+    parent: string | undefined,
+    next: readonly string[],
+    previous: readonly string[],
+    checkAllAncestors: boolean,
+  ): string[] {
+    const deps = [...new Set(next)];
+    const added = deps.filter((dep) => !previous.includes(dep));
+    for (const dep of added) {
+      if (dep === selfKey) throw new VaultError(`${dep} cannot depend on itself`);
+      if (!this.items.has(dep)) {
+        throw new VaultError(`Cannot depend on ${dep}: no item with that key in this vault`);
+      }
+    }
+
+    const ancestors = new Set<string>();
+    for (let cursor = parent; cursor && !ancestors.has(cursor); ) {
+      ancestors.add(cursor);
+      cursor = this.items.get(cursor)?.parent;
+    }
+    for (const dep of checkAllAncestors ? deps : added) {
+      if (ancestors.has(dep)) {
+        throw new VaultError(
+          `${selfKey ?? "This item"} cannot depend on ${dep}: ${dep} is one of its parents, which cannot close until it does`,
+        );
+      }
+    }
+
+    if (selfKey) this.assertNoDependencyCycle(selfKey, added);
+    return deps;
+  }
+
+  /** The chain of parents above `parent`, `parent` itself included. */
+  private ancestorChain(parent: string | undefined): string[] {
+    const chain: string[] = [];
+    for (let cursor = parent; cursor && !chain.includes(cursor); ) {
+      chain.push(cursor);
+      cursor = this.items.get(cursor)?.parent;
+    }
+    return chain;
+  }
+
+  /**
+   * Refuses putting `key` under `newParent` when an item beneath `key` waits
+   * on one of the ancestors the move gives it: that ancestor cannot close
+   * until the descendant does, so the descendant could never become ready.
+   * `key`'s own list is checked by checkDependsOn; this covers its subtree,
+   * whose parents do not change but whose ancestors do.
+   */
+  private assertNoDescendantWaitsOnAncestor(key: string, newParent: string | undefined): void {
+    const ancestors = new Set(this.ancestorChain(newParent));
+    if (!ancestors.size) return;
+    for (const below of this.descendants(key)) {
+      const dep = below.dependsOn.find((d) => ancestors.has(d));
+      if (dep) {
+        throw new VaultError(
+          `Cannot put ${key} under ${newParent}: ${below.key}, beneath ${key}, depends on ${dep}, which would become one of its parents and cannot close until it does`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Items that depend on one of their own ancestors, which can never close
+   * first, so the item is never ready. A write refuses this, but a hand edit
+   * or an older build's re-parent can leave one on disk. For `vault doctor`.
+   */
+  dependenciesOnAncestors(): { key: string; ancestor: string }[] {
+    this.assertLoaded();
+    const found: { key: string; ancestor: string }[] = [];
+    for (const item of this.items.values()) {
+      const ancestors = new Set(this.ancestorChain(item.parent));
+      for (const dep of item.dependsOn) {
+        if (ancestors.has(dep)) found.push({ key: item.key, ancestor: dep });
+      }
+    }
+    return found.sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }));
+  }
+
+  /**
+   * Refuses when any of `added` already leads back to `selfKey` through the
+   * `dependsOn` lists on disk, naming the loop, e.g. "TV-5 -> TV-4 -> TV-5".
+   * Walking from the added keys is enough: a loop through `selfKey` has to
+   * leave it by one of its own dependencies, and the ones it already had did
+   * not lead back (or that loop is already on disk, for doctor to report).
+   */
+  private assertNoDependencyCycle(selfKey: string, added: readonly string[]): void {
+    for (const dep of added) {
+      const loop = this.dependencyPath(dep, selfKey);
+      if (loop) {
+        throw new VaultError(
+          `${selfKey} cannot depend on ${dep}: that would make a cycle, ${[selfKey, ...loop].join(" -> ")}`,
+        );
+      }
+    }
+  }
+
+  /**
+   * A path of `dependsOn` steps from `from` to `to`, both ends included, or
+   * undefined when there is none. Iterative, so a long chain cannot overflow
+   * the stack, and each key is visited once, so a loop already on disk ends
+   * the walk rather than hanging it.
+   */
+  private dependencyPath(from: string, to: string): string[] | undefined {
+    const cameFrom = new Map<string, string | undefined>([[from, undefined]]);
+    const queue = [from];
+    while (queue.length) {
+      const key = queue.shift() as string;
+      if (key === to) {
+        const route: string[] = [];
+        for (let k: string | undefined = key; k !== undefined; k = cameFrom.get(k)) route.unshift(k);
+        return route;
+      }
+      for (const next of this.items.get(key)?.dependsOn ?? []) {
+        if (cameFrom.has(next)) continue;
+        cameFrom.set(next, key);
+        queue.push(next);
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Dependency loops already on disk, each as a path that starts and ends on
+   * the same key. A write never makes one (checkDependsOn), but a hand edit,
+   * or two builds writing at once, can. For `vault doctor`. Each loop is
+   * reported once, from its smallest key.
+   */
+  dependencyCycles(): string[][] {
+    this.assertLoaded();
+    const cycles: string[][] = [];
+    const reported = new Set<string>();
+    const keys = [...this.items.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    for (const key of keys) {
+      if (reported.has(key)) continue;
+      for (const dep of this.items.get(key)?.dependsOn ?? []) {
+        const loop = this.dependencyPath(dep, key);
+        if (!loop) continue;
+        const cycle = [key, ...loop];
+        cycles.push(cycle);
+        for (const k of cycle) reported.add(k);
+        break;
+      }
+    }
+    return cycles;
   }
 
   private assertTransitionAllowed(from: Status, to: Status): void {
