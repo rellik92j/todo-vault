@@ -108,6 +108,58 @@ function summarize(item: Item): Record<string, unknown> {
   };
 }
 
+/**
+ * What a write tool echoes back. The caller just sent the rest, so echoing the
+ * whole item (every comment body included) only spends its context; anything
+ * more is one vault_get_item away. assignee is null rather than absent, so a
+ * claim can be checked from the response alone.
+ */
+function brief(item: Item): { key: string; status: string; assignee: string | null; labels: string[] } {
+  return { key: item.key, status: item.status, assignee: item.assignee ?? null, labels: item.labels };
+}
+
+/** The fields vault_update_item can set, in the order they are reported. */
+const UPDATABLE_FIELDS = [
+  "summary",
+  "description",
+  "status",
+  "priority",
+  "parent",
+  "category",
+  "assignee",
+  "reporter",
+  "labels",
+  "startDate",
+  "dueDate",
+  "cadence",
+  "estimate",
+] as const;
+
+/**
+ * Names of the fields that differ between two versions of an item. Diffed
+ * rather than read off the patch, so a no-op reports nothing and a startDate
+ * the server stamped is reported even though the caller never passed it.
+ */
+function changedFields(before: Item, after: Item): string[] {
+  return UPDATABLE_FIELDS.filter(
+    (f) => JSON.stringify(before[f] ?? null) !== JSON.stringify(after[f] ?? null),
+  );
+}
+
+/**
+ * brief() plus the two things a create decides rather than echoes: the type
+ * (task when none was passed) and a startDate stamped by starting in_progress.
+ */
+function createdBrief(item: Item): Record<string, unknown> {
+  const { key, ...rest } = brief(item);
+  return {
+    key,
+    type: item.type,
+    ...rest,
+    ...(item.startDate ? { startDate: item.startDate } : {}),
+  };
+}
+
 function detail(item: Item): Record<string, unknown> {
   return {
     ...summarize(item),
@@ -448,7 +500,7 @@ Args:
   - cadence (${CADENCES.join("|")}, default 'none'): marks this as a recurring daily/weekly/monthly item
   - estimate (number, optional)
 
-Returns: { created: { key, ... } }
+Returns: { created: { key, type, status, assignee, labels, startDate? } } — assignee is null when unset, and startDate appears only when the item has one. The fields you passed are not echoed; for the full item, call vault_get_item.
 
 Hierarchy rules: epics take no parent; stories, tasks, and bugs may only be parented to an epic; subtasks must have a parent that is a story, task, or bug.
 
@@ -458,7 +510,7 @@ Error handling: returns a message naming the valid options if the project does n
   },
   guard(async (args) => {
     const item = await withFreshVault(() => vault.createItem(args));
-    return ok({ created: detail(item) }, `Created ${item.key}.`);
+    return ok({ created: createdBrief(item) }, `Created ${item.key}.`);
   }),
 );
 
@@ -481,7 +533,7 @@ Args:
   - startDate / dueDate (YYYY-MM-DD or null, optional)
   - cadence, estimate (optional)
 
-Returns: { updated: { key, ... } }
+Returns: { updated: { key, status, assignee, labels, changed: [field names] } } — assignee is null when unset. changed names the fields that differ from before the call, so it is [] for a patch that changed nothing, and it includes startDate when moving to in_progress stamped one. Values are not echoed; for the full item, call vault_get_item.
 
 To add or remove a label, use addLabels/removeLabels rather than reading the list and passing labels back: they apply to the item as the server last loaded it (it reloads just before the call), so a label someone else added since your read survives. A write landing during the call is still last-write-wins. Passing labels together with addLabels or removeLabels is refused, and so is a label named in both addLabels and removeLabels.
 
@@ -511,8 +563,16 @@ Setting status to 'in_progress' also sets startDate to today when the item has n
   guard(async ({ key, ...patch }) => {
     // addLabels/removeLabels resolve inside updateItem, after the reload, so
     // they apply to what is on disk now rather than what this process last saw.
-    const item = await withFreshVault(() => vault.updateItem(key, patch));
-    return ok({ updated: detail(item) }, `Updated ${item.key}.`);
+    const { before, item } = await withFreshVault(async () => {
+      // Taken after the reload, so it is the state updateItem works from.
+      const before = structuredClone(vault.getItem(key));
+      return { before, item: await vault.updateItem(key, patch) };
+    });
+    const changed = changedFields(before, item);
+    return ok(
+      { updated: { ...brief(item), changed } },
+      `Updated ${item.key}: ${changed.length ? changed.join(", ") : "nothing changed"}.`,
+    );
   }),
 );
 
@@ -1056,13 +1116,14 @@ Fails when the key has since been reissued, or when the item's parent is itself 
 Args:
   - file (string, required)
 
-Returns: { restored: { key, summary, ... } }`,
+Returns: { restored: { key, summary, status, assignee, labels } } — assignee is null when unset. For the full item, call vault_get_item.`,
     inputSchema: { file: z.string().min(1) },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ file }) => {
     const item = await withFreshVault(() => vault.restoreItem(file));
-    return ok({ restored: detail(item) }, `Restored ${item.key}: ${item.summary}`);
+    const { key, ...rest } = brief(item);
+    return ok({ restored: { key, summary: item.summary, ...rest } }, `Restored ${item.key}: ${item.summary}`);
   }),
 );
 
@@ -1225,7 +1286,7 @@ Args:
   - keep (boolean, default false): create the item but leave the note on the pad, for "one thought, two items"
   - every argument vault_create_item takes: project and summary required, and the same hierarchy rules for parent
 
-Returns: { created: { key, ... } }
+Returns: { created: { key, type, status, assignee, labels, startDate? } }, the same shape as vault_create_item. For the full item, call vault_get_item.
 
 Errors: a create that fails validation changes nothing. An error beginning "Created <KEY>, but the note stayed on the scratch pad" means the item WAS created — do not retry; remove the note with vault_scratch_remove instead.
 
@@ -1236,7 +1297,7 @@ Use when: "turn my scratch notes into tickets", "make that note a task on ACME".
   guard(async ({ id, keep, ...input }) => {
     const item = await withFreshVault(() => vault.promoteScratch(id, input, { keep }));
     return ok(
-      { created: detail(item) },
+      { created: createdBrief(item) },
       `Created ${item.key}${keep ? "; the note is still on the scratch pad." : " and took the note off the scratch pad."}`,
     );
   }),
