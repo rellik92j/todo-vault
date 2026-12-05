@@ -628,7 +628,9 @@ Args:
   - target (string, required)
   - label (string, optional)
 
-Returns: { key, links: [...] }
+Returns: { key, added, links: [...] }
+
+A link is identified by type, target and label together, so one item can carry several links to the same target under different labels (say both 'discovered-from' and 'blocked-by' the same item). Repeating a link that already exists with the same label stores nothing and returns added: false.
 
 Links of type 'item' are validated against the vault and produce backlinks on the other item.`,
     inputSchema: {
@@ -640,8 +642,16 @@ Links of type 'item' are validated against the vault and produce backlinks on th
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, type, target, label }) => {
-    const item = await withFreshVault(() => vault.addLink(key, { type, target, label }));
-    return ok({ key: item.key, links: item.links }, `Linked ${type} to ${item.key}.`);
+    const { item, added } = await withFreshVault(() =>
+      vault.addLinkIfNew(key, { type, target, label }),
+    );
+    const labelled = label ? ` labelled "${label}"` : "";
+    return ok(
+      { key: item.key, added, links: item.links },
+      added
+        ? `Linked ${type}${labelled} to ${item.key}.`
+        : `${item.key} already has that ${type} link${labelled}; nothing was added.`,
+    );
   }),
 );
 
@@ -655,22 +665,25 @@ Args:
   - key (string, required)
   - type ('url'|'file'|'folder'|'item'|'outlook'|'note', required): which link to remove
   - target (string, required): must match the recorded target exactly
+  - label (string, optional): which of several links to this target to remove; "" names the unlabelled one
 
 Returns: { key, links: [...] } — the links that remain
 
-Both type and target are required because two links may share a target under different types; only the one you name is removed. Call vault_get_item first if you are unsure of the exact target string.
+Both type and target are required because two links may share a target under different types; only the one you name is removed. One type and target can also carry several labels (say 'discovered-from' and 'blocked-by' to the same item). If more than one matches and no label is given, nothing is removed and the error lists the labels to choose from. Call vault_get_item first if you are unsure of the exact target string.
 
 Removing an 'item' link removes the backlink on the other item with it. A file attached with copy: false is recorded as a 'file' link and can be removed this way; a copied attachment cannot be removed at all.`,
     inputSchema: {
       key: itemKey,
       type: z.enum(["url", "file", "folder", "item", "outlook", "note"]),
       target: z.string().min(1),
+      label: z.string().max(200).optional(),
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
-  guard(async ({ key, type, target }) => {
-    const item = await withFreshVault(() => vault.removeLink(key, target, type));
-    return ok({ key: item.key, links: item.links }, `Removed ${type} link from ${item.key}.`);
+  guard(async ({ key, type, target, label }) => {
+    const item = await withFreshVault(() => vault.removeLink(key, target, type, label));
+    const labelled = label === undefined ? "" : label === "" ? " without a label" : ` labelled "${label}"`;
+    return ok({ key: item.key, links: item.links }, `Removed ${type} link${labelled} from ${item.key}.`);
   }),
 );
 

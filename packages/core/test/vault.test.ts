@@ -1368,8 +1368,8 @@ test("removing a link without a type takes every link to that target", async () 
 });
 
 test("removing a link with a type leaves the same target under another type", async () => {
-  // addLink dedupes on (type, target), so two links may legitimately share a
-  // target. An agent undoing its own last write must not take the other one out.
+  // Two links may legitimately share a target under different types. An agent
+  // undoing its own last write must not take the other one out.
   const vault = await tmpVault();
   const item = await vault.createItem({ project: "ACME", summary: "Original" });
   await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
@@ -1387,6 +1387,147 @@ test("removing a link with a type leaves the same target under another type", as
     /no url link/,
     "and asking again says which type was missing",
   );
+});
+
+test("one item can be discovered-from and blocked-by the same item", async () => {
+  // TV-14: addLink used to dedupe on (type, target), so the second label was
+  // dropped while the call still reported success, and a ready-work check
+  // reading blocked-by never saw the dependency.
+  const vault = await tmpVault();
+  const source = await vault.createItem({ project: "ACME", summary: "Found the problem" });
+  const found = await vault.createItem({ project: "ACME", summary: "Fix the problem" });
+
+  const first = await vault.addLinkIfNew(found.key, {
+    type: "item",
+    target: source.key,
+    label: "discovered-from",
+  });
+  const second = await vault.addLinkIfNew(found.key, {
+    type: "item",
+    target: source.key,
+    label: "blocked-by",
+  });
+  assert.equal(first.added, true);
+  assert.equal(second.added, true, "a different label on the same target is a new link");
+  assert.deepEqual(
+    second.item.links.map((l) => l.label),
+    ["discovered-from", "blocked-by"],
+  );
+
+  await vault.load();
+  assert.deepEqual(
+    vault.getItem(found.key).links.map((l) => l.label),
+    ["discovered-from", "blocked-by"],
+    "both survive a reload",
+  );
+  assert.deepEqual(
+    vault.backlinks(source.key).map((i) => i.key),
+    [found.key],
+    "two links from one item are still one backlink",
+  );
+});
+
+test("an exact duplicate link is not stored twice, and says so", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Has a link" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
+
+  const again = await vault.addLinkIfNew(item.key, {
+    type: "url",
+    target: "https://example.com/one",
+    label: "Spec",
+  });
+  assert.equal(again.added, false, "a repeat is reported as a no-op, not as success");
+  assert.equal(again.item.links.length, 1);
+
+  // No label and an empty label are the same label.
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/two" });
+  const empty = await vault.addLinkIfNew(item.key, {
+    type: "url",
+    target: "https://example.com/two",
+    label: "",
+  });
+  assert.equal(empty.added, false);
+  assert.equal(empty.item.links.length, 2);
+});
+
+test("removing one of two labelled links to a target needs the label", async () => {
+  const vault = await tmpVault();
+  const source = await vault.createItem({ project: "ACME", summary: "Found the problem" });
+  const found = await vault.createItem({ project: "ACME", summary: "Fix the problem" });
+  await vault.addLink(found.key, { type: "item", target: source.key, label: "discovered-from" });
+  await vault.addLink(found.key, { type: "item", target: source.key, label: "blocked-by" });
+
+  await assert.rejects(
+    () => vault.removeLink(found.key, source.key, "item"),
+    (err: Error) =>
+      /2 item links/.test(err.message) &&
+      err.message.includes('"discovered-from"') &&
+      err.message.includes('"blocked-by"'),
+    "a typed removal that matches two labels refuses and lists them",
+  );
+  assert.equal(vault.getItem(found.key).links.length, 2, "and nothing was removed");
+
+  const left = await vault.removeLink(found.key, source.key, "item", "blocked-by");
+  assert.deepEqual(
+    left.links.map((l) => l.label),
+    ["discovered-from"],
+    "only the named label goes",
+  );
+
+  await assert.rejects(
+    () => vault.removeLink(found.key, source.key, "item", "blocked-by"),
+    /no item link to ACME-\d+ labelled "blocked-by"/,
+  );
+
+  // With one match left, the label is not needed.
+  const empty = await vault.removeLink(found.key, source.key, "item");
+  assert.equal(empty.links.length, 0);
+});
+
+test("an empty label removes the unlabelled link and leaves the labelled one", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Has links" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
+
+  const left = await vault.removeLink(item.key, "https://example.com/one", "url", "");
+  assert.deepEqual(left.links.map((l) => l.label), ["Spec"]);
+});
+
+test("the desktop ✕ still clears every label on a target", async () => {
+  // The renderer passes only the target. It must not start failing because a
+  // target now carries two labels.
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Has links" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Design" });
+
+  const stripped = await vault.removeLink(item.key, "https://example.com/one");
+  assert.equal(stripped.links.length, 0);
+});
+
+test("a second label on a pushed item's link target counts as drift", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Original" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
+  await vault.markPushed(item.key, "ENG-9");
+
+  const { item: relabelled, added } = await vault.addLinkIfNew(item.key, {
+    type: "url",
+    target: "https://example.com/one",
+    label: "Design",
+  });
+  assert.equal(added, true);
+  assert.equal(relabelled.sync.state, "drifted", "the footer now renders a second link");
+
+  const repeat = await vault.addLinkIfNew(item.key, {
+    type: "url",
+    target: "https://example.com/one",
+    label: "Design",
+  });
+  assert.equal(repeat.added, false);
+  assert.equal(repeat.item.links.length, 2);
 });
 
 test("a link added after a push counts as drift", async () => {
