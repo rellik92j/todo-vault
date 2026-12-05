@@ -42,7 +42,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/write-build-info.mjs",
     "dev": "tsx src/cli.ts",
     "mcp": "tsx src/mcp-server.ts",
     "seed": "tsx scripts/seed-vault.ts",
