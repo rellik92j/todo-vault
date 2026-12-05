@@ -17,32 +17,7 @@ import {
 import { addDays, cadencePeriod, formatZodError, todayIso } from "./util.js";
 import { VERSION } from "./version.js";
 
-interface Args {
-  _: string[];
-  flags: Record<string, string | boolean>;
-}
-
-function parseArgs(argv: string[]): Args {
-  const _: string[] = [];
-  const flags: Record<string, string | boolean> = {};
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg.startsWith("--")) {
-      const [name, inline] = arg.slice(2).split("=", 2);
-      if (inline !== undefined) {
-        flags[name] = inline;
-      } else if (argv[i + 1] && !argv[i + 1].startsWith("--")) {
-        flags[name] = argv[i + 1];
-        i += 1;
-      } else {
-        flags[name] = true;
-      }
-    } else {
-      _.push(arg);
-    }
-  }
-  return { _, flags };
-}
+import { gitEnabled, parseArgs, type Args } from "./cli-args.js";
 
 function str(flags: Args["flags"], name: string): string | undefined {
   const v = flags[name];
@@ -72,7 +47,7 @@ Usage: vault <command> [options]
   done KEY                          Shorthand for --status done
   disregard KEY                     Close it as "not doing this"
   tick KEY [--on DATE] [--undo]     Log a recurring item as done for its period
-  comment KEY "text"                Append a comment
+  comment KEY "text" [--author N]   Append a comment (author defaults to "me")
   link KEY --url|--item|--file X    Attach a link
   attach KEY <path> [--no-copy]     Attach a file
   agenda [SCOPE]                    What needs attention (see Agenda scopes)
@@ -93,7 +68,8 @@ Usage: vault <command> [options]
 
 Global options:
   --vault <dir>   Vault location (default: $VAULT_DIR or ./vault)
-  --git           Auto-commit every write
+  --git           Auto-commit every write (also on when VAULT_GIT=1;
+                  --git=false turns it off)
   --json          Machine-readable output
   --version       Print the version and exit
 
@@ -320,7 +296,10 @@ async function main(): Promise<void> {
 
   const vaultDir = str(flags, "vault") ?? process.env.VAULT_DIR ?? "./vault";
   const asJson = flags.json === true;
-  const options = { git: flags.git === true };
+  // Same switch the MCP server reads, so a shell with VAULT_GIT=1 exported
+  // commits CLI writes too instead of leaving them for the next MCP write to
+  // sweep up under its own message.
+  const options = { git: gitEnabled(flags) };
 
   if (command === "init") {
     const target = _[1] ?? vaultDir;
@@ -679,7 +658,7 @@ async function main(): Promise<void> {
     }
 
     case "comment": {
-      const item = await vault.addComment(_[1], _.slice(2).join(" "));
+      const item = await vault.addComment(_[1], _.slice(2).join(" "), str(flags, "author") || "me");
       process.stdout.write(`Comment added to ${item.key}\n`);
       return;
     }
@@ -829,7 +808,7 @@ async function main(): Promise<void> {
         process.stdout.write(`${JSON.stringify(status, null, 2)}\n`);
         return;
       }
-      process.stdout.write(`auto-commit  ${status.enabled ? "requested" : "off (no --git)"}\n`);
+      process.stdout.write(`auto-commit  ${status.enabled ? "requested" : "off (no --git, and VAULT_GIT is not 1)"}\n`);
       process.stdout.write(`git present  ${status.gitAvailable ? "yes" : "no"}\n`);
       process.stdout.write(`is a repo    ${status.isRepo ? "yes" : `no — run: git init ${vault.root}`}\n`);
       if (status.repoRoot) {

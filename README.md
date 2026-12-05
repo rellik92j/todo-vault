@@ -244,7 +244,7 @@ done KEY                            Shorthand for --status done
 tick KEY [--on DATE] [--undo]       Recurring work: done for this period
 agenda [SCOPE]                      What needs attention
 history [KEY|PROJ]                  What changed, newest first, from the git log
-comment KEY "text"                  Append to the running log
+comment KEY "text" [--author NAME]  Append to the running log
 link KEY --url|--item|--file X      Link arbitrary content
 delete KEY [--cascade]              Move to .trash, recoverable
 doctor                              Validate every file, find dangling links
@@ -258,7 +258,7 @@ for the complete list**, including every field flag.
 | Global flag | |
 |---|---|
 | `--vault <dir>` | Vault location. Defaults to `$VAULT_DIR`, then `./vault`. |
-| `--git` | Auto-commit every write. The desktop app always does this. |
+| `--git` | Auto-commit every write. Also on when `VAULT_GIT=1`, the same switch the MCP server reads; `--git=false` turns it off. The desktop app always commits. |
 | `--json` | Machine-readable output. |
 
 **Agenda scopes:** `today` (the default), `week`, `nextWeek`, `twoWeeks`,
