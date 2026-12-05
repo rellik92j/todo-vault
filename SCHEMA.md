@@ -135,6 +135,12 @@ person clicked a row they could see. `vault_unlink_item` always names a type,
 because an agent undoing its own write cannot see the rows; if several labels
 still match and it names none, the removal is refused and the error lists them.
 
+`listItems` finds items by their links: `linkTarget` and `linkLabel` are
+case-insensitive substrings, and when both are given they must hold on the
+same link. The filter decides per item, so an item with several matching links
+(several labels on one PR, say) comes back once. This reads links only and
+writes nothing, so it changes nothing an older build sees.
+
 A build from before labels counted towards identity reads these files
 unchanged, but treats a second label on the same type and target as already
 present and will not add one, and its typed removal takes every label at once.

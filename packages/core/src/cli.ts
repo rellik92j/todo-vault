@@ -83,6 +83,8 @@ Item options for new/set:
 
 List options:
   --sort work|rank  work = by urgency (default), rank = manual order
+  --link-target T   items with a link whose target contains T (any case)
+  --link-label L    items with a link whose label contains L, e.g. "PR #12"
 
 Agenda scopes (default: today). Weeks run Monday to Sunday:
   today       week        nextWeek    the calendar periods around now
@@ -560,6 +562,8 @@ async function main(): Promise<void> {
         label: str(flags, "label"),
         parent: str(flags, "parent"),
         text: str(flags, "text"),
+        linkTarget: str(flags, "link-target"),
+        linkLabel: str(flags, "link-label"),
         open: flags.open === true ? true : undefined,
         sort: str(flags, "sort") as never,
         limit: Number(str(flags, "limit") ?? 100),

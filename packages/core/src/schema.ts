@@ -486,6 +486,18 @@ export const ItemFilter = z
       .describe(
         "Case-insensitive match on summary, description, category, labels, reporter, and assignee",
       ),
+    linkTarget: z
+      .string()
+      .optional()
+      .describe(
+        "Case-insensitive substring of a link's target — a URL, path, item key or note. Finds the items behind a PR URL in one call.",
+      ),
+    linkLabel: z
+      .string()
+      .optional()
+      .describe(
+        "Case-insensitive substring of a link's label, such as 'PR #12'. With linkTarget too, both must hold on the same link.",
+      ),
     sort: z
       .enum(["work", "rank"])
       .default("work")

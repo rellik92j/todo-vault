@@ -492,6 +492,15 @@ export class Vault {
      */
     const reporter = filter.reporter?.trim().toLowerCase();
     const assignee = filter.assignee?.trim().toLowerCase();
+    /*
+     * Link filters test one link at a time, so linkTarget and linkLabel
+     * together mean "a link with this target and this label", not "some link
+     * with the target and some other link with the label". `some` also keeps an
+     * item that carries several links to one target (one per label) to a single
+     * match, since the filter decides per item.
+     */
+    const linkTarget = filter.linkTarget?.trim().toLowerCase();
+    const linkLabel = filter.linkLabel?.trim().toLowerCase();
 
     const matched = [...this.items.values()].filter((item) => {
       if (filter.project && item.project !== filter.project) return false;
@@ -509,6 +518,16 @@ export class Vault {
       if (filter.dueAfter && (!item.dueDate || item.dueDate < filter.dueAfter)) return false;
       if (filter.startBefore && (!item.startDate || item.startDate > filter.startBefore)) return false;
       if (filter.startAfter && (!item.startDate || item.startDate < filter.startAfter)) return false;
+      if (
+        (linkTarget || linkLabel) &&
+        !item.links.some(
+          (link) =>
+            (!linkTarget || link.target.toLowerCase().includes(linkTarget)) &&
+            (!linkLabel || (link.label ?? "").toLowerCase().includes(linkLabel)),
+        )
+      ) {
+        return false;
+      }
       if (text) {
         const haystack = [
           item.summary,
