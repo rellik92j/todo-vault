@@ -33,6 +33,7 @@ export const BOOLEAN_FLAGS: ReadonlySet<string> = new Set([
   "dry",
   "diff",
   "projects",
+  "ready",
 ]);
 
 export function parseArgs(argv: string[]): Args {

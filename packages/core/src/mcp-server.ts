@@ -107,6 +107,7 @@ function summarize(item: Item): Record<string, unknown> {
         }
       : {}),
     ...(item.labels.length ? { labels: item.labels } : {}),
+    ...(item.dependsOn.length ? { dependsOn: item.dependsOn } : {}),
     ...(item.sync.jiraKey ? { jiraKey: item.sync.jiraKey } : {}),
   };
 }
@@ -136,6 +137,7 @@ const UPDATABLE_FIELDS = [
   "dueDate",
   "cadence",
   "estimate",
+  "dependsOn",
 ] as const;
 
 /**
@@ -152,6 +154,9 @@ function changedFields(before: Item, after: Item): string[] {
 /**
  * brief() plus the two things a create decides rather than echoes: the type
  * (task when none was passed) and a startDate stamped by starting in_progress.
+ * Also dependsOn, when the item has any: a server older than the field drops
+ * the argument and still reports success, so its absence here is the only way
+ * a caller can tell its dependencies were not recorded.
  */
 function createdBrief(item: Item): Record<string, unknown> {
   const { key, ...rest } = brief(item);
@@ -160,6 +165,7 @@ function createdBrief(item: Item): Record<string, unknown> {
     type: item.type,
     ...rest,
     ...(item.startDate ? { startDate: item.startDate } : {}),
+    ...(item.dependsOn.length ? { dependsOn: item.dependsOn } : {}),
   };
 }
 
@@ -380,7 +386,9 @@ server.registerTool(
 Args:
   - key (string): item key such as "ACME-42"
 
-Returns: { item: {...}, children: [...], backlinks: [...] }
+Returns: { item: {...}, children: [...], backlinks: [...], dependencies: [...], dependents: [...] }
+  - dependencies: one entry per key in the item's dependsOn, as { key, status, summary }, or { key, missing: true } for a key that names no item (which counts as unmet). Whether the item is waiting on anything is answered here, with no call per blocker.
+  - dependents: keys of the items whose dependsOn names this one. They are in backlinks too, beside the items that link here.
 
 Use when: you need the full context of a task before updating it or writing about it.`,
     inputSchema: strictArgs({ key: itemKey }),
@@ -393,6 +401,62 @@ Use when: you need the full context of a task before updating it or writing abou
       item: detail(item),
       children: vault.children(key).map(summarize),
       backlinks: vault.backlinks(key).map(summarize),
+      dependencies: vault
+        .dependencies(key)
+        .map(({ key: dep, item: blocker }) =>
+          blocker
+            ? { key: dep, status: blocker.status, summary: blocker.summary }
+            : { key: dep, missing: true },
+        ),
+      dependents: vault.dependents(key).map((i) => i.key),
+    });
+  }),
+);
+
+server.registerTool(
+  "vault_ready",
+  {
+    title: "List items ready to start",
+    description: `List the items ready to be picked up, in work order: the one-call answer to "what should I take next".
+
+An item is ready when all of these hold:
+  - its status is 'todo' and it has no assignee
+  - every key in its dependsOn names an item that is 'done' or 'disregard' (a key naming no item counts as unmet)
+  - it is not an umbrella: not an epic, not an item with open children, and not labelled 'umbrella'
+  - it is not recurring (cadence 'none'), since recurring work is ticked off rather than claimed
+  - its startDate, if it has one, is not after today
+
+Work order: items with a due date first, earliest first; then by priority, highest first; then by key number. It does not read the manual order vault_move_item sets.
+
+Args:
+  - project (string, optional): project key, e.g. "ACME"
+  - category, label (string, optional)
+  - type ('epic'|'story'|'task'|'bug'|'subtask', optional)
+  - limit (number, 1-500, default 100), offset (number, default 0)
+
+Returns: { total, count, offset, items: [{ key, type, summary, status, priority, dependsOn?, ... }], has_more }, the same rows as vault_list_items.
+
+Use when: starting a session and picking work. Claim the first row.
+Don't use when: you want everything open, including what is blocked or taken — use vault_list_items.`,
+    inputSchema: strictArgs({
+      project: projectKey.optional(),
+      category: z.string().optional(),
+      label: z.string().optional(),
+      type: z.enum(ITEM_TYPES).optional(),
+      limit: z.number().int().min(1).max(500).default(100),
+      offset: z.number().int().min(0).default(0),
+    }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  guard(async (args) => {
+    await vault.load();
+    const { total, items } = vault.listItems({ ...args, ready: true });
+    return ok({
+      total,
+      count: items.length,
+      offset: args.offset,
+      items: items.map(summarize),
+      has_more: total > args.offset + items.length,
     });
   }),
 );
@@ -527,6 +591,7 @@ const CREATE_ITEM_ARGS = {
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   cadence: z.enum(CADENCES).optional(),
   estimate: z.number().nonnegative().optional(),
+  dependsOn: z.array(itemKey).optional(),
 };
 
 server.registerTool(
@@ -549,8 +614,9 @@ Args:
   - startDate / dueDate (YYYY-MM-DD, optional)
   - cadence (${CADENCES.join("|")}, default 'none'): marks this as a recurring daily/weekly/monthly item
   - estimate (number, optional)
+  - dependsOn (string[], optional): keys of items that must be done or disregarded before this one is ready (see vault_ready). Each must exist; a key in any project is fine. An ancestor of this item is refused, since it cannot close first.
 
-Returns: { created: { key, type, status, assignee, labels, startDate? } } — assignee is null when unset, and startDate appears only when the item has one. The fields you passed are not echoed; for the full item, call vault_get_item.
+Returns: { created: { key, type, status, assignee, labels, startDate?, dependsOn? } } — assignee is null when unset, startDate appears only when the item has one, and dependsOn only when it has any. The other fields you passed are not echoed; for the full item, call vault_get_item.
 
 Hierarchy rules: epics take no parent; stories, tasks, and bugs may only be parented to an epic; subtasks must have a parent that is a story, task, or bug.
 
@@ -582,10 +648,13 @@ Args:
   - removeLabels (string[], optional): takes these out, keeping the rest. One the item does not have is ignored.
   - startDate / dueDate (YYYY-MM-DD or null, optional)
   - cadence, estimate (optional)
+  - dependsOn (string[], optional): keys of items that must be done or disregarded before this one is ready (see vault_ready). Replaces the whole list; [] clears it.
+  - addDependsOn / removeDependsOn (string[], optional): edit the list in place, like addLabels/removeLabels. Prefer these: two planners adding to one item's list cannot overwrite each other.
+    A key added must name an existing item (any project), and may not be this item, one of its parents, or an item whose own dependencies lead back here; the error names the loop, e.g. "TV-5 -> TV-4 -> TV-5". A refused change writes nothing.
 
-Returns: { updated: { key, status, assignee, labels, changed: [field names] } } — assignee is null when unset. changed names the fields that differ from before the call, so it is [] for a patch that changed nothing, and it includes startDate when moving to in_progress stamped one. Values are not echoed; for the full item, call vault_get_item.
+Returns: { updated: { key, status, assignee, labels, dependsOn?, changed: [field names] } } — assignee is null when unset. dependsOn is the item's list after the call, present whenever you passed dependsOn, addDependsOn or removeDependsOn: if it is absent, the server predates the field and dropped them. changed names the fields that differ from before the call, so it is [] for a patch that changed nothing, and it includes startDate when moving to in_progress stamped one. Other values are not echoed; for the full item, call vault_get_item.
 
-To add or remove a label, use addLabels/removeLabels rather than reading the list and passing labels back: they apply to the item as the server last loaded it (it reloads just before the call), so a label someone else added since your read survives. A write landing during the call is still last-write-wins. Passing labels together with addLabels or removeLabels is refused, and so is a label named in both addLabels and removeLabels.
+To add or remove a label, use addLabels/removeLabels rather than reading the list and passing labels back: they apply to the item as the server last loaded it (it reloads just before the call), so a label someone else added since your read survives. A write landing during the call is still last-write-wins. Passing labels together with addLabels or removeLabels is refused, and so is a label named in both addLabels and removeLabels. The same rules hold for dependsOn and addDependsOn/removeDependsOn.
 
 Status moves are validated against the workflow. If a move is rejected the error names the statuses reachable from the current one. An item already pushed to Jira is flagged as drifted when its pushable content changes.
 
@@ -607,10 +676,17 @@ Setting status to 'in_progress' also sets startDate to today when the item has n
       dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
       cadence: z.enum(CADENCES).optional(),
       estimate: z.number().nonnegative().nullable().optional(),
+      dependsOn: z.array(itemKey).optional(),
+      addDependsOn: z.array(itemKey).optional(),
+      removeDependsOn: z.array(itemKey).optional(),
     }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key, ...patch }) => {
+    const touchesDeps =
+      patch.dependsOn !== undefined ||
+      patch.addDependsOn !== undefined ||
+      patch.removeDependsOn !== undefined;
     // addLabels/removeLabels resolve inside updateItem, after the reload, so
     // they apply to what is on disk now rather than what this process last saw.
     const { before, item } = await withFreshVault(async () => {
@@ -619,8 +695,11 @@ Setting status to 'in_progress' also sets startDate to today when the item has n
       return { before, item: await vault.updateItem(key, patch) };
     });
     const changed = changedFields(before, item);
+    // Echoed only when asked about, so the reply stays brief otherwise. Its
+    // presence is the caller's proof the server knew the field: an older one
+    // strips the arguments and answers success with changed: [].
     return ok(
-      { updated: { ...brief(item), changed } },
+      { updated: { ...brief(item), ...(touchesDeps ? { dependsOn: item.dependsOn } : {}), changed } },
       `Updated ${item.key}: ${changed.length ? changed.join(", ") : "nothing changed"}.`,
     );
   }),

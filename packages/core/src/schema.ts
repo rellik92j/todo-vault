@@ -181,6 +181,12 @@ const ItemFrontmatterShape = z
       .describe(
         "Manual sort position within the project. Sparse by design — gaps of ~1000 — so a drag rewrites one file. Local only.",
       ),
+    dependsOn: z
+      .array(itemKey)
+      .default([])
+      .describe(
+        "Keys of items that must be done or disregarded before this one is ready to start. Checked on write (each key exists, no cycle, not the item itself or one of its ancestors); tolerated on read, where a key naming no item counts as unmet. Local only.",
+      ),
     links: z.array(LinkShape).default([]),
     attachments: z.array(AttachmentShape).default([]),
     comments: z.array(CommentShape).default([]),
@@ -388,6 +394,7 @@ export const CreateItemInput = z
     dueDate: isoDate.optional(),
     estimate: z.number().nonnegative().optional(),
     cadence: z.enum(CADENCES).optional(),
+    dependsOn: z.array(itemKey).optional(),
     // Strict, unlike a link read from disk. A caller is not a newer build with
     // a field to carry, so an unknown key here is a mistake to report.
     links: z.array(LinkShape.strict()).optional(),
@@ -414,12 +421,29 @@ export const UpdateItemInput = z
     dueDate: isoDate.nullable().optional(),
     estimate: z.number().nonnegative().nullable().optional(),
     cadence: z.enum(CADENCES).optional(),
+    /** Replaces the whole list; [] clears it. See DependsOnEdits for add/remove. */
+    dependsOn: z.array(itemKey).optional(),
     /** Normally set via Vault.moveItem, which keeps the gaps sane. Null clears it. */
     rank: z.number().int().nonnegative().nullable().optional(),
   })
   .strict();
 
 export type UpdateItemInput = z.infer<typeof UpdateItemInput>;
+
+/**
+ * Dependency edits `Vault.updateItem` accepts beside an UpdateItemInput patch,
+ * resolved against the item as last loaded, exactly as LabelEdits are. They
+ * exist for the same reason: two planners each adding a dependency to one item
+ * must not overwrite each other's list.
+ */
+export const DependsOnEdits = z
+  .object({
+    addDependsOn: z.array(itemKey).optional(),
+    removeDependsOn: z.array(itemKey).optional(),
+  })
+  .strict();
+
+export type DependsOnEdits = z.infer<typeof DependsOnEdits>;
 
 /**
  * Label edits `Vault.updateItem` accepts beside an UpdateItemInput patch:
@@ -497,6 +521,12 @@ export const ItemFilter = z
       .optional()
       .describe("Items whose startDate is on or after this date. An item with no startDate never matches."),
     open: z.boolean().optional().describe("true = exclude done items"),
+    ready: z
+      .boolean()
+      .optional()
+      .describe(
+        "true = only items ready to start (Vault.isReady): todo, unassigned, every dependsOn item done or disregarded, and not an umbrella, a recurring item, or one whose startDate is still ahead. false or absent = no filter.",
+      ),
     text: z
       .string()
       .optional()

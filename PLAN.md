@@ -5330,3 +5330,73 @@ second agent refused, a claim made by another process seen after the reload,
 a blocked item refused, and the transition response carrying assignee both
 set and null. `cli.test.ts` gains two. Not verified: the desktop app, which
 has no claim action, and two live MCP servers racing for one item.
+
+## Agents ask which items are ready to start ✅ built
+
+Agents working from the agent vault picked work by convention: `blocked-by`
+item links, which nothing in core read, so every session fetched each
+candidate and each of its blockers to find one it could start. The friction
+notes from the trial were all about that: a call per blocker, umbrella items
+like TV-2 picked up as if they were work, and "work order" meaning nothing
+anyone could state. TV-4 in the agent vault.
+
+**A field, not a filter over links.** The user chose this in chat over a
+ready filter built on the existing `blocked-by` labels. A label is free text
+that the vault does not own, so it cannot check it: a typo, a dropped link
+(TV-14) or a link in the wrong direction is invisible until someone notices
+the item never comes up. `dependsOn` is the vault's own field, so a write can
+refuse what could never be met: a key that names nothing, the item itself, an
+ancestor (which cannot close until the item does), and a loop, with the loop
+named in the error. On read nothing is refused. A key that has come to name
+nothing counts as unmet, so an item whose blocker was lost stays out of the
+ready set until someone looks, and `vault doctor` says where to look.
+Moving the 194 existing `blocked-by` links across is TV-27, kept out of this
+change so that the field ships and is checked against older builds first.
+
+**Only what is added is checked.** An older build's re-key leaves a stale key
+in the list (it does not know to rewrite the field), and if every write
+re-checked every key, that one stale key would block every later edit of the
+list, including the one that removes it. Existence and loops are checked for
+the keys a write adds; ancestors are checked for all of them when the parent
+changes, since re-parenting under something the item waits on is the same
+deadlock.
+
+**What "ready" means.** `todo`, unassigned, and every dependency `done` or
+`disregard`. Three rules keep out what is not claimable work: umbrellas (an
+epic, an item with open children, or a task labelled `umbrella`, the only rule
+that catches TV-2, which was a task under an epic), recurring items (ticked
+off, not claimed) and items whose start date is still ahead. It is one
+predicate, `Vault.isReady`, behind `listItems({ ready: true })`, so the MCP
+tool, the CLI and anything later (TV-6's session start) cannot disagree.
+
+**Work order, stated.** Due date, then priority, then key, which is what
+`sortByWorkOrder` already did. It does not read `rank`. The friction note
+that `vault_move_item` "does not affect" order turned out to be a missing
+`sort: "rank"` option on `vault_list_items`, not a broken rank, and making the
+ready set depend on manual ranks would make it depend on that fix too. That
+fix is TV-31.
+
+**An older server says yes and records nothing.** The MCP SDK strips
+arguments a tool does not list before core sees them, so an older
+`vault_update_item` given `addDependsOn` answers success with `changed: []`.
+A current server echoes `dependsOn` in the reply whenever the call passed one,
+even when nothing changed, which makes its absence the caller's signal. It is
+echoed only then, so the TV-8 reply stays brief otherwise.
+
+**Tests.** `ready.test.ts` has 15: the basic set; a chain that becomes ready
+one link at a time; a disregarded blocker met and blocked or in-progress ones
+not; a dependency across projects; umbrellas, cadence and future starts
+excluded; work order unchanged by `moveItem`; a missing key refused on write
+and unmet on disk without blocking later edits; self, two- and three-step
+loops refused with the bytes on disk unchanged; ancestors refused both ways;
+duplicates folded and add/remove applied after a reload; dependents in
+backlinks; a re-key and a move rewriting the field; no drift on a pushed item;
+no key written for an empty list; and a loop left on disk found once.
+`mcp-ready.test.ts` drives the tools over stdio, `cli.test.ts` gains `vault
+ready`, `list --ready`, `--add-depends-on` and doctor, and
+`unknown-fields.test.ts` re-saves an item through the older field order. The
+older build itself (`fdc3afd`) was run by hand: it kept the list through
+update, transition, comment, link and label edits, refused the argument in
+core, and left a dangling key after renaming the project. Not verified: the
+desktop app, which shows dependents under "Linked from" through `backlinks`
+but was not opened, and an older MCP server over stdio.

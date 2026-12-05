@@ -24,7 +24,7 @@ test("--git before a subcommand is a switch and leaves the command alone", () =>
 });
 
 test("every boolean flag leaves the next word as a positional", () => {
-  for (const flag of ["git", "json", "open", "all", "cascade", "undo", "no-copy", "dry", "diff", "projects"]) {
+  for (const flag of ["git", "json", "open", "all", "cascade", "undo", "no-copy", "dry", "diff", "projects", "ready"]) {
     const { _, flags } = parseArgs([`--${flag}`, "show", "ACME-1"]);
     assert.equal(flags[flag], true, flag);
     assert.deepEqual(_, ["show", "ACME-1"], flag);
@@ -171,6 +171,44 @@ test("vault list refuses a link filter flag with no value", async () => {
   ]) {
     await assert.rejects(vault(["list", "--vault", dir, ...args]), /needs a value/, JSON.stringify(args));
   }
+});
+
+test("vault ready lists only what can start, and set --add-depends-on changes that", async () => {
+  const dir = await gitVault();
+  await vault(["new", "--project", "ACME", "--summary", "Second", "--depends-on", "ACME-1", "--vault", dir]);
+  const ready = async (...extra: string[]) =>
+    (JSON.parse(await vault(["ready", "--json", ...extra, "--vault", dir])) as {
+      items: Array<{ key: string }>;
+    }).items.map((i) => i.key);
+  assert.deepEqual(await ready(), ["ACME-1"]);
+  const listed = JSON.parse(await vault(["list", "--ready", "--json", "--vault", dir])) as {
+    items: Array<{ key: string }>;
+  };
+  assert.deepEqual(listed.items.map((i) => i.key), ["ACME-1"], "list --ready agrees");
+
+  await vault(["new", "--project", "ACME", "--summary", "Third", "--vault", dir]);
+  await vault(["set", "ACME-1", "--add-depends-on", "ACME-3", "--vault", dir]);
+  assert.deepEqual(await ready(), ["ACME-3"]);
+  assert.match(await vault(["show", "ACME-1", "--vault", dir]), /waits on {2}ACME-3 \(todo\) Third/);
+
+  await vault(["set", "ACME-1", "--remove-depends-on", "ACME-3", "--vault", dir]);
+  await vault(["done", "ACME-1", "--vault", dir]);
+  assert.deepEqual(await ready(), ["ACME-2", "ACME-3"]);
+});
+
+test("vault doctor reports a missing dependency and a cycle left on disk", async () => {
+  const dir = await gitVault();
+  const v = await Vault.open(dir);
+  await v.createItem({ project: "ACME", summary: "Second", dependsOn: ["ACME-1"] });
+  // Close the loop by hand, as an edit outside the vault's own checks would.
+  const file = v.itemPath("ACME-1");
+  const raw = await fs.readFile(file, "utf8");
+  await fs.writeFile(file, raw.replace(/^cadence: none$/m, "cadence: none\ndependsOn:\n  - ACME-2\n  - ACME-9"), "utf8");
+  await assert.rejects(vault(["doctor", "--vault", dir]), (err: { stdout: string }) => {
+    assert.match(err.stdout, /ACME-1 depends on missing item ACME-9/);
+    assert.match(err.stdout, /dependency cycle.*ACME-1 -> ACME-2 -> ACME-1/);
+    return true;
+  });
 });
 
 test("vault claim KEY --agent NAME claims, and a second agent is refused", async () => {

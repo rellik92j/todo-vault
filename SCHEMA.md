@@ -101,6 +101,7 @@ Legal needs to review sections 4 and 7 before this goes out.
 | `cadence` | enum | `daily` `weekly` `monthly` `quarterly` `none`. **Local only.** |
 | `completions` | `YYYY-MM-DD`[] | Dates this recurring item was ticked off, sorted. **Local only.** See below. |
 | `rank` | int | Manual sort position within the project. **Local only.** See below. |
+| `dependsOn` | key[] | Items that must be `done` or `disregard` before this one is ready to start. **Local only.** See "Dependencies and the ready set". |
 | `links` | Link[] | See below. |
 | `attachments` | Attachment[] | Paths relative to the vault root, always with forward slashes. |
 | `comments` | Comment[] | Append-only running log. |
@@ -236,6 +237,87 @@ respaces the project when a gap closes. Sparse integers rather than fractional
 string keys: a respace is a few hundred instant writes, and the numbers stay
 hand-editable.
 
+### Dependencies and the ready set
+
+`dependsOn` lists the keys of items that have to close before this one can
+start:
+
+```yaml
+dependsOn:
+  - TV-23
+  - TV-8
+```
+
+An empty list is not written, so an item without dependencies is byte for byte
+what it was before the field existed. A key may name an item in any project.
+
+**Checked on write.** `createItem` and `updateItem` (and so `vault_create_item`,
+`vault_update_item`, `vault new` and `vault set`) refuse, writing nothing:
+
+- a key that names no item in the vault;
+- the item's own key;
+- one of the item's ancestors (its parent, its parent's parent). The ancestor
+  cannot close until this item does, so this item could never be ready.
+  Re-parenting an item under something it depends on is refused for the same
+  reason;
+- a key whose own dependencies lead back to this item. The error names the loop,
+  e.g. `TV-5 -> TV-4 -> TV-5`.
+
+Duplicates are folded. Only keys being added are checked for existence and
+loops, so a key that already dangles does not block every later edit of the
+list. `dependsOn` on an update replaces the list (`[]` clears it);
+`addDependsOn` and `removeDependsOn` edit it in place, by the same rules as
+`addLabels`/`removeLabels` (see Concurrency).
+
+**Tolerated on read.** A file is never rejected for what its `dependsOn` says.
+A key that names no item (a hand edit, a trashed item, or an older build's
+re-key; see below) counts as **unmet**, never as met, and `vault doctor` reports
+it, along with any loop left on disk.
+
+**The ready set.** `Vault.isReady(item)`, `listItems({ ready: true })`,
+`vault_ready` and `vault ready` agree on it. An item is ready when all of these
+hold:
+
+- its status is `todo` and it has no assignee;
+- every key in `dependsOn` names an item that is `done` or `disregard`;
+- it is not an umbrella: not an epic, not an item with a child still open (the
+  work is in the children), and not labelled `umbrella`. That label is reserved
+  for a task or story that is one in practice, which neither structural rule
+  catches;
+- it is not recurring (`cadence` is `none`), since recurring work is ticked off,
+  not claimed;
+- its `startDate`, if it has one, is not after today.
+
+Ready items come back in work order (above): due date, then priority, then key.
+The ready set never reads `rank`, so `moveItem` does not change it.
+
+`dependsOn` is not in `pushableFields`, so a dependency added to a pushed item
+does not mark it drifted. Nothing of it reaches Jira.
+
+Items whose `dependsOn` names an item are listed in that item's backlinks, and
+`Vault.dependents(key)` returns them alone.
+
+**What an older build does with it.** Checked against the build before the field
+(`fdc3afd`):
+
+- It loads the item, lists it, and reports `dependsOn` as a field it does not
+  know (a `vault doctor` notice). Every write it makes (update, transition,
+  comment, link, label edits) writes the list back unchanged, as for any unknown
+  field (see Extending it).
+- It does not rewrite `dependsOn` on a re-key. After an older build renames a
+  project or moves an item, a dependency on a moved item names the old key,
+  which counts as unmet: the dependent drops out of the ready set until someone
+  fixes the list, and `vault doctor` names it.
+- Its core refuses a `dependsOn` argument to `createItem` or `updateItem` as an
+  unknown key. Its MCP server, though, strips arguments its tools do not list
+  before core sees them, so `vault_create_item` and `vault_update_item` answer
+  success and record nothing. That is why a current server echoes `dependsOn` in
+  the reply whenever the call passed one: a reply without it came from an older
+  server.
+- It has no `vault_ready` tool, no `ready` filter, and no `dependencies` or
+  `dependents` on `vault_get_item`. An older desktop app shows neither the field
+  nor the dependents.
+
 ## Deletion
 
 `deleteItem` moves the file to `.trash/<key>-<timestamp>.md`, taking any
@@ -336,7 +418,8 @@ that held that and hiding overwrote it.
 Two operations change item keys, and both go through the same primitive because
 both have to fix the same five things: the item's own `key` and `project`, its
 filename, its attachment folder plus the paths recorded inside it, and every
-`parent` and `item` link elsewhere in the vault — including from other projects.
+`parent`, `item` link and `dependsOn` key elsewhere in the vault — including from
+other projects.
 
 **`renameProject(old, new)`** re-keys the whole project, preserving numbers:
 `ACME-42` becomes `NEW-42`. The counter moves across, so numbers are not
@@ -580,6 +663,10 @@ an email or a Jira issue.
 
 **Dates.** `dueDate` cannot precede `startDate`.
 
+**Dependencies.** A `dependsOn` key must name an existing item, and may not be
+the item itself, one of its ancestors, or close a loop. See "Dependencies and
+the ready set".
+
 ## Concurrency
 
 Three things may write to this vault: the app, the in-app assistant, and an
@@ -601,6 +688,9 @@ external Claude. The defences are deliberately simple:
   not mark a pushed item drifted. `labels` together with either of them is
   refused, as is a label named in both. These are input only: what is written
   is the same `labels` list, so older builds read it unchanged.
+  `addDependsOn` and `removeDependsOn` do the same for `dependsOn`, for the
+  same reason: two planners adding a dependency to one item must not overwrite
+  each other's list.
 - **Git.** With `--git`, every write is committed. Last-write-wins is fine when
   every previous version is one `git revert` away.
 
