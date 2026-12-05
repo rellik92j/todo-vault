@@ -96,6 +96,13 @@ async function lastComment(dir: string) {
   return item.comments[item.comments.length - 1];
 }
 
+test("vault set --add-labels and --remove-labels edit the list in place", async () => {
+  const dir = await gitVault();
+  await vault(["set", "ACME-1", "--labels", "a,b", "--vault", dir]);
+  await vault(["set", "ACME-1", "--add-labels", "c", "--remove-labels", "a", "--vault", dir]);
+  assert.deepEqual((await Vault.open(dir)).getItem("ACME-1").labels, ["b", "c"]);
+});
+
 test("vault --git comment ... --author commits the comment under that author", async () => {
   const dir = await gitVault();
   const before = await commitCount(dir);

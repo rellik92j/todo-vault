@@ -13,7 +13,7 @@ to just do it or to ask first.
 ## 1. Read before you write
 
 Call `vault_get_item` before any edit that depends on current state: every
-`labels` change (see trap 1 below), every status move (to know what's legal
+`labels` replacement (see trap 1 below), every status move (to know what's legal
 from here), and anything touching an item that might carry a `cadence` or a
 `jiraKey`.
 
@@ -45,7 +45,10 @@ a straightforward named field change.
 Full detail and citations are in `references/significance.md`. The one-line
 version, because recognizing the moment matters more than the rule:
 
-1. "Add a label" is never one call — `labels` replaces the whole list.
+1. "Add a label" is `addLabels`, never `labels` — `labels` replaces the
+   whole list. Check the returned labels after `addLabels` or
+   `removeLabels`: an older server ignores both. They apply to the list as
+   last loaded, not safe against a write landing during the call.
 2. Comments and copied attachments (`copy: true`) have no undo anywhere in
    the core. Links and `copy: false` attachments do (`vault_unlink_item`).
 3. `todo → in_review` is illegal on purpose — route through `in_progress`

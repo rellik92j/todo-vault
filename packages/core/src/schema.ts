@@ -422,6 +422,23 @@ export const UpdateItemInput = z
 export type UpdateItemInput = z.infer<typeof UpdateItemInput>;
 
 /**
+ * Label edits `Vault.updateItem` accepts beside an UpdateItemInput patch:
+ * labels to add to, and labels to take out of, whatever the item holds when
+ * the write happens. Kept out of UpdateItemInput itself so mergeUpdate, the
+ * bulk path and the desktop's typed patch still see one plain `labels` array;
+ * updateItem resolves these into that array against the item it just loaded.
+ * Input only: nothing new is written to disk.
+ */
+export const LabelEdits = z
+  .object({
+    addLabels: z.array(z.string().max(60)).optional(),
+    removeLabels: z.array(z.string().max(60)).optional(),
+  })
+  .strict();
+
+export type LabelEdits = z.infer<typeof LabelEdits>;
+
+/**
  * The bulk-edit patch for the backlog table's multi-select. Deliberately
  * narrower than UpdateItemInput: summary/description are absent because
  * overwriting many items with one sentence is never the intent, type/parent

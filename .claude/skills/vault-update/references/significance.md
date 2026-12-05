@@ -35,8 +35,17 @@ has already chosen the call. What this skill adds is recognizing the moment
 1. **`labels` replaces the whole list.** `vault_update_item`'s own
    description says so in four words, easy to skim past, and the failure is
    silent: the item keeps the new label and quietly loses the old ones. "Add
-   a label" is `vault_get_item` → append → `vault_update_item`, always, never
-   one call.
+   a label" is `addLabels: ["x"]`, and "drop a label" is `removeLabels`: both
+   apply to the list as the vault last loaded it (the MCP server reloads just
+   before the call), so nothing has to be read first and a label added by
+   someone else since your own read survives. That closes the gap between
+   your read and your call, not a concurrent write during the call, which is
+   still last-write-wins. Two catches. `labels` together with either is
+   refused. And an MCP server built before these existed drops arguments it
+   does not know without an error, `removeLabels` as well as `addLabels`, so
+   check the `labels` that come back after either one; if an added label is
+   missing or a removed one is still there, fall back to `vault_get_item` →
+   edit the list → `vault_update_item` with `labels`.
 
 2. **Comments and copied attachments cannot be removed through this server.**
    `vault_unlink_item` handles links, and a `copy: false` attachment degrades
