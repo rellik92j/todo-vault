@@ -499,9 +499,17 @@ export class Vault {
      * with the target and some other link with the label". `some` also keeps an
      * item that carries several links to one target (one per label) to a single
      * match, since the filter decides per item.
+     *
+     * linkMatch 'exact' compares the whole value, so "PR #1" stops finding
+     * "PR #12". A missing label compares as "", which ItemFilter's refusal of
+     * a blank linkLabel means an exact label can never equal.
      */
     const linkTarget = filter.linkTarget?.trim().toLowerCase();
     const linkLabel = filter.linkLabel?.trim().toLowerCase();
+    const linkMatches =
+      filter.linkMatch === "exact"
+        ? (value: string, needle: string) => value.trim().toLowerCase() === needle
+        : (value: string, needle: string) => value.toLowerCase().includes(needle);
 
     const matched = [...this.items.values()].filter((item) => {
       if (filter.project && item.project !== filter.project) return false;
@@ -523,8 +531,8 @@ export class Vault {
         (linkTarget || linkLabel) &&
         !item.links.some(
           (link) =>
-            (!linkTarget || link.target.toLowerCase().includes(linkTarget)) &&
-            (!linkLabel || (link.label ?? "").toLowerCase().includes(linkLabel)),
+            (!linkTarget || linkMatches(link.target, linkTarget)) &&
+            (!linkLabel || linkMatches(link.label ?? "", linkLabel)),
         )
       ) {
         return false;

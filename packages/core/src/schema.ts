@@ -503,17 +503,30 @@ export const ItemFilter = z
       .describe(
         "Case-insensitive match on summary, description, category, labels, reporter, and assignee",
       ),
+    /*
+     * A blank link filter is refused rather than read as "no filter": a caller
+     * that builds linkTarget from a PR URL it failed to find would otherwise
+     * get the whole vault back and act on every item in it.
+     */
     linkTarget: z
       .string()
+      .refine((s) => s.trim() !== "", "linkTarget is blank; leave it out to list without a link filter")
       .optional()
       .describe(
-        "Case-insensitive substring of a link's target — a URL, path, item key or note. Finds the items behind a PR URL in one call.",
+        "A link's target — a URL, path, item key or note — matched case-insensitively, as a substring unless linkMatch is 'exact'. Finds the items behind a PR URL in one call. A blank value is an error.",
       ),
     linkLabel: z
       .string()
+      .refine((s) => s.trim() !== "", "linkLabel is blank; leave it out to list without a link filter")
       .optional()
       .describe(
-        "Case-insensitive substring of a link's label, such as 'PR #12'. With linkTarget too, both must hold on the same link.",
+        "A link's label, such as 'PR #12', matched case-insensitively, as a substring unless linkMatch is 'exact'. With linkTarget too, both must hold on the same link. A blank value is an error.",
+      ),
+    linkMatch: z
+      .enum(["substring", "exact"])
+      .default("substring")
+      .describe(
+        "How linkTarget and linkLabel match. 'substring' (the default) lets 'PR #1' find 'PR #12'; 'exact' compares the whole value, trimmed and case-insensitively. Ignored without a link filter.",
       ),
     sort: z
       .enum(["work", "rank"])

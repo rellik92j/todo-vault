@@ -137,9 +137,14 @@ still match and it names none, the removal is refused and the error lists them.
 
 `listItems` finds items by their links: `linkTarget` and `linkLabel` are
 case-insensitive substrings, and when both are given they must hold on the
-same link. The filter decides per item, so an item with several matching links
-(several labels on one PR, say) comes back once. This reads links only and
-writes nothing, so it changes nothing an older build sees.
+same link. `linkMatch: "exact"` makes both compare the whole value instead
+(trimmed, any case), so `PR #1` stops finding `PR #12` and `…/pull/12` stops
+finding `…/pull/120`; without a link filter it is ignored. A blank or
+whitespace-only `linkTarget` or `linkLabel` is refused rather than read as no
+filter, because a caller that built it from a missing PR URL would otherwise
+get the whole vault back. The filter decides per item, so an item with several
+matching links (several labels on one PR, say) comes back once. This reads
+links only and writes nothing, so it changes nothing an older build sees.
 
 A build from before labels counted towards identity reads these files
 unchanged, but treats a second label on the same type and target as already

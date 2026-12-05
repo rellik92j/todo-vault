@@ -64,3 +64,31 @@ test("vault_list_items finds the items behind a PR in one call", async (t) => {
     [behind.key],
   );
 });
+
+test("vault_list_items matches a PR label exactly and refuses a blank one", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vault-mcp-list-links-"));
+  const setup = await Vault.init(root);
+  await setup.createProject({ key: "ACME", name: "Acme rollout" });
+  const one = await setup.createItem({ project: "ACME", summary: "Shipped in #1" });
+  const twelve = await setup.createItem({ project: "ACME", summary: "Shipped in #12" });
+  await setup.addLink(one.key, { type: "url", target: "https://github.com/acme/app/pull/1", label: "PR #1" });
+  await setup.addLink(twelve.key, { type: "url", target: "https://github.com/acme/app/pull/12", label: "PR #12" });
+
+  const client = await connect(root);
+  t.after(() => client.close());
+
+  const keys = (r: ToolResult) => r.structuredContent.items.map((i: { key: string }) => i.key).sort();
+
+  const substring = await call(client, "vault_list_items", { linkLabel: "PR #1" });
+  assert.deepEqual(keys(substring), [one.key, twelve.key].sort(), "the default is still substring");
+
+  // An unlisted argument would be stripped by the tool's schema and this would
+  // come back with both items.
+  const exact = await call(client, "vault_list_items", { linkLabel: "PR #1", linkMatch: "exact" });
+  assert.equal(exact.isError, undefined, exact.content[0]?.text);
+  assert.deepEqual(keys(exact), [one.key]);
+
+  const blank = await call(client, "vault_list_items", { linkLabel: "  " });
+  assert.equal(blank.isError, true, "a blank label must not list the whole vault");
+  assert.match(blank.content[0].text, /linkLabel is blank/);
+});
