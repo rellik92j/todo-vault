@@ -5273,3 +5273,60 @@ version, says nothing was done, and points to the likely cause: rebuild core
 plain typo. A missing or mistyped known argument keeps zod's own text. The
 protection starts only once the running servers are rebuilt from a checkout
 that has this, because an older server goes on stripping.
+
+## Claiming is one call, and still not a lock ✅ built
+
+An agent taking an item made three calls: `vault_update_item` for the
+assignee, `vault_transition_item` to `in_progress`, then `vault_get_item`,
+because the transition's response left out `assignee` and the claim could
+not be checked without a read. TV-5 in the agent vault.
+
+**`Vault.claim(key, agent)`** does the check and the write together. It
+refuses when someone else is the assignee, and the error names the holder
+and the status so the loser learns who has it without another call. It
+refuses when the item is not `todo`, naming the status: a `blocked` item
+someone parked is moved back to `todo` by its holder or the orchestrator,
+not taken. Otherwise it sets the assignee and moves to `in_progress` through
+`mergeUpdate`, so the startDate stamp, the transition table and drift
+marking are the ones every other update uses, in one write and one commit.
+A `todo` item already assigned to the same agent is claimed normally, since
+an orchestrator pre-assigning work is the common case. Names compare exactly
+after trimming; agent names are generated, and folding case would let two
+of them both believe they hold one item.
+
+**Claiming what you already hold succeeds without a write.** A worker that
+crashed between its claim and its own check should be able to call again
+and be told it holds the item, not be refused by its own claim. The response
+says `alreadyHeld: true`. Only `in_progress` counts: a `blocked` or
+`in_review` item the same agent holds is a transition, not a claim.
+
+**Not a lock, on purpose.** The item first asked for a cross-process
+exclusive-create marker. The user rescoped it after the trial: across about
+300 SA items no lost claim race was reported, because orchestrators name
+each worker's key. So the claim is a reload-then-check inside one process.
+The MCP server reloads just before the call, but two processes claiming one
+item in the same instant can both pass, and the later write wins. The tool
+description says so, and so does the doc comment. Readiness is not checked
+either: whether every `blocked-by` link is closed is TV-4's question, and a
+claim stays an ownership operation.
+
+**Responses.** `vault_claim` returns `brief(item)` (key, status, assignee,
+labels) plus `startDate` and `alreadyHeld`, built on the helper TV-8 added
+for write responses rather than a second projection. `vault_transition_item`
+keeps its `summarize` shape and adds `assignee`, null when unset, so a
+caller on the old three-call path can at least drop the read. The CLI has
+`vault claim KEY --agent NAME`. Nothing new is written to disk: a claim sets
+`assignee`, `status` and `startDate`, which every build already knows, so
+the only mixed-build effect is that an older MCP server has no `vault_claim`
+tool, and PROTOCOL.md keeps the three-call path as a fallback for it.
+
+**Tests.** `claim.test.ts` (9) covers a claim with one commit and a stamped
+startDate, an existing startDate kept, a same-agent pre-assignment, refusal
+when another agent holds it (file bytes and commit count unchanged), refusal
+for every non-todo status, the idempotent re-claim with no write and no
+commit, case-sensitive names, and blank or over-long names.
+`mcp-claim.test.ts` (4) drives a real stdio session: the response shape, a
+second agent refused, a claim made by another process seen after the reload,
+a blocked item refused, and the transition response carrying assignee both
+set and null. `cli.test.ts` gains two. Not verified: the desktop app, which
+has no claim action, and two live MCP servers racing for one item.
