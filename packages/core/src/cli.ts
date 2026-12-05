@@ -44,6 +44,8 @@ Usage: vault <command> [options]
   list                              List items
   show KEY                          Show one item with children and backlinks
   set KEY --status done             Update fields on an item
+  claim KEY --agent NAME            Assign a todo item and start it, unless
+                                    someone else already holds it
   done KEY                          Shorthand for --status done
   disregard KEY                     Close it as "not doing this"
   tick KEY [--on DATE] [--undo]     Log a recurring item as done for its period
@@ -667,6 +669,24 @@ async function main(): Promise<void> {
       if (removeLabels) patch.removeLabels = removeLabels;
       const item = await vault.updateItem(_[1], patch);
       process.stdout.write(`${item.key} updated -> ${item.status}\n`);
+      return;
+    }
+
+    case "claim": {
+      const key = _[1];
+      if (!key) throw new VaultError("Usage: vault claim KEY --agent NAME");
+      const agent = str(flags, "agent");
+      if (!agent) throw new VaultError("Pass --agent NAME: the name to claim the item under.");
+      const { item, alreadyHeld } = await vault.claim(key, agent);
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify({ ...item, alreadyHeld }, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          alreadyHeld
+            ? `${item.key} already held by ${item.assignee} -> ${item.status}\n`
+            : `${item.key} claimed by ${item.assignee} -> ${item.status}\n`,
+        );
+      }
       return;
     }
 

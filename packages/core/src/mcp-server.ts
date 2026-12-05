@@ -645,11 +645,14 @@ do not need to pass one — it comes back in the response. An item that already
 has a startDate keeps it, and one whose dueDate has already passed is left
 alone rather than failing the move.
 
+To take an item to work on, use vault_claim instead: it sets the assignee and
+moves to 'in_progress' in one call, and refuses if someone else holds it.
+
 Args:
   - key (string, required)
   - status (${STATUSES.join("|")}, required)
 
-Returns: { updated: { key, status, ... } }
+Returns: { updated: { key, status, assignee, ... } } — assignee is null when unset.
 
 Use when: "mark ACME-12 done", "I've started on the vendor task", "we're not doing ACME-4".`,
     inputSchema: strictArgs({ key: itemKey, status: z.enum(STATUSES) }),
@@ -657,7 +660,51 @@ Use when: "mark ACME-12 done", "I've started on the vendor task", "we're not doi
   },
   guard(async ({ key, status }) => {
     const item = await withFreshVault(() => vault.transition(key, status));
-    return ok({ updated: summarize(item) }, `${item.key} is now ${item.status}.`);
+    return ok(
+      { updated: { ...summarize(item), assignee: brief(item).assignee } },
+      `${item.key} is now ${item.status}.`,
+    );
+  }),
+);
+
+server.registerTool(
+  "vault_claim",
+  {
+    title: "Claim an item to work on",
+    description: `Take a 'todo' item for an agent: set its assignee and move it to 'in_progress' in one call, and get back what a claim check needs.
+
+Refuses, with the reason, when the item is already assigned to someone else (the error names the holder) or when it is not 'todo' (the error names its status; blocked, in_review, done and disregard items cannot be claimed). Take a refusal as a lost race and pick other work.
+
+A 'todo' item already assigned to the same agent is claimed normally. Claiming again an item the same agent already holds in 'in_progress' succeeds without writing anything and reports alreadyHeld: true, so a caller unsure whether its claim landed can simply call again.
+
+Moving to 'in_progress' stamps startDate to today if the item has none, as vault_transition_item does.
+
+This is a check-then-write against the vault reloaded just before the call, not a lock: two processes claiming the same item in the same instant can both succeed, and the later write wins. It does not check blocked-by links; whether an item is ready is a separate question.
+
+Args:
+  - key (string, required)
+  - agent (string, required, max 120): the name to claim it under; becomes the assignee
+
+Returns: { claimed: { key, status, assignee, labels, startDate?, alreadyHeld } }
+
+Use when: an agent is starting work on an item and needs to own it.`,
+    inputSchema: strictArgs({ key: itemKey, agent: z.string().min(1).max(120) }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  guard(async ({ key, agent }) => {
+    const { item, alreadyHeld } = await withFreshVault(() => vault.claim(key, agent));
+    return ok(
+      {
+        claimed: {
+          ...brief(item),
+          ...(item.startDate ? { startDate: item.startDate } : {}),
+          alreadyHeld,
+        },
+      },
+      alreadyHeld
+        ? `${item.key} is already held by ${item.assignee}; still ${item.status}.`
+        : `${item.key} claimed by ${item.assignee}; now ${item.status}.`,
+    );
   }),
 );
 

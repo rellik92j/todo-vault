@@ -983,6 +983,48 @@ export class Vault {
   }
 
   /**
+   * Take a `todo` item for `agent`: set the assignee and move it to
+   * `in_progress` (startDate is stamped by mergeUpdate's usual rule) in one
+   * write and one commit.
+   *
+   * Refused when someone else holds the item, naming the holder, and when the
+   * item is not `todo`, naming its status. A `todo` item already assigned to
+   * this same agent (an orchestrator pre-assigning it) is claimed normally.
+   * Calling again for an item this agent already holds in `in_progress` is
+   * a success that writes nothing and reports `alreadyHeld`, so a worker that
+   * crashed between its claim and its own check can simply claim again.
+   *
+   * This is a check against the vault as last loaded, not a lock. The MCP
+   * server reloads just before calling it, but two processes claiming the same
+   * item in the same instant can both pass the check, and the later write
+   * wins. Readiness (open blocked-by links) is not checked here either.
+   */
+  async claim(key: string, agent: string): Promise<{ item: Item; alreadyHeld: boolean }> {
+    const name = agent.trim();
+    if (!name) throw new VaultError("An agent name is required to claim an item.");
+    if (name.length > 120) {
+      throw new VaultError("An agent name can be at most 120 characters, the same as an assignee.");
+    }
+    const existing = this.getItem(key);
+    const holder = existing.assignee?.trim() || undefined;
+
+    if (holder && holder !== name) {
+      throw new VaultError(`${key} is already claimed by ${holder} (status ${existing.status}).`);
+    }
+    if (holder === name && existing.status === "in_progress") {
+      return { item: existing, alreadyHeld: true };
+    }
+    if (existing.status !== "todo") {
+      throw new VaultError(`${key} is ${existing.status}, not todo, so it cannot be claimed.`);
+    }
+    const item = await this.persist(
+      this.mergeUpdate(key, { assignee: name, status: "in_progress" }),
+      `Claim ${key} for ${name}`,
+    );
+    return { item, alreadyHeld: false };
+  }
+
+  /**
    * Record that a recurring item was done for the period containing `on`.
    *
    * Deliberately not a status change. `done` means "this item is finished and

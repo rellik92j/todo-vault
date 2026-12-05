@@ -173,6 +173,33 @@ test("vault list refuses a link filter flag with no value", async () => {
   }
 });
 
+test("vault claim KEY --agent NAME claims, and a second agent is refused", async () => {
+  const dir = await gitVault();
+  const before = await commitCount(dir);
+  const out = await vault(["--git", "claim", "ACME-1", "--agent", "core-worker@a", "--vault", dir]);
+  assert.match(out, /ACME-1 claimed by core-worker@a -> in_progress/);
+  assert.equal(await commitCount(dir), before + 1);
+  const item = (await Vault.open(dir)).getItem("ACME-1");
+  assert.equal(item.assignee, "core-worker@a");
+  assert.equal(item.status, "in_progress");
+
+  const again = JSON.parse(await vault(["--json", "claim", "ACME-1", "--agent", "core-worker@a", "--vault", dir]));
+  assert.equal(again.alreadyHeld, true);
+  assert.equal(again.assignee, "core-worker@a");
+
+  await assert.rejects(
+    vault(["claim", "ACME-1", "--agent", "core-worker@b", "--vault", dir]),
+    /already claimed by core-worker@a/,
+  );
+});
+
+test("vault claim without --agent or without KEY is an error", async () => {
+  const dir = await gitVault();
+  await assert.rejects(vault(["claim", "ACME-1", "--vault", dir]), /Pass --agent NAME/);
+  await assert.rejects(vault(["claim", "--agent", "core-worker@a", "--vault", dir]), /Usage: vault claim KEY --agent NAME/);
+  assert.equal((await Vault.open(dir)).getItem("ACME-1").status, "todo");
+});
+
 test("vault --git git-status reports auto-commit as requested", async () => {
   const dir = await gitVault();
   const status = JSON.parse(await vault(["--git", "--json", "git-status", "--vault", dir])) as {
