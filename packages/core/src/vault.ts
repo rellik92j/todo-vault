@@ -946,6 +946,9 @@ export class Vault {
             parentChanged,
           )
         : undefined;
+    // Moving this item also gives everything beneath it new ancestors, and a
+    // descendant already waiting on one of them would never become ready.
+    if (parentChanged) this.assertNoDescendantWaitsOnAncestor(key, nextParent);
 
     const merged: Record<string, unknown> = { ...existing };
     for (const [field, value] of Object.entries(patch)) {
@@ -2304,6 +2307,14 @@ export class Vault {
         throw new VaultError(`${opts.parent} is inside the subtree being moved`);
       }
       this.assertParentValid(item.type, opts.parent, key);
+      const newAncestors = new Set(this.ancestorChain(opts.parent));
+      const waitsOnParent = item.dependsOn.find((d) => newAncestors.has(d));
+      if (waitsOnParent) {
+        throw new VaultError(
+          `${key} cannot go under ${opts.parent}: it depends on ${waitsOnParent}, which would become one of its parents and cannot close until it does`,
+        );
+      }
+      this.assertNoDescendantWaitsOnAncestor(key, opts.parent);
       finalParent = opts.parent;
     } else if (leavingParent) {
       if (item.type === "subtask") {
@@ -2959,6 +2970,53 @@ export class Vault {
 
     if (selfKey) this.assertNoDependencyCycle(selfKey, added);
     return deps;
+  }
+
+  /** The chain of parents above `parent`, `parent` itself included. */
+  private ancestorChain(parent: string | undefined): string[] {
+    const chain: string[] = [];
+    for (let cursor = parent; cursor && !chain.includes(cursor); ) {
+      chain.push(cursor);
+      cursor = this.items.get(cursor)?.parent;
+    }
+    return chain;
+  }
+
+  /**
+   * Refuses putting `key` under `newParent` when an item beneath `key` waits
+   * on one of the ancestors the move gives it: that ancestor cannot close
+   * until the descendant does, so the descendant could never become ready.
+   * `key`'s own list is checked by checkDependsOn; this covers its subtree,
+   * whose parents do not change but whose ancestors do.
+   */
+  private assertNoDescendantWaitsOnAncestor(key: string, newParent: string | undefined): void {
+    const ancestors = new Set(this.ancestorChain(newParent));
+    if (!ancestors.size) return;
+    for (const below of this.descendants(key)) {
+      const dep = below.dependsOn.find((d) => ancestors.has(d));
+      if (dep) {
+        throw new VaultError(
+          `Cannot put ${key} under ${newParent}: ${below.key}, beneath ${key}, depends on ${dep}, which would become one of its parents and cannot close until it does`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Items that depend on one of their own ancestors, which can never close
+   * first, so the item is never ready. A write refuses this, but a hand edit
+   * or an older build's re-parent can leave one on disk. For `vault doctor`.
+   */
+  dependenciesOnAncestors(): { key: string; ancestor: string }[] {
+    this.assertLoaded();
+    const found: { key: string; ancestor: string }[] = [];
+    for (const item of this.items.values()) {
+      const ancestors = new Set(this.ancestorChain(item.parent));
+      for (const dep of item.dependsOn) {
+        if (ancestors.has(dep)) found.push({ key: item.key, ancestor: dep });
+      }
+    }
+    return found.sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }));
   }
 
   /**

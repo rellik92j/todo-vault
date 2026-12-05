@@ -196,17 +196,23 @@ test("vault ready lists only what can start, and set --add-depends-on changes th
   assert.deepEqual(await ready(), ["ACME-2", "ACME-3"]);
 });
 
-test("vault doctor reports a missing dependency and a cycle left on disk", async () => {
+test("vault doctor reports a missing dependency, a cycle and a dependency on a parent left on disk", async () => {
   const dir = await gitVault();
   const v = await Vault.open(dir);
   await v.createItem({ project: "ACME", summary: "Second", dependsOn: ["ACME-1"] });
+  await v.createItem({ project: "ACME", type: "epic", summary: "Epic" });
+  await v.createItem({ project: "ACME", summary: "Under the epic", parent: "ACME-3" });
   // Close the loop by hand, as an edit outside the vault's own checks would.
   const file = v.itemPath("ACME-1");
   const raw = await fs.readFile(file, "utf8");
   await fs.writeFile(file, raw.replace(/^cadence: none$/m, "cadence: none\ndependsOn:\n  - ACME-2\n  - ACME-9"), "utf8");
+  const child = v.itemPath("ACME-4");
+  const childRaw = await fs.readFile(child, "utf8");
+  await fs.writeFile(child, childRaw.replace(/^cadence: none$/m, "cadence: none\ndependsOn:\n  - ACME-3"), "utf8");
   await assert.rejects(vault(["doctor", "--vault", dir]), (err: { stdout: string }) => {
     assert.match(err.stdout, /ACME-1 depends on missing item ACME-9/);
     assert.match(err.stdout, /dependency cycle.*ACME-1 -> ACME-2 -> ACME-1/);
+    assert.match(err.stdout, /ACME-4 depends on ACME-3, one of its own parents/);
     return true;
   });
 });

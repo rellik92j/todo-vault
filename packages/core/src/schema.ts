@@ -37,6 +37,25 @@ export const itemKey = z
   .string()
   .regex(ITEM_KEY_RE, "Item keys look like ACME-42");
 
+/**
+ * Reads a hand-editable list of item keys without ever rejecting the file:
+ * an empty value (null) is no keys, a single string is a list of one, and a
+ * number is kept as its text. Anything else in the list is dropped, and a
+ * value of any other shape reads as no keys. The keys themselves are not
+ * checked here; that happens on write (checkDependsOn), and a string naming
+ * no item counts as unmet and is reported by doctor.
+ */
+function lenientKeyList(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  const asText = (v: unknown) =>
+    typeof v === "string" ? v : typeof v === "number" ? String(v) : undefined;
+  if (Array.isArray(value)) {
+    return value.map(asText).filter((v): v is string => v !== undefined);
+  }
+  const single = asText(value);
+  return single === undefined ? [] : [single];
+}
+
 /*
  * Each nested block is declared as a `...Shape`, which is its field list and
  * gives the exported types, and a passthrough `...Schema`, which is what a file
@@ -182,8 +201,7 @@ const ItemFrontmatterShape = z
         "Manual sort position within the project. Sparse by design — gaps of ~1000 — so a drag rewrites one file. Local only.",
       ),
     dependsOn: z
-      .array(itemKey)
-      .default([])
+      .preprocess(lenientKeyList, z.array(z.string()).default([]))
       .describe(
         "Keys of items that must be done or disregarded before this one is ready to start. Checked on write (each key exists, no cycle, not the item itself or one of its ancestors); tolerated on read, where a key naming no item counts as unmet. Local only.",
       ),

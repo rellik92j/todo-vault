@@ -401,6 +401,11 @@ async function main(): Promise<void> {
       for (const cycle of vault.dependencyCycles()) {
         dangling.push(`dependency cycle, so none of these is ever ready: ${cycle.join(" -> ")}`);
       }
+      // Likewise a dependency on one's own parent: refused on write, but an
+      // older build's re-parent or a hand edit can still make one.
+      for (const { key, ancestor } of vault.dependenciesOnAncestors()) {
+        dangling.push(`${key} depends on ${ancestor}, one of its own parents, so it is never ready`);
+      }
       const problems = [...errors, ...scratch.errors, ...dangling];
       if (!problems.length) {
         process.stdout.write("No problems found.\n");

@@ -5383,7 +5383,7 @@ A current server echoes `dependsOn` in the reply whenever the call passed one,
 even when nothing changed, which makes its absence the caller's signal. It is
 echoed only then, so the TV-8 reply stays brief otherwise.
 
-**Tests.** `ready.test.ts` has 15: the basic set; a chain that becomes ready
+**Tests.** `ready.test.ts` has 18: the basic set; a chain that becomes ready
 one link at a time; a disregarded blocker met and blocked or in-progress ones
 not; a dependency across projects; umbrellas, cadence and future starts
 excluded; work order unchanged by `moveItem`; a missing key refused on write
@@ -5399,4 +5399,19 @@ older build itself (`fdc3afd`) was run by hand: it kept the list through
 update, transition, comment, link and label edits, refused the argument in
 core, and left a dangling key after renaming the project. Not verified: the
 desktop app, which shows dependents under "Linked from" through `backlinks`
-but was not opened, and an older MCP server over stdio.
+but was not opened.
+
+**Review fixes.** The first version read `dependsOn` with the same
+`z.array(itemKey)` it validated writes with, so an empty `dependsOn:` (null),
+a single key written without a list, or a lowercase key made the whole item
+fail to load, which the build before the field did not do. Reading now goes
+through `lenientKeyList`: null is no keys, a string is a list of one, any
+string is kept, and only the write path checks that a key names an item. The
+ancestor rule also had a hole: it ran when an item's own parent changed, but
+moving the item's parent (or any ancestor) gives every descendant new
+ancestors too. A parent change, in `updateItem` and in `moveItemsToProject`,
+now refuses when something beneath the moved item waits on one of its new
+ancestors, and `vault doctor` reports a dependency on an ancestor that an
+older build's re-parent or a hand edit left on disk. The reviewer ran the
+older MCP server over stdio and confirmed it answers ok with no `dependsOn`
+echo, as the tool description says.

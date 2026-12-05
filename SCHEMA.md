@@ -259,7 +259,8 @@ what it was before the field existed. A key may name an item in any project.
 - one of the item's ancestors (its parent, its parent's parent). The ancestor
   cannot close until this item does, so this item could never be ready.
   Re-parenting an item under something it depends on is refused for the same
-  reason;
+  reason, and so is moving an item (into another project too) when something
+  beneath it depends on one of the ancestors the move gives it;
 - a key whose own dependencies lead back to this item. The error names the loop,
   e.g. `TV-5 -> TV-4 -> TV-5`.
 
@@ -270,9 +271,12 @@ list. `dependsOn` on an update replaces the list (`[]` clears it);
 `addLabels`/`removeLabels` (see Concurrency).
 
 **Tolerated on read.** A file is never rejected for what its `dependsOn` says.
-A key that names no item (a hand edit, a trashed item, or an older build's
-re-key; see below) counts as **unmet**, never as met, and `vault doctor` reports
-it, along with any loop left on disk.
+An empty value reads as no keys, a single key written without a list
+(`dependsOn: TV-8`) as a list of one, and any string is kept as written, even
+one not shaped like a key. A key that names no item (a hand edit such as a
+lowercase key, a trashed item, or an older build's re-key; see below) counts
+as **unmet**, never as met, and `vault doctor` reports it, along with any loop
+left on disk and any dependency on the item's own ancestor.
 
 **The ready set.** `Vault.isReady(item)`, `listItems({ ready: true })`,
 `vault_ready` and `vault ready` agree on it. An item is ready when all of these
@@ -304,6 +308,12 @@ Items whose `dependsOn` names an item are listed in that item's backlinks, and
   know (a `vault doctor` notice). Every write it makes (update, transition,
   comment, link, label edits) writes the list back unchanged, as for any unknown
   field (see Extending it).
+- When it rewrites an item it moves `dependsOn` to the end of the frontmatter,
+  after the fields it knows, and the next write by a current build moves it
+  back after `rank`. The value is unchanged; the cost is a one-line reorder in
+  the file's diff each time the two builds take turns.
+- It does not check dependencies when it re-parents an item, so it can leave
+  an item depending on its new ancestor, which `vault doctor` reports.
 - It does not rewrite `dependsOn` on a re-key. After an older build renames a
   project or moves an item, a dependency on a moved item names the old key,
   which counts as unmet: the dependent drops out of the ready set until someone

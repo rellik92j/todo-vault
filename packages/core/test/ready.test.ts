@@ -166,6 +166,87 @@ test("an item cannot depend on one of its parents, by dependency or by re-parent
   await assert.rejects(vault.updateItem(loose.key, { parent: otherEpic.key }), /is one of its parents/);
 });
 
+test("moving a parent under an item one of its descendants waits on is refused", async () => {
+  // The reviewer's case: subtask Z under task T waits on epic E, then T is
+  // moved under E. Z's own parent never changes, but E becomes its ancestor.
+  const vault = await tmpVault();
+  const e = await vault.createItem({ project: "ACME", type: "epic", summary: "E" });
+  const t = await vault.createItem({ project: "ACME", summary: "T" });
+  const z = await vault.createItem({ project: "ACME", type: "subtask", summary: "Z", parent: t.key, dependsOn: [e.key] });
+  const before = await fs.readFile(vault.itemPath(t.key), "utf8");
+
+  await assert.rejects(
+    vault.updateItem(t.key, { parent: e.key }),
+    new RegExp(`Cannot put ${t.key} under ${e.key}: ${z.key}, beneath ${t.key}, depends on ${e.key}`),
+  );
+  assert.equal(await fs.readFile(vault.itemPath(t.key), "utf8"), before, "file bytes unchanged");
+  assert.equal(vault.getItem(t.key).parent, undefined);
+
+  // The same move into another project, under a parent there, is refused too.
+  await vault.createProject({ key: "OPS", name: "Ops" });
+  const opsEpic = await vault.createItem({ project: "OPS", type: "epic", summary: "Ops epic" });
+  await vault.updateItem(z.key, { addDependsOn: [opsEpic.key] });
+  await assert.rejects(
+    vault.moveItemsToProject(t.key, "OPS", { parent: opsEpic.key }),
+    new RegExp(`${z.key}, beneath ${t.key}, depends on ${opsEpic.key}`),
+  );
+  assert.equal(vault.getItem(t.key).project, "ACME");
+  assert.deepEqual(vault.dependenciesOnAncestors(), []);
+});
+
+test("doctor's check finds a dependency on an ancestor left on disk", async () => {
+  // What an older build's re-parent leaves behind: it does not know dependsOn.
+  const vault = await tmpVault();
+  const e = await vault.createItem({ project: "ACME", type: "epic", summary: "E" });
+  const t = await vault.createItem({ project: "ACME", summary: "T" });
+  const z = await vault.createItem({ project: "ACME", type: "subtask", summary: "Z", parent: t.key, dependsOn: [e.key] });
+  const file = vault.itemPath(t.key);
+  const raw = await fs.readFile(file, "utf8");
+  await fs.writeFile(file, raw.replace(/^cadence: none$/m, `cadence: none\nparent: ${e.key}`), "utf8");
+  await vault.load();
+  assert.equal(vault.getItem(t.key).parent, e.key);
+  assert.deepEqual(vault.dependenciesOnAncestors(), [{ key: z.key, ancestor: e.key }]);
+});
+
+test("a malformed dependsOn written by hand still loads", async () => {
+  // A file is never rejected for what its dependsOn says (SCHEMA.md). The
+  // build before the field loaded all three of these; so must this one.
+  const vault = await tmpVault();
+  const a = await vault.createItem({ project: "ACME", summary: "A" });
+  const empty = await vault.createItem({ project: "ACME", summary: "Empty value" });
+  const scalar = await vault.createItem({ project: "ACME", summary: "Single string" });
+  const lower = await vault.createItem({ project: "ACME", summary: "Lowercase key" });
+  const cases: [string, string][] = [
+    [empty.key, "dependsOn:"],
+    [scalar.key, `dependsOn: ${a.key}`],
+    [lower.key, "dependsOn:\n  - acme-1"],
+  ];
+  for (const [key, yaml] of cases) {
+    const file = vault.itemPath(key);
+    const raw = await fs.readFile(file, "utf8");
+    await fs.writeFile(file, raw.replace(/^cadence: none$/m, `cadence: none\n${yaml}`), "utf8");
+  }
+
+  const { errors } = await vault.load();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(vault.getItem(empty.key).dependsOn, []);
+  assert.deepEqual(vault.getItem(scalar.key).dependsOn, [a.key]);
+  assert.deepEqual(vault.getItem(lower.key).dependsOn, ["acme-1"]);
+  assert.equal(vault.listItems({ limit: 500 }).total, 4, "every item is listed");
+
+  // Null reads as none, so it is ready; the single string waits on A; the
+  // lowercase key names no item, so it counts as unmet.
+  assert.deepEqual(readyKeys(vault).sort(), [a.key, empty.key].sort());
+  await vault.transition(a.key, "done");
+  assert.deepEqual(readyKeys(vault).sort(), [empty.key, scalar.key].sort());
+
+  // A later write keeps the lowercase key (it is not being added), and still
+  // refuses one newly added.
+  const lowerNext = await vault.updateItem(lower.key, { summary: "Still lowercase" });
+  assert.deepEqual(lowerNext.dependsOn, ["acme-1"]);
+  await assert.rejects(vault.updateItem(lower.key, { addDependsOn: ["acme-2"] }));
+});
+
 test("duplicates fold, and add/remove apply to the list as loaded", async () => {
   const vault = await tmpVault();
   const a = await vault.createItem({ project: "ACME", summary: "A" });
