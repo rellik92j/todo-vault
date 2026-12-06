@@ -1974,6 +1974,36 @@ test("work order and rank order stay separate sorts", async () => {
   );
 });
 
+test("a rank listing across projects groups by project in sidebar order", async () => {
+  const vault = await tmpVault();
+  await vault.createProject({ key: "OPS", name: "Ops" });
+  const acme = [];
+  const ops = [];
+  for (const s of ["A1", "A2", "A3"]) acme.push(await vault.createItem({ project: "ACME", summary: s }));
+  for (const s of ["O1", "O2", "O3"]) ops.push(await vault.createItem({ project: "OPS", summary: s }));
+
+  // Both projects get ranks from the same gap, so raw rank numbers overlap.
+  await vault.moveItem(acme[2].key, { before: acme[0].key });
+  await vault.moveItem(ops[0].key, {});
+  const order = () => vault.listItems({ sort: "rank" }).items.map((i) => i.summary);
+  assert.deepEqual(order(), ["A3", "A1", "A2", "O2", "O3", "O1"], "one column after the other, never interleaved");
+
+  // Sidebar order decides which column comes first.
+  await vault.moveProject("OPS", { before: "ACME" });
+  assert.deepEqual(order(), ["O2", "O3", "O1", "A3", "A1", "A2"]);
+
+  // A single-project listing is the column itself.
+  assert.deepEqual(
+    vault.listItems({ sort: "rank", project: "ACME" }).items.map((i) => i.summary),
+    ["A3", "A1", "A2"],
+  );
+  // Work order is untouched by the grouping: keys sort ACME before OPS.
+  assert.deepEqual(
+    vault.listItems({ sort: "work" }).items.map((i) => i.summary),
+    ["A1", "A2", "A3", "O1", "O2", "O3"],
+  );
+});
+
 // -------------------------------------------------------------------- trash
 
 test("deleteItem trashes rather than destroys, and restores", async () => {

@@ -335,9 +335,13 @@ Args:
   - linkLabel (string, optional): a link's label, e.g. "PR #12", matched case-insensitively. With linkTarget too, both must hold on the same link. An item with several matching links is still returned once.
   - linkMatch ('substring'|'exact', default 'substring'): how linkTarget and linkLabel match. A substring lets "PR #1" also find "PR #12" and ".../pull/12" find ".../pull/120"; 'exact' compares the whole value (trimmed, any case). Ignored without a link filter.
     A blank or whitespace-only linkTarget or linkLabel is an error, not "no filter" — leave the argument out to list without one.
+  - sort ('work'|'rank', default 'work'): the order of the rows.
+      work — work order: items with a due date first, earliest first; then by priority, highest first; then by key number.
+      rank — the manual order vault_move_item sets, as a board column shows it: ranked items in their set order, then never-ranked items in work order, with done and disregard items last. Ranks are per project, so pass project with it; across several projects the rows are grouped by project in sidebar order, each group in its own manual order.
   - limit (number, 1-500, default 100), offset (number, default 0)
 
-Returns: { total, count, offset, items: [{ key, type, summary, status, priority, dueDate?, ... }], has_more }
+Returns: { total, count, offset, sort, items: [{ key, type, summary, status, priority, dueDate?, ... }], has_more }
+  - sort: the order the rows are in, echoed on every reply. A server too old to know the argument drops it and answers in work order with no error, so a reply without sort was not sorted by rank.
 
 Use when: "what's open on ACME", "show me everything blocked", "find the task about the vendor SOW".
 Don't use when: you want today's or this week's priorities — vault_get_agenda is better.`,
@@ -360,6 +364,7 @@ Don't use when: you want today's or this week's priorities — vault_get_agenda 
       linkTarget: z.string().optional(),
       linkLabel: z.string().optional(),
       linkMatch: z.enum(["substring", "exact"]).optional(),
+      sort: z.enum(["work", "rank"]).default("work"),
       limit: z.number().int().min(1).max(500).default(100),
       offset: z.number().int().min(0).default(0),
     }),
@@ -372,6 +377,7 @@ Don't use when: you want today's or this week's priorities — vault_get_agenda 
       total,
       count: items.length,
       offset: args.offset,
+      sort: args.sort,
       items: items.map(summarize),
       has_more: total > args.offset + items.length,
     });
@@ -427,7 +433,7 @@ An item is ready when all of these hold:
   - it is not recurring (cadence 'none'), since recurring work is ticked off rather than claimed
   - its startDate, if it has one, is not after today
 
-Work order: items with a due date first, earliest first; then by priority, highest first; then by key number. It does not read the manual order vault_move_item sets.
+Work order: items with a due date first, earliest first; then by priority, highest first; then by key number. It does not read the manual order vault_move_item sets, and takes no sort, so what to claim next never depends on whether someone has ranked a column. For the manual order, use vault_list_items with sort: 'rank'.
 
 Args:
   - project (string, optional): project key, e.g. "ACME"
@@ -1483,7 +1489,9 @@ server.registerTool(
   "vault_move_item",
   {
     title: "Reorder an item by hand",
-    description: `Set an item's manual position within its project — the order a board column shows when read with sort 'rank'.
+    description: `Set an item's manual position within its project — the order a board column shows.
+
+To read this order back, call vault_list_items with sort: 'rank' (and the item's project). vault_ready, vault_prime and the default vault_list_items listing use work order and ignore it.
 
 Positions are list positions, not rank numbers: give the neighbours it should land between. Naming one side is enough — 'before' means IMMEDIATELY before that item. Naming neither sends it to the end.
 

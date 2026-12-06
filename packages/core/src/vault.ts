@@ -566,7 +566,26 @@ export class Vault {
       return true;
     });
 
-    matched.sort(filter.sort === "rank" ? compareByRank : sortByWorkOrder);
+    /*
+     * Ranks are per project and every project numbers its own from the same
+     * gap, so comparing ranks across projects would interleave columns into a
+     * meaningless order. A rank listing that spans projects therefore groups by
+     * project first, in the sidebar's order (listProjects), and applies the
+     * column order within each. A listing filtered to one project is
+     * unaffected, since every item shares the same group.
+     */
+    if (filter.sort === "rank") {
+      const projectOrder = new Map(this.listProjects().map((p, i) => [p.key, i]));
+      const groupOf = (item: Item) => projectOrder.get(item.project) ?? projectOrder.size;
+      matched.sort((a, b) => {
+        const group = groupOf(a) - groupOf(b);
+        if (group !== 0) return group;
+        if (a.project !== b.project) return a.project.localeCompare(b.project);
+        return compareByRank(a, b);
+      });
+    } else {
+      matched.sort(sortByWorkOrder);
+    }
     return {
       total: matched.length,
       items: matched.slice(filter.offset, filter.offset + filter.limit),
