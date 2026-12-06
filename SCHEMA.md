@@ -757,9 +757,12 @@ rebuild one of those blocks keep it as well:
   are. A link that already exists is not rebuilt: `addLink` with the same type,
   target and label returns the item unchanged.
 - `removeLink` drops the whole entry, unknown fields included, because removing
-  it was the request. There is no relabel in place; relabelling a link is a
-  remove and an add, so the new entry starts without the old one's unknown
-  fields.
+  it was the request.
+- `relabelLink` changes a link's label in place. It copies the stored entry
+  with the new label, so the link keeps its `addedAt`, its position in the list
+  and any unknown field; only `label` differs. An empty new label removes the
+  `label` key rather than storing `""`. Like any link change, it marks a pushed
+  item `drifted`.
 
 Input is not a file from a newer build. A link passed to `createItem` is still
 checked strictly, so an unknown key there is rejected as a mistake.

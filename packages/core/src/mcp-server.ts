@@ -1001,7 +1001,9 @@ Returns: { key, added, skipped, linkCount, results: [{ type, target, label?, add
 
 A link is identified by type, target and label together, so one item can carry several links to the same target under different labels (say both 'discovered-from' and 'blocked-by' the same item). Repeating a link that already exists with the same label stores nothing and counts as skipped.
 
-Links of type 'item' are validated against the vault and produce backlinks on the other item. All or nothing: if any 'item' target does not exist, no link is added and the error lists the missing keys.`,
+Links of type 'item' are validated against the vault and produce backlinks on the other item. All or nothing: if any 'item' target does not exist, no link is added and the error lists the missing keys.
+
+To change a link's label, use vault_relabel_link; removing and re-adding loses its date and position.`,
     inputSchema: strictArgs({
       key: itemKey,
       type: linkType.optional(),
@@ -1070,7 +1072,9 @@ Returns: { key, removed, linkCount } — how many links went, and how many the i
 
 Both type and target are required because two links may share a target under different types; only the one you name is removed. One type and target can also carry several labels (say 'discovered-from' and 'blocked-by' to the same item). If more than one matches and no label is given, nothing is removed and the error lists the labels to choose from. Call vault_get_item first if you are unsure of the exact target string.
 
-Removing an 'item' link removes the backlink on the other item with it. A file attached with copy: false is recorded as a 'file' link and can be removed this way; a copied attachment cannot be removed at all.`,
+Removing an 'item' link removes the backlink on the other item with it. A file attached with copy: false is recorded as a 'file' link and can be removed this way; a copied attachment cannot be removed at all.
+
+To change a link's label, use vault_relabel_link; removing and re-adding loses its date and position.`,
     inputSchema: strictArgs({
       key: itemKey,
       type: z.enum(["url", "file", "folder", "item", "outlook", "note"]),
@@ -1089,6 +1093,49 @@ Removing an 'item' link removes the backlink on the other item with it. A file a
     return ok(
       { key: item.key, removed, linkCount: item.links.length },
       `Removed ${type} link${labelled} from ${item.key}.`,
+    );
+  }),
+);
+
+server.registerTool(
+  "vault_relabel_link",
+  {
+    title: "Change a link's label",
+    description: `Change the label of one link on an item, in place. The link keeps the date it was added, its position in the item's list, and anything else stored on it; only the label changes. Removing the link and adding it again would lose the date and move it to the end.
+
+Args:
+  - key (string, required)
+  - type ('url'|'file'|'folder'|'item'|'outlook'|'note', required): the link's type
+  - target (string, required): must match the recorded target exactly
+  - label (string, optional): the link's current label, to pick one of several links with this type and target; "" names the unlabelled one
+  - newLabel (string, required, max 200): the label it should have; "" removes the label
+
+Returns: { key, changed, link: { type, target, label? } }
+  changed is false when the link already had newLabel, and nothing is written. link is the link as it now stands.
+
+If more than one link has this type and target and no label is given, nothing changes and the error lists the labels to choose from. A newLabel that another link with the same type and target already carries is refused, since a link is identified by type, target and label together. Relabelling a link on an item already pushed to Jira marks it drifted, as any link change does.
+
+Use when: a link was filed under the wrong label ('blocked-by' that should be 'discovered-from', a 'PR #12' that should be 'PR #13').`,
+    inputSchema: strictArgs({
+      key: itemKey,
+      type: linkType,
+      target: z.string().min(1),
+      label: z.string().max(200).optional(),
+      newLabel: z.string().max(200),
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  guard(async ({ key, type, target, label, newLabel }) => {
+    const { item, changed } = await withFreshVault(() =>
+      vault.relabelLink(key, { type, target, label, newLabel }),
+    );
+    const link = { type, target, ...(newLabel !== "" ? { label: newLabel } : {}) };
+    const now = newLabel === "" ? "without a label" : `labelled "${newLabel}"`;
+    return ok(
+      { key: item.key, changed, link },
+      changed
+        ? `Relabelled the ${type} link to ${target} on ${item.key}; it is now ${now}.`
+        : `The ${type} link to ${target} on ${item.key} is already ${now}; nothing was changed.`,
     );
   }),
 );
