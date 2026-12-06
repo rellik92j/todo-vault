@@ -133,11 +133,14 @@ for a single link, and `added: false` in that link's entry of `results`). A
 repeat within one `targets` batch is skipped the same way. A batch is checked
 whole before it is written: one missing `item` target and none of it is stored.
 
-Removal matches on target, and additionally on type and label when given. The
-desktop ✕ passes neither and clears every link to that target, because the
-person clicked a row they could see. `vault_unlink_item` always names a type,
-because an agent undoing its own write cannot see the rows; if several labels
-still match and it names none, the removal is refused and the error lists them.
+Removal matches on target, and additionally on type and label when given. It
+removes the one link those name: when they match more than one, the removal is
+refused, the error lists what matched, and nothing is removed. The desktop ✕
+passes the clicked row's type, target and label, so it removes that row alone.
+`vault_unlink_item` always names a type; if several labels still match and it
+names none, the error lists them. A call that names a type and a label removes
+every entry with that identity, which only matters when a hand edit has left
+two (one with no label and one with `label: ""`).
 A link's label can be changed in place with `relabelLink` (`vault_relabel_link`),
 which keeps its date, position and unknown fields; see "Extending it".
 
