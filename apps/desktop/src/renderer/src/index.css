@@ -170,6 +170,10 @@ button {
   display: grid;
   grid-template-columns: 236px 1fr;
   height: 100%;
+  /* The two fixed side panels' widths, named once so what pads clear of a
+     panel (the banners, the scratch content) cannot drift from the panel. */
+  --detail-width: min(520px, 46vw);
+  --promote-width: min(460px, 44vw);
 }
 
 .sidebar {
@@ -622,6 +626,19 @@ button:focus-visible {
 
 .banner-close:hover {
   color: var(--text);
+}
+
+/* A side panel is fixed over the main pane's right end, so a banner spanning
+   the pane had its text run under the panel and its Dismiss button covered
+   by it: every refusal a detail-panel edit raised could be read but not
+   dismissed without closing the panel. The banner keeps its full-width
+   background and moves its content clear of the panel instead. */
+.main-beside-detail > .banner {
+  padding-right: calc(var(--detail-width) + 16px);
+}
+
+.main-beside-promote > .banner {
+  padding-right: calc(var(--promote-width) + 16px);
 }
 
 /* ----------------------------------------------------------------- table */
@@ -1503,7 +1520,7 @@ button:focus-visible {
   top: 0;
   right: 0;
   bottom: 0;
-  width: min(520px, 46vw);
+  width: var(--detail-width);
   display: flex;
   flex-direction: column;
   background: var(--bg-raised);
@@ -3326,7 +3343,7 @@ kbd.pill {
   top: 0;
   right: 0;
   bottom: 0;
-  width: min(460px, 44vw);
+  width: var(--promote-width);
   display: flex;
   flex-direction: column;
   background: var(--bg-raised);
@@ -3335,7 +3352,7 @@ kbd.pill {
 }
 
 .content-with-promote {
-  padding-right: min(460px, 44vw);
+  padding-right: var(--promote-width);
 }
 
 .promote-title {

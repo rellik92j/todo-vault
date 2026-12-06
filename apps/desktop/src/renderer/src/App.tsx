@@ -1430,7 +1430,14 @@ export function App(): React.JSX.Element {
         </div>
       </nav>
 
-      <main className="main">
+      {/* The side panels are position: fixed over the main pane's right end,
+          so a banner's own Dismiss button would sit under them. These classes
+          pad the banners clear of whichever panel is open. */}
+      <main
+        className={`main${detailItem ? " main-beside-detail" : ""}${
+          view === "scratch" && panelNote ? " main-beside-promote" : ""
+        }`}
+      >
         <div className="toolbar">
           <div className="tabs" role="tablist">
             {(["backlog", "board", "agenda", "calendar", "history"] as const).map((candidate, index) => (
