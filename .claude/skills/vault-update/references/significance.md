@@ -10,7 +10,8 @@ wrong — to every write tool.
 | `summary` rewritten by you | Confirm — show both |
 | `description` added to | Apply |
 | `description` replaced, where one already exists | Confirm — the old text isn't recoverable from here |
-| `labels` | Apply — **after** a read-modify-write (trap 1) |
+| Add or drop a label (`addLabels` / `removeLabels`) | Apply — no read first (trap 1) |
+| `labels`, replacing the whole list | Apply, no confirmation (trap 1) |
 | `status` → `todo` / `in_progress` / `in_review` / `blocked` | Apply |
 | `status` → `done` / `disregard` | Apply when named; confirm when inferred |
 | `status` → `done` on an item **with a cadence** | Always confirm, and offer `vault_tick_item` instead (trap 5) |

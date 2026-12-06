@@ -13,9 +13,10 @@ to just do it or to ask first.
 ## 1. Read before you write
 
 Call `vault_get_item` before any edit that depends on current state: every
-`labels` replacement (see trap 1 below), every status move (to know what's legal
-from here), and anything touching an item that might carry a `cadence` or a
-`jiraKey`.
+status move (to know what's legal from here), and anything touching an item
+that might carry a `cadence` or a `jiraKey`. Label edits need no read: use
+`addLabels` / `removeLabels` (see trap 1 below), and keep `labels` for
+replacing the whole list.
 
 ## 2. Two axes decide whether to confirm
 
