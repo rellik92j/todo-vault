@@ -1567,19 +1567,14 @@ export class Vault {
       throw new VaultError(`${key} already has ${taken} ${type} link to ${target}`);
     }
 
-    // Rebuilt key by key so the label keeps its place in the entry and the file's
-    // diff is the one label line. An entry that had no label gets it after target.
-    const next: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(old)) {
-      if (k === "label") {
-        if (newLabel !== "") next.label = newLabel;
-        continue;
-      }
-      next[k] = v;
-      if (k === "target" && old.label === undefined && newLabel !== "") next.label = newLabel;
-    }
+    // A copy of the stored entry at the same index keeps addedAt, the link's
+    // position and any unknown fields. Key order inside the entry is not ours to
+    // keep: the schema parse in persist writes known keys in schema order and
+    // unknown ones after.
+    const next: Item["links"][number] = { ...old, label: newLabel };
+    if (newLabel === "") delete next.label;
     const links = existing.links.slice();
-    links[index] = next as Item["links"][number];
+    links[index] = next;
     const item = await this.persist({ ...existing, links, updated: nowIso() }, `Relabel ${key} -> ${target}`);
     return { item, changed: true };
   }

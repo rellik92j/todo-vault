@@ -138,6 +138,8 @@ desktop ✕ passes neither and clears every link to that target, because the
 person clicked a row they could see. `vault_unlink_item` always names a type,
 because an agent undoing its own write cannot see the rows; if several labels
 still match and it names none, the removal is refused and the error lists them.
+A link's label can be changed in place with `relabelLink` (`vault_relabel_link`),
+which keeps its date, position and unknown fields; see "Extending it".
 
 `listItems` finds items by their links: `linkTarget` and `linkLabel` are
 case-insensitive substrings, and when both are given they must hold on the
