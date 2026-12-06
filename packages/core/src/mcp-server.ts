@@ -651,6 +651,7 @@ Args:
   - dependsOn (string[], optional): keys of items that must be done or disregarded before this one is ready (see vault_ready). Replaces the whole list; [] clears it.
   - addDependsOn / removeDependsOn (string[], optional): edit the list in place, like addLabels/removeLabels. Prefer these: two planners adding to one item's list cannot overwrite each other.
     A key added must name an existing item (any project), and may not be this item, one of its parents, or an item whose own dependencies lead back here; the error names the loop, e.g. "TV-5 -> TV-4 -> TV-5". A refused change writes nothing.
+    Only the keys you add are checked; keys already on the item are kept as they are, even one vault_get_item shows as missing. removeDependsOn takes any text, so a malformed entry (say "acme-2") is removed by its exact text.
 
 Returns: { updated: { key, status, assignee, labels, dependsOn?, changed: [field names] } } — assignee is null when unset. dependsOn is the item's list after the call, present whenever you passed dependsOn, addDependsOn or removeDependsOn: if it is absent, the server predates the field and dropped them. changed names the fields that differ from before the call, so it is [] for a patch that changed nothing, and it includes startDate when moving to in_progress stamped one. Other values are not echoed; for the full item, call vault_get_item.
 
@@ -678,7 +679,9 @@ Setting status to 'in_progress' also sets startDate to today when the item has n
       estimate: z.number().nonnegative().nullable().optional(),
       dependsOn: z.array(itemKey).optional(),
       addDependsOn: z.array(itemKey).optional(),
-      removeDependsOn: z.array(itemKey).optional(),
+      // Any text, not itemKey: a malformed entry a hand edit left on the item
+      // (say "acme-2") has to be removable by exactly what it says.
+      removeDependsOn: z.array(z.string().min(1)).optional(),
     }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },

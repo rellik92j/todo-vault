@@ -247,6 +247,71 @@ test("a malformed dependsOn written by hand still loads", async () => {
   await assert.rejects(vault.updateItem(lower.key, { addDependsOn: ["acme-2"] }));
 });
 
+test("add and remove still edit a list that holds a malformed key (TV-32)", async () => {
+  // The reviewer's case on PR #123: with [acme-2] on disk, every add/remove
+  // was refused because the merged list was format-checked as a whole.
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Holds a bad key" });
+  const two = await vault.createItem({ project: "ACME", summary: "Two" });
+  const three = await vault.createItem({ project: "ACME", summary: "Three" });
+  const file = vault.itemPath(item.key);
+  const raw = await fs.readFile(file, "utf8");
+  await fs.writeFile(file, raw.replace(/^cadence: none$/m, "cadence: none\ndependsOn:\n  - acme-2"), "utf8");
+  await vault.load();
+
+  // Adding checks only the key added; the malformed one is carried as written.
+  const added = await vault.updateItem(item.key, { addDependsOn: [three.key] });
+  assert.deepEqual(added.dependsOn, ["acme-2", three.key]);
+  assert.deepEqual(vault.dependencies(item.key).map((d) => [d.key, d.item?.key]), [
+    ["acme-2", undefined],
+    [three.key, three.key],
+  ]);
+
+  // Removing a well-formed key works around it too.
+  const removedValid = await vault.updateItem(item.key, { removeDependsOn: [three.key] });
+  assert.deepEqual(removedValid.dependsOn, ["acme-2"]);
+
+  // The added key itself must still look like a key, and is still checked.
+  await assert.rejects(vault.updateItem(item.key, { addDependsOn: ["acme-3"] }), /Item keys look like ACME-42/);
+  await assert.rejects(vault.updateItem(item.key, { addDependsOn: [item.key] }), /cannot depend on itself/);
+
+  // The malformed entry is removed by its exact text; text it does not hold
+  // is a no-op, as for labels.
+  const unchanged = await vault.updateItem(item.key, { removeDependsOn: ["ACME-2 "] });
+  assert.deepEqual(unchanged.dependsOn, ["acme-2"]);
+  const removedBad = await vault.updateItem(item.key, {
+    removeDependsOn: ["acme-2"],
+    addDependsOn: [two.key],
+  });
+  assert.deepEqual(removedBad.dependsOn, [two.key]);
+  assert.match(await fs.readFile(file, "utf8"), /dependsOn:\n {2}- ACME-2\n/);
+
+  // An empty string is still refused: it cannot be an entry anyone meant.
+  await assert.rejects(vault.updateItem(item.key, { removeDependsOn: [""] }));
+});
+
+test("dependsOn entries that are neither strings nor numbers are dropped on the next write", async () => {
+  // SCHEMA.md says so: a boolean or a mapping cannot be a key, and the list a
+  // write produces holds only what was read as text. A date-shaped value is
+  // read as a string by this YAML parser, so it is kept (and counts as unmet).
+  const vault = await tmpVault();
+  const a = await vault.createItem({ project: "ACME", summary: "A" });
+  const item = await vault.createItem({ project: "ACME", summary: "Odd entries" });
+  const file = vault.itemPath(item.key);
+  const raw = await fs.readFile(file, "utf8");
+  const odd = `cadence: none\ndependsOn:\n  - ${a.key}\n  - 2026-01-01\n  - true\n  - { key: ACME-9 }\n  - 7`;
+  await fs.writeFile(file, raw.replace(/^cadence: none$/m, odd), "utf8");
+
+  const { errors } = await vault.load();
+  assert.deepEqual(errors, []);
+  assert.deepEqual(vault.getItem(item.key).dependsOn, [a.key, "2026-01-01", "7"]);
+
+  await vault.updateItem(item.key, { summary: "Rewritten" });
+  const written = await fs.readFile(file, "utf8");
+  assert.match(written, /dependsOn:\n {2}- ACME-1\n {2}- 2026-01-01\n {2}- "7"\nsync:/);
+  assert.doesNotMatch(written, /- true|ACME-9/);
+});
+
 test("duplicates fold, and add/remove apply to the list as loaded", async () => {
   const vault = await tmpVault();
   const a = await vault.createItem({ project: "ACME", summary: "A" });

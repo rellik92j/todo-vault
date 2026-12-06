@@ -922,9 +922,13 @@ export class Vault {
    * parent validity — a copy would pass review today and silently stop
    * stamping startDate the next time that rule changes.
    */
-  private mergeUpdate(key: string, rawPatch: unknown): Item {
+  private mergeUpdate(key: string, rawPatch: unknown, editedDependsOn?: string[]): Item {
     const existing = this.getItem(key);
     const patch = UpdateItemInput.parse(rawPatch);
+    // A list from addDependsOn/removeDependsOn (applyDependsOnEdits), which
+    // may carry malformed entries already on the item; a replacement in the
+    // patch has had every key format-checked above.
+    const nextDependsOn = editedDependsOn ?? patch.dependsOn;
 
     if (patch.status && patch.status !== existing.status) {
       this.assertTransitionAllowed(existing.status, patch.status);
@@ -937,11 +941,11 @@ export class Vault {
     // as adding that dependency.
     const parentChanged = nextParent !== existing.parent;
     const dependsOn =
-      patch.dependsOn !== undefined || parentChanged
+      nextDependsOn !== undefined || parentChanged
         ? this.checkDependsOn(
             key,
             nextParent,
-            patch.dependsOn ?? existing.dependsOn,
+            nextDependsOn ?? existing.dependsOn,
             existing.dependsOn,
             parentChanged,
           )
@@ -956,7 +960,7 @@ export class Vault {
       if (field === "description") continue;
       merged[field] = value === null ? undefined : value;
     }
-    if (patch.dependsOn !== undefined) merged.dependsOn = dependsOn;
+    if (nextDependsOn !== undefined) merged.dependsOn = dependsOn;
     // Picking work up dates it. This sits here rather than in transition()
     // because vault_update_item and `vault set --status` both patch status
     // directly, and a rule one level up would silently skip them.
@@ -986,21 +990,31 @@ export class Vault {
   async updateItem(key: string, rawPatch: unknown): Promise<Item> {
     // Drift is recomputed in persist(), not here: addLink and removeLink never
     // come through this method, and a rule at this level silently skipped them.
-    const patch = this.applyDependsOnEdits(key, this.applyLabelEdits(key, rawPatch));
-    return this.persist(this.mergeUpdate(key, patch), `Update ${key}`);
+    const { patch, dependsOn } = this.applyDependsOnEdits(key, this.applyLabelEdits(key, rawPatch));
+    return this.persist(this.mergeUpdate(key, patch, dependsOn), `Update ${key}`);
   }
 
   /**
    * Turns `addDependsOn`/`removeDependsOn` (see DependsOnEdits) into the
-   * plain `dependsOn` list mergeUpdate expects, by the same rules as
-   * applyLabelEdits: resolved against the item as last loaded, a no-op add or
-   * remove is silent, and a key in both lists, or either list beside
-   * `dependsOn`, is refused. mergeUpdate then checks what was added.
+   * edited `dependsOn` list, by the same rules as applyLabelEdits: resolved
+   * against the item as last loaded, a no-op add or remove is silent, and a
+   * key in both lists, or either list beside `dependsOn`, is refused.
+   *
+   * The list comes back beside the patch rather than inside it, because the
+   * patch's `dependsOn` is a replacement and every key in it must look like a
+   * key. An edited list carries the entries already on the item as they are,
+   * a malformed one included, so an add is not refused for an entry it did
+   * not touch. mergeUpdate then checks only what was added (checkDependsOn).
    */
-  private applyDependsOnEdits(key: string, rawPatch: unknown): unknown {
-    if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) return rawPatch;
+  private applyDependsOnEdits(
+    key: string,
+    rawPatch: unknown,
+  ): { patch: unknown; dependsOn?: string[] } {
+    if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) {
+      return { patch: rawPatch };
+    }
     const { addDependsOn, removeDependsOn, ...rest } = rawPatch as Record<string, unknown>;
-    if (addDependsOn === undefined && removeDependsOn === undefined) return rawPatch;
+    if (addDependsOn === undefined && removeDependsOn === undefined) return { patch: rawPatch };
 
     const edits = DependsOnEdits.parse({ addDependsOn, removeDependsOn });
     if (rest.dependsOn !== undefined) {
@@ -1020,7 +1034,7 @@ export class Vault {
     for (const dep of edits.addDependsOn ?? []) {
       if (!dependsOn.includes(dep)) dependsOn.push(dep);
     }
-    return { ...rest, dependsOn };
+    return { patch: rest, dependsOn };
   }
 
   /**
