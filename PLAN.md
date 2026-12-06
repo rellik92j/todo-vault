@@ -5441,8 +5441,9 @@ respace sort one project and are untouched.
 
 **The ready set takes no `sort`.** Settled at plan review: what to claim next
 must not depend on whether someone has ranked a column, so `vault_ready` and
-`vault_prime` stay in work order and their descriptions point to
-`vault_list_items` with `sort: 'rank'` for the manual order.
+`vault_prime` stay in work order. The descriptions of `vault_ready` and
+`vault_move_item` point to `vault_list_items` with `sort: 'rank'` for the
+manual order.
 
 **Tests.** `mcp-list-sort.test.ts` drives the tools over stdio: a
 `vault_move_item` followed by `vault_list_items` in rank order, the default and
