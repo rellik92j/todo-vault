@@ -18,7 +18,7 @@ import {
 import { addDays, cadencePeriod, formatZodError, todayIso } from "./util.js";
 import { VERSION } from "./version.js";
 
-import { gitEnabled, parseArgs, type Args } from "./cli-args.js";
+import { gitEnabled, parseArgs, unknownFlagMessage, type Args } from "./cli-args.js";
 
 function str(flags: Args["flags"], name: string): string | undefined {
   const v = flags[name];
@@ -80,6 +80,7 @@ Global options:
                   --git=false turns it off)
   --json          Machine-readable output
   --version       Print the version and exit
+  A flag the command does not read is refused, and nothing is done.
 
 Item options for new/set:
   --type epic|story|task|bug|subtask   --status ${STATUSES.join("|")}
@@ -336,6 +337,10 @@ async function main(): Promise<void> {
     process.stdout.write(HELP);
     return;
   }
+
+  // Before the vault is opened, so a refused command has written nothing.
+  const refused = unknownFlagMessage(command, sub, flags);
+  if (refused) throw new VaultError(refused);
 
   const vaultDir = str(flags, "vault") ?? process.env.VAULT_DIR ?? "./vault";
   const asJson = flags.json === true;

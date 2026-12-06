@@ -8,7 +8,14 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 
-import { gitEnabled, parseArgs } from "../src/cli-args.js";
+import {
+  COMMAND_FLAGS,
+  GLOBAL_FLAGS,
+  gitEnabled,
+  parseArgs,
+  unknownFlagMessage,
+  unknownFlags,
+} from "../src/cli-args.js";
 import { Vault } from "../src/vault.js";
 
 const execFileAsync = promisify(execFile);
@@ -277,4 +284,75 @@ test("vault --git git-status reports auto-commit as requested", async () => {
     enabled: boolean;
   };
   assert.equal(status.enabled, true);
+});
+
+// --- unknown flags (TV-30) ---------------------------------------------------
+
+test("unknownFlags accepts a command's own flags and the global ones, and names the rest", () => {
+  const { flags } = parseArgs([
+    "set", "ACME-1", "--status", "done", "--git", "--json", "--vault", "v", "--add-label", "x",
+  ]);
+  assert.equal(unknownFlags("set", "ACME-1", flags).name, "set");
+  assert.deepEqual(unknownFlags("set", "ACME-1", flags).unknown, ["add-label"]);
+  assert.match(unknownFlagMessage("set", "ACME-1", flags) ?? "", /'vault set' does not know the flag --add-label/);
+  assert.equal(unknownFlagMessage("set", "ACME-1", parseArgs(["--status", "done"]).flags), undefined);
+});
+
+test("unknownFlags reads a subcommand's own flags, and leaves an unknown command alone", () => {
+  assert.deepEqual(unknownFlags("jira", "csv", { reporter: true }).unknown, []);
+  // Only csv takes --reporter; plan does not.
+  assert.deepEqual(unknownFlags("jira", "plan", { reporter: true }).unknown, ["reporter"]);
+  assert.deepEqual(unknownFlags("deps", "import-links", { label: "x", write: true }).unknown, []);
+  // Not checked: the unknown command's own error says more than a flag error would.
+  assert.deepEqual(unknownFlags("frobnicate", undefined, { anything: true }).unknown, []);
+  assert.deepEqual(unknownFlags("constructor", undefined, { anything: true }).unknown, []);
+});
+
+/*
+ * A cheap guard against reading a flag in cli.ts without declaring it, which
+ * would make the command refuse its own flag. It sees the literal reads only
+ * (str, listFlag, requiredValue, flags.x, flags["x"]); fieldPatch's map and
+ * link's type list are declared by hand.
+ */
+test("every flag cli.ts reads by name is declared for some command", async () => {
+  const source = await fs.readFile(cli, "utf8");
+  const read = new Set<string>();
+  for (const re of [
+    /(?:str|listFlag|requiredValue)\(flags, "([a-z-]+)"\)/g,
+    /flags\.([a-z]+)\b/g,
+    /flags\["([a-z-]+)"\]/g,
+  ]) {
+    for (const m of source.matchAll(re)) read.add(m[1]);
+  }
+  assert.ok(read.size > 20, `found only ${read.size} flag reads; has the source changed shape?`);
+  const declared = new Set([...GLOBAL_FLAGS, ...Object.values(COMMAND_FLAGS).flat()]);
+  assert.deepEqual([...read].filter((f) => !declared.has(f)), []);
+});
+
+test("a read command refuses a flag it does not know, and exits non-zero", async () => {
+  const dir = await gitVault();
+  await assert.rejects(vault(["list", "--stauts", "todo", "--vault", dir]), (err: { code?: number; stderr?: string }) => {
+    assert.equal(err.code, 1);
+    assert.match(err.stderr ?? "", /'vault list' does not know the flag --stauts/);
+    return true;
+  });
+  // Its own flags and the global ones still pass.
+  const listed = JSON.parse(await vault(["list", "--json", "--open", "--git", "--vault", dir])) as { total: number };
+  assert.equal(listed.total, 1);
+});
+
+test("a write command refuses a flag it does not know, and writes nothing", async () => {
+  const dir = await gitVault();
+  const status = async () => (await execFileAsync("git", ["status", "--porcelain"], { cwd: dir })).stdout;
+  const dirtyBefore = await status();
+  const commits = await commitCount(dir);
+  await assert.rejects(
+    vault(["--git", "set", "ACME-1", "--status", "in_progress", "--add-label", "x", "--vault", dir]),
+    /'vault set' does not know the flag --add-label/,
+  );
+  assert.equal(await status(), dirtyBefore);
+  assert.equal(await commitCount(dir), commits);
+  const item = (await Vault.open(dir)).getItem("ACME-1");
+  assert.equal(item.status, "todo");
+  assert.deepEqual(item.labels, []);
 });
