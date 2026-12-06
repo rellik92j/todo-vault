@@ -289,7 +289,7 @@ as **unmet**, never as met, and `vault doctor` reports it, along with any loop
 left on disk and any dependency on the item's own ancestor.
 
 **The ready set.** `Vault.isReady(item)`, `listItems({ ready: true })`,
-`vault_ready` and `vault ready` agree on it. An item is ready when all of these
+`vault_ready`, `vault ready` and the `ready` part of `vault_prime` agree on it. An item is ready when all of these
 hold:
 
 - its status is `todo` and it has no assignee;
