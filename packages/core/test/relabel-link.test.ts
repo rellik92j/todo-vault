@@ -128,9 +128,16 @@ test("with several labels on one target, the label picks one, and leaving it out
 
   await assert.rejects(
     vault.relabelLink(a.key, { type: "item", target: b.key, newLabel: "related" }),
-    (err: unknown) =>
-      err instanceof VaultError &&
-      /2 item links to ACME-2, labelled "discovered-from", "blocked-by"\. Name the label/.test(err.message),
+    (err: unknown) => {
+      assert.ok(err instanceof VaultError);
+      // The whole message is pinned: it is the text MCP agents receive.
+      assert.equal(
+        err.message,
+        `${a.key} has 2 item links to ${b.key}, labelled "discovered-from", "blocked-by". ` +
+          `Name the label of the one to relabel.`,
+      );
+      return true;
+    },
   );
 
   const { item } = await vault.relabelLink(a.key, {

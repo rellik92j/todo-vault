@@ -1712,10 +1712,15 @@ test("removing one of two labelled links to a target needs the label", async () 
 
   await assert.rejects(
     () => vault.removeLink(found.key, source.key, "item"),
-    (err: Error) =>
-      /2 item links/.test(err.message) &&
-      err.message.includes('"discovered-from"') &&
-      err.message.includes('"blocked-by"'),
+    (err: Error) => {
+      // The whole message is pinned: it is the text MCP agents receive.
+      assert.equal(
+        err.message,
+        `${found.key} has 2 item links to ${source.key}, labelled "discovered-from", "blocked-by". ` +
+          `Name the label of the one to remove.`,
+      );
+      return true;
+    },
     "a typed removal that matches two labels refuses and lists them",
   );
   assert.equal(vault.getItem(found.key).links.length, 2, "and nothing was removed");
