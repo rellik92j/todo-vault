@@ -5415,3 +5415,64 @@ ancestors, and `vault doctor` reports a dependency on an ancestor that an
 older build's re-parent or a hand edit left on disk. The reviewer ran the
 older MCP server over stdio and confirmed it answers ok with no `dependsOn`
 echo, as the tool description says.
+
+## Existing `blocked-by` links move onto `dependsOn` ✅ built
+
+The ready set reads `dependsOn`, but every dependency the agent vault already
+held was a `blocked-by` item link, so until they move across, `vault_ready`
+offers items that are still waiting. TV-27 in the agent vault, split out of
+TV-4 at plan review.
+
+**One command, a dry run unless told otherwise.** `vault deps import-links
+--label blocked-by` prints what it would add, item by item and per project,
+and touches nothing; `--write` applies the very same plan. The plan is
+computed once (`planLinkImport`), so what the dry run shows is what the
+write does, not a second pass that could disagree. The label is an argument
+because the vault does not own link labels; it is matched in any case.
+
+**Open items only, and the links stay.** A done or disregarded item's
+dependencies cannot change what is ready, and rewriting a hundred finished
+files would bury the vault's history under a reorder. They are counted in the
+report instead. The links are kept: older servers and older role files still
+read them during the changeover, and they remain the record of who linked
+what. Removing them is a later decision, once every server is rebuilt.
+
+**What is never written.** A link whose target no longer exists, one to the
+item itself, one to an item's own parent (which cannot close first) and one
+that would close a loop are each skipped and listed with the reason, the loop
+named. The loop check walks the graph as it will stand after the import, so a
+pair of links pointing at each other imports one direction and reports the
+other, rather than each passing a check against the disk alone. The write
+side, `Vault.addDependencies`, makes the same guarantee on its own: each item
+goes through the usual update checks and is indexed before the next is
+checked, so a batch cannot write a loop whoever builds it, and anything it
+refuses is restored in the index and reported.
+
+**One commit, and a second run is a no-op.** Every accepted item is written
+and then committed once. A target already in `dependsOn` counts as already
+present, and when there is nothing to add the command writes nothing, so a
+second `--write` makes no commit at all rather than an empty one.
+
+**Prose is listed, not imported.** Before TV-14 a second link to the same
+target under another label was silently dropped, so some dependencies may
+survive only as "blocked by KEY" in a description or comment. Those cannot be
+recovered from git (the drop made no commit), and some read the other way
+round, so the report lists them for the orchestrators and writes none. Every
+item's text is read, closed ones included, because an epic's comment often
+says which of its children waits on which: a key written just before "blocked
+by" on the same line is taken as the subject ("SA-121 is blocked-by SA-117"
+is about SA-121). Only mentions about open items without a matching
+`blocked-by` link or dependency are listed; the rest are counted.
+
+**Tests.** `deps-import.test.ts` has 11, on temp git vaults: the dry run
+lists per item and leaves every byte and the commit count alone; `--write`
+adds in one commit, keeps the links and makes the ready set right; a second
+`--write` makes no commit; an entry already present is kept in place;
+closed items counted and untouched; a mutual pair imports one way and
+reports the other; a loop through a dependency already on disk; a target
+that was deleted; a link to the item's own parent; the label matched in any
+case and other labels ignored; `addDependencies` refusing a loop inside one
+batch; and the prose scan, including a subject named in an epic's comment, a
+link under another label not counting, and a closed subject counted only.
+The dry run was run against the live agent vault; `--write` was not, since
+writing that vault waits for the user's approval after the merge.

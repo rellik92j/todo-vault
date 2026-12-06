@@ -1128,6 +1128,68 @@ export class Vault {
     return { updated, skipped };
   }
 
+  /**
+   * Add a different set of `dependsOn` keys to each of several items, written
+   * and committed once for the lot. For `vault deps import-links`, which moves
+   * a vault's dependency links onto the field in one commit.
+   *
+   * Each item goes through mergeUpdate, so the usual checks apply: a missing
+   * key, the item itself, an ancestor and a cycle are refused. Each refused
+   * item is skipped with its reason, and the rest are still written. Keys an
+   * item already holds are left alone, so running the same additions twice
+   * changes nothing the second time and writes nothing at all.
+   *
+   * Every accepted item is indexed before the next is checked, so the cycle
+   * check sees the earlier additions in the same batch: A gaining B and B
+   * gaining A in one call cannot both get through, as they would if each were
+   * checked only against what is on disk.
+   */
+  async addDependencies(
+    additions: ReadonlyArray<{ key: string; add: readonly string[] }>,
+    message: string,
+  ): Promise<BulkUpdateResult> {
+    this.assertLoaded();
+    const originals = new Map<string, Item>();
+    const candidates: Item[] = [];
+    const skipped: Array<{ key: string; reason: string }> = [];
+
+    for (const { key, add } of additions) {
+      try {
+        const existing = this.getItem(key);
+        const fresh = add.filter((dep) => !existing.dependsOn.includes(dep));
+        if (!fresh.length) continue;
+        const next = this.mergeUpdate(key, { dependsOn: [...existing.dependsOn, ...fresh] });
+        if (!originals.has(key)) originals.set(key, existing);
+        this.items.set(key, next);
+        candidates.push(next);
+      } catch (err) {
+        skipped.push({
+          key,
+          reason: err instanceof VaultError ? err.message : formatZodError(err),
+        });
+      }
+    }
+
+    // The last candidate for a key holds every addition made to it.
+    const finals = [...new Map(candidates.map((c) => [c.key, c])).values()];
+    const updated: Item[] = [];
+    try {
+      for (const next of finals) {
+        updated.push(await this.writeAndIndex(markDriftIfChanged(next)));
+      }
+    } finally {
+      // Anything not written goes back to what is on disk, so the index never
+      // holds a dependency the files do not.
+      const written = new Set(updated.map((i) => i.key));
+      for (const [key, original] of originals) {
+        if (!written.has(key)) this.items.set(key, original);
+      }
+      if (updated.length) await this.commit(message);
+    }
+
+    return { updated, skipped };
+  }
+
   async transition(key: string, status: Status): Promise<Item> {
     return this.updateItem(key, { status });
   }

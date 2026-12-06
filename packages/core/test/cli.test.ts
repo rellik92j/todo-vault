@@ -24,7 +24,7 @@ test("--git before a subcommand is a switch and leaves the command alone", () =>
 });
 
 test("every boolean flag leaves the next word as a positional", () => {
-  for (const flag of ["git", "json", "open", "all", "cascade", "undo", "no-copy", "dry", "diff", "projects", "ready"]) {
+  for (const flag of ["git", "json", "open", "all", "cascade", "undo", "no-copy", "dry", "diff", "projects", "ready", "write"]) {
     const { _, flags } = parseArgs([`--${flag}`, "show", "ACME-1"]);
     assert.equal(flags[flag], true, flag);
     assert.deepEqual(_, ["show", "ACME-1"], flag);

@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 
 import { Vault, VaultError } from "./vault.js";
+import { additionsByProject, formatLinkImportPlan, planLinkImport } from "./deps-import.js";
 import { buildPushPlan, loadJiraMap, toJiraCsv } from "./jira.js";
 import { discoverJiraMap } from "./jira-discover.js";
 import {
@@ -61,6 +62,9 @@ Usage: vault <command> [options]
   restore FILE                      Bring one back from .trash
   git-status                        Whether writes are being committed
   history [KEY|PROJ]                What changed, newest first, from the git log
+  deps import-links --label L       Copy item links labelled L (e.g. blocked-by)
+            [--write]               on open items into dependsOn. A dry run
+                                    unless --write; the links are kept
   jira plan [--out plan.json]       Build a reviewable Jira push payload
   jira csv  [--out issues.csv]      Export for Jira Cloud's CSV importer
             [--all] [--reporter]    --all includes done items; --reporter adds
@@ -999,6 +1003,47 @@ async function main(): Promise<void> {
         }
       }
       if (page.hasMore) process.stdout.write("\n… more (use --offset)\n");
+      return;
+    }
+
+    case "deps": {
+      if (sub !== "import-links") {
+        throw new VaultError('Usage: vault deps import-links --label blocked-by [--write]');
+      }
+      const label = requiredValue(flags, "label");
+      if (!label) {
+        throw new VaultError('Pass --label NAME: the link label to import, e.g. --label blocked-by');
+      }
+      const plan = planLinkImport(vault, label);
+      // Only an import that has something to add writes, so a second run makes
+      // no commit at all rather than an empty one.
+      const result =
+        flags.write === true && plan.additions.length
+          ? await vault.addDependencies(
+              plan.additions,
+              `Import ${plan.additions.reduce((n, a) => n + a.add.length, 0)} "${label}" links into dependsOn`,
+            )
+          : flags.write === true
+            ? { updated: [], skipped: [] }
+            : undefined;
+      if (asJson) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              written: result !== undefined,
+              byProject: additionsByProject(plan),
+              ...plan,
+              ...(result
+                ? { updated: result.updated.map((i) => i.key), refused: result.skipped }
+                : {}),
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        return;
+      }
+      process.stdout.write(`${formatLinkImportPlan(plan, result).join("\n")}\n`);
       return;
     }
 
