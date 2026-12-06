@@ -51,6 +51,7 @@ import { applySavedTheme, applyTheme, backgroundColor, currentTheme } from "./th
 import { discoverSyncedRoots } from "./synced-roots.js";
 import { isInAppNavigation } from "./navigation.js";
 import { APP_NAME } from "../shared/app-name.js";
+import type { LinkRow } from "../shared/links.js";
 
 const service = new VaultService();
 let mainWindow: BrowserWindow | undefined;
@@ -404,8 +405,8 @@ function registerHandlers(): void {
     },
   );
 
-  handle(CHANNELS.removeLink, async (key: string, target: string) => {
-    await service.removeLink(key, target);
+  handle(CHANNELS.removeLink, async (key: string, link: LinkRow) => {
+    await service.removeLink(key, link);
     return service.snapshot();
   });
 

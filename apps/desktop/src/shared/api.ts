@@ -20,6 +20,7 @@ import type {
   UpdateProjectInput,
 } from "todo-vault";
 import type { FieldValueKind, ProjectMeta } from "todo-vault/jira-meta";
+import type { LinkRow } from "./links.js";
 
 /**
  * The contract between the main process and the renderer.
@@ -521,7 +522,11 @@ export interface VaultApi {
     key: string,
     link: { type: string; target: string; label?: string },
   ): Promise<Result<VaultSnapshot>>;
-  removeLink(key: string, target: string): Promise<Result<VaultSnapshot>>;
+  /**
+   * Remove the one link row named by its type, target and label. A row with no
+   * label names the unlabelled link, never every label on that target.
+   */
+  removeLink(key: string, link: LinkRow): Promise<Result<VaultSnapshot>>;
 
   /**
    * The one git *write* across this boundary: set history up for the open vault
