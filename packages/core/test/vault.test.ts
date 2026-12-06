@@ -1515,15 +1515,108 @@ test("a drifted item reverted to its pushed content is skipped", async () => {
   assert.equal(plan.drafts.length, 0);
 });
 
-test("removing a link without a type takes every link to that target", async () => {
-  // The desktop ✕ passes no type and must keep this behaviour.
+test("removing a link without a type refuses when the target has links of two types", async () => {
+  // TV-35: this used to take every link on the target. Now a call that names
+  // more than one link asks which, and removes nothing.
   const vault = await tmpVault();
   const item = await vault.createItem({ project: "ACME", summary: "Original" });
-  await vault.addLink(item.key, { type: "url", target: "https://example.com/one" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
   await vault.addLink(item.key, { type: "note", target: "https://example.com/one" });
 
-  const stripped = await vault.removeLink(item.key, "https://example.com/one");
-  assert.equal(stripped.links.length, 0, "both links share the target, so both go");
+  await assert.rejects(
+    () => vault.removeLink(item.key, "https://example.com/one"),
+    (err: Error) =>
+      err.message ===
+      `${item.key} has 2 links to https://example.com/one: url "Spec", note "" (no label). ` +
+        `Name the type and label of the one to remove.`,
+  );
+  assert.deepEqual(
+    vault.getItem(item.key).links.map((l) => l.type),
+    ["url", "note"],
+    "and both links are still there",
+  );
+});
+
+test("removing a link without a type takes it when it is the only one on the target", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Original" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/two" });
+
+  const left = await vault.removeLink(item.key, "https://example.com/one");
+  assert.deepEqual(
+    left.links.map((l) => l.target),
+    ["https://example.com/two"],
+    "one match is unambiguous, so it goes without a type or label",
+  );
+
+  await assert.rejects(
+    () => vault.removeLink(item.key, "https://example.com/one"),
+    (err: Error) => err.message === `${item.key} has no link to https://example.com/one`,
+  );
+});
+
+test("a label without a type refuses when two types carry that label", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Original" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
+  await vault.addLink(item.key, { type: "note", target: "https://example.com/one", label: "Spec" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Design" });
+
+  await assert.rejects(
+    () => vault.removeLink(item.key, "https://example.com/one", undefined, "Spec"),
+    (err: Error) =>
+      err.message ===
+      `${item.key} has 2 links to https://example.com/one: url "Spec", note "Spec". ` +
+        `Name the type and label of the one to remove.`,
+    "the label narrows to two, and the message lists only those",
+  );
+  assert.equal(vault.getItem(item.key).links.length, 3, "nothing was removed");
+
+  const left = await vault.removeLink(item.key, "https://example.com/one", undefined, "Design");
+  assert.deepEqual(
+    left.links.map((l) => `${l.type}:${l.label}`),
+    ["url:Spec", "note:Spec"],
+    "a label that names one link is enough on its own",
+  );
+});
+
+test("two entries with one identity are both removed when type and label are named", async () => {
+  // A hand edit can leave one entry with no label and one with label: "".
+  // Both are the unlabelled url link to that target, nothing tells them apart,
+  // and a removal that names the full identity takes both rather than refusing
+  // with a list of two identical rows nobody could pick between.
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Hand edited" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one" });
+  await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
+  const file = vault.itemPath(item.key);
+  const raw = await fs.readFile(file, "utf8");
+  const anchor = /^([ \t]*)- type: url$/m;
+  assert.match(raw, anchor, "the first link's line must be there to insert before");
+  await fs.writeFile(
+    file,
+    raw.replace(anchor, (m, indent) => {
+      const inner = `${indent}  `;
+      return `${indent}- type: url\n${inner}target: https://example.com/one\n${inner}label: ""\n${m}`;
+    }),
+    "utf8",
+  );
+  await vault.load();
+  assert.deepEqual(
+    vault.getItem(item.key).links.map((l) => l.label ?? null),
+    ["", null, "Spec"],
+    "the hand edit loads as two unlabelled entries and the labelled one",
+  );
+
+  await assert.rejects(
+    () => vault.removeLink(item.key, "https://example.com/one", "url"),
+    (err: Error) => err.message.includes(`labelled "" (no label), "" (no label), "Spec"`),
+    "a typed call without a label still refuses, listing the duplicates",
+  );
+
+  const left = await vault.removeLink(item.key, "https://example.com/one", "url", "");
+  assert.deepEqual(left.links.map((l) => l.label), ["Spec"], "both duplicates go, the labelled one stays");
 });
 
 test("removing a link with a type leaves the same target under another type", async () => {
@@ -1654,16 +1747,27 @@ test("an empty label removes the unlabelled link and leaves the labelled one", a
   assert.deepEqual(left.links.map((l) => l.label), ["Spec"]);
 });
 
-test("the desktop ✕ still clears every label on a target", async () => {
-  // The renderer passes only the target. It must not start failing because a
-  // target now carries two labels.
+test("an untyped removal refuses when one target carries two labels", async () => {
+  // TV-35: an untyped call used to clear every label on the target. The
+  // desktop ✕ passes the clicked row's full identity since TV-20, so nothing
+  // relied on that, and it now asks rather than taking both.
   const vault = await tmpVault();
   const item = await vault.createItem({ project: "ACME", summary: "Has links" });
   await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Spec" });
   await vault.addLink(item.key, { type: "url", target: "https://example.com/one", label: "Design" });
 
-  const stripped = await vault.removeLink(item.key, "https://example.com/one");
-  assert.equal(stripped.links.length, 0);
+  await assert.rejects(
+    () => vault.removeLink(item.key, "https://example.com/one"),
+    (err: Error) =>
+      err.message.includes('url "Spec"') &&
+      err.message.includes('url "Design"') &&
+      err.message.endsWith("Name the type and label of the one to remove."),
+  );
+  assert.deepEqual(
+    vault.getItem(item.key).links.map((l) => l.label),
+    ["Spec", "Design"],
+    "and nothing was removed",
+  );
 });
 
 test("a second label on a pushed item's link target counts as drift", async () => {
