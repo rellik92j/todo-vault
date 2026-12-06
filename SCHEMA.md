@@ -266,14 +266,24 @@ what it was before the field existed. A key may name an item in any project.
 
 Duplicates are folded. Only keys being added are checked for existence and
 loops, so a key that already dangles does not block every later edit of the
-list. `dependsOn` on an update replaces the list (`[]` clears it);
-`addDependsOn` and `removeDependsOn` edit it in place, by the same rules as
-`addLabels`/`removeLabels` (see Concurrency).
+list. `dependsOn` on an update replaces the list (`[]` clears it), and every
+key in it must be shaped like a key. `addDependsOn` and `removeDependsOn` edit
+it in place, by the same rules as `addLabels`/`removeLabels` (see
+Concurrency). Only the keys in `addDependsOn` are checked, for shape as well
+as the rules above; entries already on the item are carried as they are,
+including one a hand edit left malformed (`acme-2`). `removeDependsOn` takes
+any non-empty text, so such an entry is removed by its exact text.
 
 **Tolerated on read.** A file is never rejected for what its `dependsOn` says.
 An empty value reads as no keys, a single key written without a list
 (`dependsOn: TV-8`) as a list of one, and any string is kept as written, even
-one not shaped like a key. A key that names no item (a hand edit such as a
+one not shaped like a key. A number is kept as its text (and written back
+quoted, `"7"`); a date-shaped value such as `2026-01-01` is already a string
+to the YAML parser and is kept. Any other entry (a boolean, a mapping, a
+nested list) is **dropped**: it is not in the list the item reads as, and the
+next write of that item removes it from the file. A `dependsOn` value that is
+itself a mapping or a boolean reads as no keys, and the next write removes the
+field. A key that names no item (a hand edit such as a
 lowercase key, a trashed item, or an older build's re-key; see below) counts
 as **unmet**, never as met, and `vault doctor` reports it, along with any loop
 left on disk and any dependency on the item's own ancestor.

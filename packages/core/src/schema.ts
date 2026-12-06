@@ -40,8 +40,10 @@ export const itemKey = z
 /**
  * Reads a hand-editable list of item keys without ever rejecting the file:
  * an empty value (null) is no keys, a single string is a list of one, and a
- * number is kept as its text. Anything else in the list is dropped, and a
- * value of any other shape reads as no keys. The keys themselves are not
+ * number is kept as its text. Anything else in the list (a boolean, a
+ * mapping) is dropped, and a value of any other shape reads as no keys; either
+ * way the next write of the item leaves it out of the file, as SCHEMA.md
+ * says. The keys themselves are not
  * checked here; that happens on write (checkDependsOn), and a string naming
  * no item counts as unmet and is reported by doctor.
  */
@@ -453,11 +455,15 @@ export type UpdateItemInput = z.infer<typeof UpdateItemInput>;
  * resolved against the item as last loaded, exactly as LabelEdits are. They
  * exist for the same reason: two planners each adding a dependency to one item
  * must not overwrite each other's list.
+ *
+ * Only an added key has to look like a key. A removal takes any text, so an
+ * entry a hand edit left malformed (`acme-2`) can be taken out by its exact
+ * text, and removing text the item does not hold is a no-op like any other.
  */
 export const DependsOnEdits = z
   .object({
     addDependsOn: z.array(itemKey).optional(),
-    removeDependsOn: z.array(itemKey).optional(),
+    removeDependsOn: z.array(z.string().min(1)).optional(),
   })
   .strict();
 

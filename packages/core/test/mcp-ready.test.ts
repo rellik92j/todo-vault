@@ -104,4 +104,18 @@ test("vault_ready, dependsOn on create and update, and get_item's dependencies",
   const removed = await call(client, "vault_update_item", { key: second, removeDependsOn: [first.key, "OPS-1"] });
   assert.deepEqual(removed.structuredContent.updated.dependsOn, []);
   assert.deepEqual(await ready({ project: "ACME" }), [second]);
+
+  // TV-32: a malformed key left on disk by hand does not block an add, and
+  // the tool's schema lets it be removed by its exact text.
+  const file = setup.itemPath(second);
+  const raw = await fs.readFile(file, "utf8");
+  await fs.writeFile(file, raw.replace(/^cadence: none$/m, "cadence: none\ndependsOn:\n  - acme-1"), "utf8");
+  const addPast = await call(client, "vault_update_item", { key: second, addDependsOn: ["OPS-1"] });
+  assert.equal(addPast.isError, undefined, addPast.content[0]?.text);
+  assert.deepEqual(addPast.structuredContent.updated.dependsOn, ["acme-1", "OPS-1"]);
+  const removeBad = await call(client, "vault_update_item", { key: second, removeDependsOn: ["acme-1"] });
+  assert.equal(removeBad.isError, undefined, removeBad.content[0]?.text);
+  assert.deepEqual(removeBad.structuredContent.updated.dependsOn, ["OPS-1"]);
+  const addBad = await call(client, "vault_update_item", { key: second, addDependsOn: ["acme-1"] });
+  assert.equal(addBad.isError, true, "an added key must still look like a key");
 });

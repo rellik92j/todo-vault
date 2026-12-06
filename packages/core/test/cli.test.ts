@@ -217,6 +217,33 @@ test("vault doctor reports a missing dependency, a cycle and a dependency on a p
   });
 });
 
+test("vault set edits a dependsOn holding a malformed key, and doctor follows (TV-32)", async () => {
+  const dir = await gitVault();
+  const v = await Vault.open(dir);
+  await v.createItem({ project: "ACME", summary: "Second" });
+  await v.createItem({ project: "ACME", summary: "Third" });
+  const file = v.itemPath("ACME-1");
+  const raw = await fs.readFile(file, "utf8");
+  await fs.writeFile(file, raw.replace(/^cadence: none$/m, "cadence: none\ndependsOn:\n  - acme-2"), "utf8");
+
+  await assert.rejects(vault(["doctor", "--vault", dir]), (err: { stdout: string }) => {
+    assert.match(err.stdout, /ACME-1 depends on missing item acme-2/);
+    return true;
+  });
+
+  await vault(["set", "ACME-1", "--add-depends-on", "ACME-3", "--vault", dir]);
+  assert.deepEqual((await Vault.open(dir)).getItem("ACME-1").dependsOn, ["acme-2", "ACME-3"]);
+  await assert.rejects(vault(["doctor", "--vault", dir]), (err: { stdout: string }) => {
+    assert.match(err.stdout, /ACME-1 depends on missing item acme-2/);
+    assert.doesNotMatch(err.stdout, /missing item ACME-3/);
+    return true;
+  });
+
+  await vault(["set", "ACME-1", "--remove-depends-on", "acme-2", "--vault", dir]);
+  assert.deepEqual((await Vault.open(dir)).getItem("ACME-1").dependsOn, ["ACME-3"]);
+  assert.doesNotMatch(await vault(["doctor", "--vault", dir]), /acme-2/);
+});
+
 test("vault claim KEY --agent NAME claims, and a second agent is refused", async () => {
   const dir = await gitVault();
   const before = await commitCount(dir);
