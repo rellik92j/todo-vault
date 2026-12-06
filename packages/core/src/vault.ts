@@ -1475,19 +1475,21 @@ export class Vault {
   }
 
   /**
-   * Remove links to `target`, narrowed by `type` and `label` when given. A
-   * label of `""` names the unlabelled link.
+   * Remove the one link named by `target`, `type` and `label`. Links are
+   * identified by `(type, target, label)`, and a label of `""` names the
+   * unlabelled link. Leaving `type` or `label` out widens the match to every
+   * type or every label on that target.
    *
-   * With neither, this removes every link sharing that target, which is what
-   * the desktop ✕ has always done — the person clicked a row they could see,
-   * and the renderer passes only the target. That default stays wide so the
-   * desktop path is unchanged.
+   * When the arguments match exactly one link, that link goes. When they match
+   * more than one, this refuses, lists what matched, and removes nothing,
+   * rather than guessing or taking them all (TV-35). It used to take them all
+   * when `type` was left out; nothing in the repo calls it that way since the
+   * desktop ✕ started passing the clicked row's full identity (TV-20).
    *
-   * A caller that names a type cannot see the rows (the MCP tool always passes
-   * one), and links are identified by `(type, target, label)`, so one type and
-   * target can carry several labels. If the label is left out and more than one
-   * link still matches, this refuses and lists the labels rather than guessing
-   * or taking them all.
+   * With both `type` and `label` given, several matches can only be exact
+   * duplicates of one identity, left by a hand edit (say one entry with no
+   * label and one with `label: ""`). There is no way to tell those apart, so
+   * all of them go.
    */
   async removeLink(
     key: string,
@@ -1501,20 +1503,9 @@ export class Vault {
       (type === undefined || l.type === type) &&
       (label === undefined || (l.label ?? "") === label);
     const matched = existing.links.filter(matches);
-    if (matched.length === 0) {
-      const what = [
-        type ? `${type} link` : "link",
-        `to ${target}`,
-        label === undefined ? "" : label === "" ? "without a label" : `labelled "${label}"`,
-      ];
-      throw new VaultError(`${key} has no ${what.filter(Boolean).join(" ")}`);
-    }
-    if (type !== undefined && label === undefined && matched.length > 1) {
-      const labels = matched.map((l) => (l.label ? `"${l.label}"` : `"" (no label)`));
-      throw new VaultError(
-        `${key} has ${matched.length} ${type} links to ${target}, labelled ${labels.join(", ")}. ` +
-          `Name the label of the one to remove.`,
-      );
+    if (matched.length === 0) throw noSuchLink(key, target, type, label);
+    if (matched.length > 1 && (type === undefined || label === undefined)) {
+      throw ambiguousLinks(key, target, type, matched, "remove");
     }
     const links = existing.links.filter((l) => !matches(l));
     return this.persist({ ...existing, links, updated: nowIso() }, `Unlink ${key} -> ${target}`);
@@ -1549,15 +1540,14 @@ export class Vault {
       .map((l, index) => ({ l, index }))
       .filter(({ l }) => l.type === type && l.target === target);
     const matched = candidates.filter(({ l }) => label === undefined || (l.label ?? "") === label);
-    if (matched.length === 0) {
-      const which = label === undefined ? "" : label === "" ? " without a label" : ` labelled "${label}"`;
-      throw new VaultError(`${key} has no ${type} link to ${target}${which}`);
-    }
+    if (matched.length === 0) throw noSuchLink(key, target, type, label);
     if (matched.length > 1) {
-      const labels = matched.map(({ l }) => (l.label ? `"${l.label}"` : `"" (no label)`));
-      throw new VaultError(
-        `${key} has ${matched.length} ${type} links to ${target}, labelled ${labels.join(", ")}. ` +
-          `Name the label of the one to relabel.`,
+      throw ambiguousLinks(
+        key,
+        target,
+        type,
+        matched.map(({ l }) => l),
+        "relabel",
       );
     }
     const { l: old, index } = matched[0];
@@ -3401,6 +3391,50 @@ export class Vault {
  * said rather than retried forever.
  */
 const MAX_KEY_ATTEMPTS = 20;
+
+/**
+ * The refusal when `removeLink` or `relabelLink` finds no link matching what
+ * the caller named. Shared so the two say it the same way.
+ */
+function noSuchLink(
+  key: string,
+  target: string,
+  type: Item["links"][number]["type"] | undefined,
+  label: string | undefined,
+): VaultError {
+  const what = [
+    type ? `${type} link` : "link",
+    `to ${target}`,
+    label === undefined ? "" : label === "" ? "without a label" : `labelled "${label}"`,
+  ];
+  return new VaultError(`${key} has no ${what.filter(Boolean).join(" ")}`);
+}
+
+/**
+ * The refusal when the caller's arguments name more than one link. With a
+ * `type`, every match shares it and only the labels differ, so this lists the
+ * labels. Without one, the matches can differ in type too, so it lists each
+ * match's type and label and asks for both.
+ */
+function ambiguousLinks(
+  key: string,
+  target: string,
+  type: Item["links"][number]["type"] | undefined,
+  matched: readonly Item["links"][number][],
+  verb: "remove" | "relabel",
+): VaultError {
+  const labelOf = (l: Item["links"][number]) => (l.label ? `"${l.label}"` : `"" (no label)`);
+  if (type !== undefined) {
+    return new VaultError(
+      `${key} has ${matched.length} ${type} links to ${target}, labelled ${matched.map(labelOf).join(", ")}. ` +
+        `Name the label of the one to ${verb}.`,
+    );
+  }
+  return new VaultError(
+    `${key} has ${matched.length} links to ${target}: ${matched.map((l) => `${l.type} ${labelOf(l)}`).join(", ")}. ` +
+      `Name the type and label of the one to ${verb}.`,
+  );
+}
 
 /** The number in `ACME-12`. */
 function keyNumber(key: string): number {
