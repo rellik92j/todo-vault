@@ -586,7 +586,7 @@ export const ItemFilter = z
       .enum(["work", "rank"])
       .default("work")
       .describe(
-        "'work' orders by urgency (overdue, due date, priority) — right for a backlog. 'rank' honours the manual order set by dragging — right for a board column.",
+        "'work' orders by urgency (overdue, due date, priority) — right for a backlog. 'rank' honours the manual order set by dragging — right for a board column. Ranks are per project, so a 'rank' listing across several projects groups them in sidebar order and orders each group by rank.",
       ),
     limit: z.number().int().min(1).max(500).default(100),
     offset: z.number().int().min(0).default(0),

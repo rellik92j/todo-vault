@@ -213,7 +213,12 @@ the default for `listItems`.
 **Rank order** is manual: whatever you dragged. `rank` is a sparse integer, gaps
 of ~1000, so moving one card rewrites one file. Items without a rank sort after
 ranked ones in work order, which puts a newly created item at the end of its
-column rather than in the middle. Pass `sort: "rank"` to get it.
+column rather than in the middle. Pass `sort: "rank"` to get it: to
+`listItems`, to `vault list --sort rank`, or to the `vault_list_items` MCP tool.
+Ranks are per project, so a rank listing that spans several projects groups
+the items by project, in the order `listProjects()` returns, and orders each
+group by rank; filter to one project to read a single column. The ready set
+(`vault_ready`, `vault ready`) always uses work order.
 
 Projects carry a `rank` of their own, for the order the project list is shown
 in. `listProjects()` returns manual order where one has been set and

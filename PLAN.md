@@ -5416,6 +5416,42 @@ older build's re-parent or a hand edit left on disk. The reviewer ran the
 older MCP server over stdio and confirmed it answers ok with no `dependsOn`
 echo, as the tool description says.
 
+## `vault_list_items` reads the manual order ✅ built
+
+`vault_move_item` set a rank that core read under `listItems({ sort: "rank" })`
+and the CLI under `--sort rank`, but the MCP listing had no `sort` argument,
+so an agent could reorder items and never see the order it had set. Since
+TV-25 the argument was refused as unknown; before it, silently dropped. TV-31
+in the agent vault.
+
+**The argument, echoed.** `vault_list_items` takes `sort: 'work' | 'rank'`
+(default `'work'`) and every reply carries `sort`. A server from before TV-25
+strips the argument and answers in work order with success, so the echo's
+absence is the caller's only sign it did not get rank order, the same reasoning
+as the `dependsOn` echo above.
+
+**A rank listing across projects groups by project.** Every project numbers
+its ranks from the same gap, so a rank sort with no project filter compared
+numbers from different rank spaces and interleaved the columns. `listItems`
+now groups by project in `listProjects()` order and applies `compareByRank`
+within each group, which is what the desktop board already did for its
+columns. Only callers that asked for rank order without a project see a
+change (`vault list --sort rank` with no `--project`); `moveItem` and the
+respace sort one project and are untouched.
+
+**The ready set takes no `sort`.** Settled at plan review: what to claim next
+must not depend on whether someone has ranked a column, so `vault_ready` and
+`vault_prime` stay in work order and their descriptions point to
+`vault_list_items` with `sort: 'rank'` for the manual order.
+
+**Tests.** `mcp-list-sort.test.ts` drives the tools over stdio: a
+`vault_move_item` followed by `vault_list_items` in rank order, the default and
+`'work'` still in key order, done items last and never-ranked ones after ranked
+ones, the echo on every reply, an unknown value refused, and two ranked
+projects grouped rather than interleaved. `vault.test.ts` checks the grouping
+in core. Not verified: the desktop app, which does not call `listItems` with
+`sort: "rank"`.
+
 ## Existing `blocked-by` links move onto `dependsOn` ✅ built
 
 The ready set reads `dependsOn`, but every dependency the agent vault already
