@@ -61,6 +61,9 @@ test("vault_prime returns held, ready, needsUser and friction in one read", asyn
   await setup.addComment(mine.key, "HANDOFF\nState: halfway", "core-worker@a");
   await setup.addComment(mine.key, "PLAN: approved", "orchestrator");
   const theirs = await setup.createItem({ project: "TV", summary: "Theirs", assignee: "core-worker@b", status: "in_progress" });
+  // Trailing spaces after the word still make it a handoff.
+  await setup.addComment(theirs.key, "HANDOFF   \nState: their private notes", "core-worker@b");
+  const quiet = await setup.createItem({ project: "TV", summary: "Quiet", assignee: "core-worker@c", status: "in_progress" });
   const ready = await setup.createItem({ project: "TV", summary: "Ready", category: "mcp" });
   await setup.createItem({ project: "TV", summary: "Desktop", category: "desktop" });
   const ask = await setup.createItem({ project: "TV", summary: "Ask", labels: ["needs-user"], status: "blocked", assignee: "orchestrator" });
@@ -111,8 +114,21 @@ test("vault_prime returns held, ready, needsUser and friction in one read", asyn
   assert.equal(role.isError, undefined, role.content[0]?.text);
   assert.deepEqual(
     role.structuredContent.held.map((h: { key: string; match: string }) => [h.key, h.match]).sort(),
-    [[mine.key, "role"], [theirs.key, "role"]].sort(),
+    [[mine.key, "role"], [theirs.key, "role"], [quiet.key, "role"]].sort(),
   );
+  // Role rows are never yours to resume, so their handoff carries who and
+  // when but no body. An item with no handoff still reads null.
+  type RoleRow = { key: string; handoff: { author: string; at: string; body?: string } | null };
+  const roleRows = new Map<string, RoleRow>(
+    role.structuredContent.held.map((h: RoleRow) => [h.key, h]),
+  );
+  assert.deepEqual(Object.keys(roleRows.get(mine.key)!.handoff!).sort(), ["at", "author"]);
+  assert.equal(roleRows.get(mine.key)!.handoff!.author, "core-worker@a");
+  assert.deepEqual(Object.keys(roleRows.get(theirs.key)!.handoff!).sort(), ["at", "author"]);
+  assert.equal(roleRows.get(theirs.key)!.handoff!.author, "core-worker@b");
+  assert.match(roleRows.get(theirs.key)!.handoff!.at, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(roleRows.get(quiet.key)!.handoff, null);
+  assert.doesNotMatch(role.content[0].text, /State: halfway|their private notes/);
   assert.match(role.content[0].text, /^You hold nothing\. Other copies of your role hold .* \(not yours to resume\)\. Nothing ready\./);
 
   const missing = (await client.callTool({ name: "vault_prime", arguments: { project: "NOPE", agent: "a" } })) as ToolResult;

@@ -76,13 +76,15 @@ export function agentMatches(assignee: string | undefined, agent: string): Agent
 }
 
 /**
- * Whether a comment is a protocol HANDOFF: its trimmed body is the word
- * HANDOFF, alone or followed by a newline. Prose that merely starts with the
- * word ("HANDOFF notes are...") is not one.
+ * Whether a comment is a protocol HANDOFF: the first line of its trimmed body
+ * is the word HANDOFF, alone or followed by a newline. Spaces or tabs after
+ * the word on that line are allowed ("HANDOFF  \nState: ..."). Prose that
+ * merely starts with the word ("HANDOFF notes are...") is not one, and the
+ * match is case-sensitive.
  */
 export function isHandoff(comment: Comment): boolean {
-  const body = comment.body.trim();
-  return body === "HANDOFF" || /^HANDOFF\r?\n/.test(body);
+  const firstLine = comment.body.trim().split(/\r?\n/, 1)[0];
+  return firstLine.trim() === "HANDOFF";
 }
 
 /** The item's latest HANDOFF, from any author, and how many comments followed it. */
