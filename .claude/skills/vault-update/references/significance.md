@@ -11,7 +11,7 @@ wrong — to every write tool.
 | `description` added to | Apply |
 | `description` replaced, where one already exists | Confirm — the old text isn't recoverable from here |
 | Add or drop a label (`addLabels` / `removeLabels`) | Apply — no read first (trap 1) |
-| `labels`, replacing the whole list | Apply when the user named the full new list; otherwise confirm (trap 1) |
+| `labels`, replacing the whole list | Apply, no confirmation (trap 1) |
 | `status` → `todo` / `in_progress` / `in_review` / `blocked` | Apply |
 | `status` → `done` / `disregard` | Apply when named; confirm when inferred |
 | `status` → `done` on an item **with a cadence** | Always confirm, and offer `vault_tick_item` instead (trap 5) |
