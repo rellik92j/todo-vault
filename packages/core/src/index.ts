@@ -23,6 +23,15 @@ export type {
   TurnOnHistoryResult,
   HistoryQuery,
 } from "./vault.js";
+export {
+  sessionStart,
+  agentMatches,
+  isHandoff,
+  latestHandoff,
+  isFrictionNote,
+  NEEDS_USER_LABEL,
+} from "./session-start.js";
+export type { AgentMatch, HeldItem, SessionStart, SessionStartOptions } from "./session-start.js";
 export { parseGitLog, diffFrontmatter, diffArray, keyFromPath } from "./history.js";
 export type {
   EntryChange,

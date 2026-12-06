@@ -5,6 +5,7 @@ import { z } from "zod";
 
 import { SCRATCH_MAX_CHARS, Vault, VaultError } from "./vault.js";
 import { buildPushPlan, loadJiraMap } from "./jira.js";
+import { sessionStart } from "./session-start.js";
 import {
   AGENDA_SCOPES,
   CADENCES,
@@ -436,7 +437,7 @@ Args:
 
 Returns: { total, count, offset, items: [{ key, type, summary, status, priority, dependsOn?, ... }], has_more }, the same rows as vault_list_items.
 
-Use when: starting a session and picking work. Claim the first row.
+Use when: picking work. Claim the first row. At the start of a session, vault_prime returns this same set together with the items you already hold.
 Don't use when: you want everything open, including what is blocked or taken — use vault_list_items.`,
     inputSchema: strictArgs({
       project: projectKey.optional(),
@@ -460,6 +461,84 @@ Don't use when: you want everything open, including what is blocked or taken —
     });
   }),
 );
+
+server.registerTool(
+  "vault_prime",
+  {
+    title: "Start a session",
+    description: `Everything a session needs before it picks work, in one read: the items you hold, each with its latest HANDOFF comment; the ready set; the items waiting on the user; and how many friction notes are on the scratch pad. It writes nothing and never claims.
+
+Args:
+  - project (string, required): project key, e.g. "TV". Held, ready and needs-user items are all from this project.
+  - agent (string, required, max 120): your agent name, e.g. "orchestrator" or "core-worker@links-keep-every-label". Matched trimmed and case-insensitively.
+  - category (string or string[], optional): filters the ready set only. A list matches any of its categories (vault_ready takes one).
+  - readyLimit (number, 1-100, default 10): how many ready rows to return. ready.total counts them all.
+
+Returns: { project, agent, today, held: [...], ready: { total, items: [...] }, needsUser: [...], friction: { open, unreadable? } }
+  - held: open items (any status but done and disregard) whose assignee matches agent. Each is the vault_list_items row plus assignee, match, handoff ({ author, at, body } of the latest comment whose trimmed body is "HANDOFF" alone or on its first line, from any author, or null) and commentsAfterHandoff (comments written after it; all of them when there is no handoff). Only the handoff's body is returned, never the description or other comments.
+  - match 'exact': the assignee is your name. Resume these. If commentsAfterHandoff is above 0, vault_get_item first: a review, an approval or a note from the user came after the handoff.
+  - match 'role': only when agent has no "@". The assignee is <agent>@<branch>, another copy of your role. Listed for information only: never resume or edit an item you matched by role.
+  - ready: the vault_ready rows for the project (and category), in its work order.
+  - needsUser: open items in the project labelled 'needs-user', with assignee.
+  - friction.open: scratch notes starting "friction:" (any case, after leading whitespace). The scratch pad is shared by every project, so this counts the whole vault. unreadable appears when some notes could not be read and so were not counted.
+
+Use when: starting a session, before claiming anything.
+Don't use when: you already know your item — vault_get_item it.`,
+    inputSchema: strictArgs({
+      project: projectKey,
+      agent: z.string().min(1).max(120),
+      category: z.union([z.string().min(1), z.array(z.string().min(1)).min(1)]).optional(),
+      readyLimit: z.number().int().min(1).max(100).default(10),
+    }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  guard(async (args) => {
+    await vault.load();
+    const start = await sessionStart(vault, args);
+    const withAssignee = (item: Item) => ({ ...summarize(item), assignee: item.assignee ?? null });
+    const payload = {
+      project: args.project,
+      agent: args.agent,
+      today: todayIso(),
+      held: start.held.map(({ item, match, handoff, commentsAfterHandoff }) => ({
+        ...withAssignee(item),
+        match,
+        handoff: handoff ? { author: handoff.author, at: handoff.at, body: handoff.body } : null,
+        commentsAfterHandoff,
+      })),
+      ready: { total: start.ready.total, items: start.ready.items.map(summarize) },
+      needsUser: start.needsUser.map(withAssignee),
+      friction: {
+        open: start.friction.open,
+        ...(start.friction.unreadable ? { unreadable: start.friction.unreadable } : {}),
+      },
+    };
+    return ok(payload, primeLine(start));
+  }),
+);
+
+/**
+ * The one line vault_prime puts ahead of its JSON. It names every held key,
+ * so a reply cut short by the character limit still says what you hold.
+ */
+function primeLine(start: Awaited<ReturnType<typeof sessionStart>>): string {
+  const mine = start.held.filter((h) => h.match === "exact");
+  const others = start.held.filter((h) => h.match === "role");
+  const parts = [
+    mine.length
+      ? `You hold ${mine.map((h) => `${h.item.key} (${h.item.status})`).join(", ")}.`
+      : "You hold nothing.",
+    ...(others.length
+      ? [`Other copies of your role hold ${others.map((h) => h.item.key).join(", ")} (not yours to resume).`]
+      : []),
+    start.ready.total
+      ? `${start.ready.total} ready, first ${start.ready.items[0].key}.`
+      : "Nothing ready.",
+    `${start.needsUser.length} waiting on the user.`,
+    `${start.friction.open} friction note${start.friction.open === 1 ? "" : "s"} on the scratch pad.`,
+  ];
+  return parts.join(" ");
+}
 
 server.registerTool(
   "vault_get_agenda",
