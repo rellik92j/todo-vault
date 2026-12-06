@@ -131,6 +131,15 @@ describe("the scratch pad, driven end to end", { concurrency: 1 }, () => {
     // Emptied as it is sent, not once it lands, so there is nothing to send again.
     assert.equal(await sidebarBox().inputValue(), "");
     await eventually("the note to reach disk", texts, (all) => all.includes("added with ctrl enter"));
+    // The toast cannot say the app has the note: quick-add left one with the same
+    // text up. Disk is written before main commits and answers, so until the
+    // sidebar shows the note the app still holds the list without it, and the
+    // tests after this one would read that list.
+    await eventually(
+      "the sidebar to show the note",
+      () => rows().first().innerText().catch(() => ""),
+      (text) => text.includes("added with ctrl enter"),
+    );
     await toast().getByText("Note added to Scratch").waitFor({ state: "visible" });
     assert.equal((await texts()).filter((t) => t === "added with ctrl enter").length, 1, "saved once");
     assert.equal(await sidebarBox().evaluate((el) => el === document.activeElement), true, "and kept focus");
