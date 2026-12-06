@@ -1031,6 +1031,7 @@ async function main(): Promise<void> {
           `${JSON.stringify(
             {
               written: result !== undefined,
+              committed: result !== undefined && result.updated.length > 0 && options.git,
               byProject: additionsByProject(plan),
               ...plan,
               ...(result
@@ -1043,7 +1044,7 @@ async function main(): Promise<void> {
         );
         return;
       }
-      process.stdout.write(`${formatLinkImportPlan(plan, result).join("\n")}\n`);
+      process.stdout.write(`${formatLinkImportPlan(plan, result, { committed: options.git }).join("\n")}\n`);
       return;
     }
 
