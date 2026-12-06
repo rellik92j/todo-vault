@@ -475,9 +475,9 @@ Args:
   - readyLimit (number, 1-100, default 10): how many ready rows to return. ready.total counts them all.
 
 Returns: { project, agent, today, held: [...], ready: { total, items: [...] }, needsUser: [...], friction: { open, unreadable? } }
-  - held: open items (any status but done and disregard) whose assignee matches agent. Each is the vault_list_items row plus assignee, match, handoff ({ author, at, body } of the latest comment whose trimmed body is "HANDOFF" alone or on its first line, from any author, or null) and commentsAfterHandoff (comments written after it; all of them when there is no handoff). Only the handoff's body is returned, never the description or other comments.
+  - held: open items (any status but done and disregard) whose assignee matches agent. Each is the vault_list_items row plus assignee, match, handoff ({ author, at, body } of the latest comment whose trimmed body has "HANDOFF" alone on its first line, trailing spaces allowed, from any author, or null when there is none; role rows get { author, at } with no body) and commentsAfterHandoff (comments written after it; all of them when there is no handoff). Only the handoff's body is returned, never the description or other comments.
   - match 'exact': the assignee is your name. Resume these. If commentsAfterHandoff is above 0, vault_get_item first: a review, an approval or a note from the user came after the handoff.
-  - match 'role': only when agent has no "@". The assignee is <agent>@<branch>, another copy of your role. Listed for information only: never resume or edit an item you matched by role.
+  - match 'role': only when agent has no "@". The assignee is <agent>@<branch>, another copy of your role. Listed for information only: never resume or edit an item you matched by role. Its handoff carries only author and at, no body.
   - ready: the vault_ready rows for the project (and category), in its work order.
   - needsUser: open items in the project labelled 'needs-user', with assignee.
   - friction.open: scratch notes starting "friction:" (any case, after leading whitespace). The scratch pad is shared by every project, so this counts the whole vault. unreadable appears when some notes could not be read and so were not counted.
@@ -503,7 +503,13 @@ Don't use when: you already know your item — vault_get_item it.`,
       held: start.held.map(({ item, match, handoff, commentsAfterHandoff }) => ({
         ...withAssignee(item),
         match,
-        handoff: handoff ? { author: handoff.author, at: handoff.at, body: handoff.body } : null,
+        // A role row is another copy's item, never yours to resume, so its
+        // handoff body is only reply weight. Keep who wrote it and when.
+        handoff: handoff
+          ? match === "role"
+            ? { author: handoff.author, at: handoff.at }
+            : { author: handoff.author, at: handoff.at, body: handoff.body }
+          : null,
         commentsAfterHandoff,
       })),
       ready: { total: start.ready.total, items: start.ready.items.map(summarize) },

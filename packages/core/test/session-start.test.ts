@@ -50,6 +50,24 @@ test("isHandoff wants HANDOFF alone or on its own first line", () => {
   assert.equal(isHandoff(comment("PLAN\nHANDOFF\n")), false);
 });
 
+test("isHandoff allows trailing spaces or tabs after the word on its first line", () => {
+  assert.equal(isHandoff(comment("HANDOFF   \nState: x")), true);
+  assert.equal(isHandoff(comment("HANDOFF\t\r\nState: x")), true);
+  assert.equal(isHandoff(comment("  HANDOFF  \r\nState: x")), true);
+  assert.equal(isHandoff(comment("HANDOFF  notes\nState: x")), false);
+  assert.equal(isHandoff(comment("handoff  \nState: x")), false);
+});
+
+test("latestHandoff counts a trailing-space HANDOFF as the latest", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "TV", summary: "A" });
+  await vault.addComment(item.key, "HANDOFF\nState: one", "a");
+  await vault.addComment(item.key, "HANDOFF   \nState: two", "b");
+  const { handoff, commentsAfterHandoff } = latestHandoff(vault.getItem(item.key));
+  assert.equal(handoff?.author, "b");
+  assert.equal(commentsAfterHandoff, 0);
+});
+
 test("latestHandoff takes the last one and counts what came after", async () => {
   const vault = await tmpVault();
   const item = await vault.createItem({ project: "TV", summary: "A" });
