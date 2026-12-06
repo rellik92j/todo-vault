@@ -1521,6 +1521,65 @@ export class Vault {
   }
 
   /**
+   * Change one link's label where it stands (TV-12). A remove and an add would
+   * build a fresh entry: a new `addedAt`, the end of the list, and none of the
+   * fields a newer build put on it (kept since TV-11). This spreads the stored
+   * entry instead, so all three survive and only the label changes.
+   *
+   * The link is picked by `type` and `target`, narrowed by `label` (its current
+   * label; `""` names the unlabelled one). With `label` left out and more than
+   * one link matching, this refuses and lists the labels, as `removeLink` does.
+   *
+   * `newLabel: ""` removes the label key rather than storing an empty string,
+   * so the result reads like a link added without one. A `newLabel` another
+   * link with the same type and target already carries is refused, since two
+   * entries would then share one identity. A `newLabel` equal to the current
+   * label writes nothing and reports `changed: false`.
+   *
+   * Drift needs no code here: `persist` runs `markDriftIfChanged`, and every
+   * link's label is in the pushable hash.
+   */
+  async relabelLink(
+    key: string,
+    link: { type: Item["links"][number]["type"]; target: string; label?: string; newLabel: string },
+  ): Promise<{ item: Item; changed: boolean }> {
+    const existing = this.getItem(key);
+    const { type, target, label, newLabel } = link;
+    const candidates = existing.links
+      .map((l, index) => ({ l, index }))
+      .filter(({ l }) => l.type === type && l.target === target);
+    const matched = candidates.filter(({ l }) => label === undefined || (l.label ?? "") === label);
+    if (matched.length === 0) {
+      const which = label === undefined ? "" : label === "" ? " without a label" : ` labelled "${label}"`;
+      throw new VaultError(`${key} has no ${type} link to ${target}${which}`);
+    }
+    if (matched.length > 1) {
+      const labels = matched.map(({ l }) => (l.label ? `"${l.label}"` : `"" (no label)`));
+      throw new VaultError(
+        `${key} has ${matched.length} ${type} links to ${target}, labelled ${labels.join(", ")}. ` +
+          `Name the label of the one to relabel.`,
+      );
+    }
+    const { l: old, index } = matched[0];
+    if ((old.label ?? "") === newLabel) return { item: existing, changed: false };
+    if (candidates.some(({ l }) => (l.label ?? "") === newLabel)) {
+      const taken = newLabel === "" ? "an unlabelled" : `a "${newLabel}"`;
+      throw new VaultError(`${key} already has ${taken} ${type} link to ${target}`);
+    }
+
+    // A copy of the stored entry at the same index keeps addedAt, the link's
+    // position and any unknown fields. Key order inside the entry is not ours to
+    // keep: the schema parse in persist writes known keys in schema order and
+    // unknown ones after.
+    const next: Item["links"][number] = { ...old, label: newLabel };
+    if (newLabel === "") delete next.label;
+    const links = existing.links.slice();
+    links[index] = next;
+    const item = await this.persist({ ...existing, links, updated: nowIso() }, `Relabel ${key} -> ${target}`);
+    return { item, changed: true };
+  }
+
+  /**
    * Attach a file. `copy: true` brings it into the vault (good for small
    * documents you want versioned); `copy: false` records a pointer to where it
    * already lives (good for a 200MB video or a file on a network share).

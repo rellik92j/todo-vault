@@ -138,6 +138,8 @@ desktop ✕ passes neither and clears every link to that target, because the
 person clicked a row they could see. `vault_unlink_item` always names a type,
 because an agent undoing its own write cannot see the rows; if several labels
 still match and it names none, the removal is refused and the error lists them.
+A link's label can be changed in place with `relabelLink` (`vault_relabel_link`),
+which keeps its date, position and unknown fields; see "Extending it".
 
 `listItems` finds items by their links: `linkTarget` and `linkLabel` are
 case-insensitive substrings, and when both are given they must hold on the
@@ -757,9 +759,12 @@ rebuild one of those blocks keep it as well:
   are. A link that already exists is not rebuilt: `addLink` with the same type,
   target and label returns the item unchanged.
 - `removeLink` drops the whole entry, unknown fields included, because removing
-  it was the request. There is no relabel in place; relabelling a link is a
-  remove and an add, so the new entry starts without the old one's unknown
-  fields.
+  it was the request.
+- `relabelLink` changes a link's label in place. It copies the stored entry
+  with the new label, so the link keeps its `addedAt`, its position in the list
+  and any unknown field; only `label` differs. An empty new label removes the
+  `label` key rather than storing `""`. Like any link change, it marks a pushed
+  item `drifted`.
 
 Input is not a file from a newer build. A link passed to `createItem` is still
 checked strictly, so an unknown key there is rejected as a mistake.

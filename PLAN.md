@@ -5197,7 +5197,8 @@ rest alone, `addLink` on an existing type and target returns the item
 untouched, and drift marking spreads `sync`. `removeLink` drops the whole
 entry on purpose. A relabel is a remove and an add, so the relabelled link
 loses its unknown fields; there is no relabel-in-place to fix that with, and
-adding one is its own change.
+adding one is its own change. (TV-12 added it; see "A link is relabelled where
+it stands" below.)
 
 **Keeping can mean keeping something stale.** A newer field that describes
 the rest of its block, say a checksum on an attachment or a Jira URL in sync,
@@ -5513,3 +5514,57 @@ batch; and the prose scan, including a subject named in an epic's comment, a
 link under another label not counting, and a closed subject counted only.
 The dry run was run against the live agent vault; `--write` was not, since
 writing that vault waits for the user's approval after the merge.
+
+## A link is relabelled where it stands ✅ built
+
+Core had no way to change a link's label. A remove and an add built a fresh
+entry: a new `addedAt`, the end of the list, and none of the fields a newer
+build had put on the link, which TV-11 had just taught core to keep. `addLink`
+with an existing identity returns the item unchanged, so it could not relabel
+either. TV-12 in the agent vault.
+
+**The entry is copied, not rebuilt.** `Vault.relabelLink(key, { type, target,
+label?, newLabel })` finds the link and writes a copy of the stored entry with
+the new label at the same index, so `addedAt`, position and unknown fields all
+survive. It goes through `persist`, which already runs `markDriftIfChanged`,
+and every link's label is in the pushable hash, so a pushed item drifts with no
+extra code.
+
+**The old label picks the link.** Since TV-14 a link is identified by type,
+target and label, so one target can carry several labels. `label` names the
+current one (`""` the unlabelled link). Left out with more than one match, the
+call refuses and lists the labels, the rule `removeLink` follows for a caller
+that names a type. `type` is required: a relabel picks one entry, so the
+desktop ✕'s "every link to this target" default has no meaning here.
+
+**Two refusals and a no-op.** A `newLabel` that another link with the same type
+and target already carries is refused, since two entries would share one
+identity, which `addLinks` never stores. A `newLabel` equal to the current
+label writes nothing and makes no commit, and reports `changed: false`.
+`newLabel: ""` deletes the `label` key rather than storing an empty string, so
+the link reads like one added without a label; storing `""` would make more of
+the empty labels TV-24 is about.
+
+**Label only.** Settled at plan review: changing type or target changes the
+link's identity and, for an item link, which item shows the backlink. That is
+a different operation and not in this one.
+
+**The MCP tool.** `vault_relabel_link` takes `key`, `type`, `target`, an
+optional `label` and a required `newLabel`, and returns `{ key, changed, link
+}`. `vault_link_item` and `vault_unlink_item` point to it, because the
+remove-and-add they would otherwise suggest loses the date and position. An
+older server has no such tool, so a caller gets "unknown tool" and can fall
+back to remove and add. Nothing new is written to disk: only the value of an
+existing `label` changes, which every build reads.
+
+No CLI command (the CLI has no unlink either) and no desktop control yet; the
+desktop edit-label control is its own item, for the desktop role.
+
+**Tests.** `relabel-link.test.ts` has 8: addedAt, position and a hand-written
+nested field survive; the entry's keys come out in schema order; `""` drops the
+key; a same-label call makes no commit; the old label picks one of two and
+leaving it out refuses; a taken label is refused; a missing link is refused
+with the wording of what was asked for; a pushed item drifts and keeps its
+baseline hash. `mcp-link-unlink.test.ts` drives the tool over stdio: the happy
+path with the date kept, the no-op reply, clearing the label, and the
+ambiguous refusal. Not verified: the desktop app, which does not call it.

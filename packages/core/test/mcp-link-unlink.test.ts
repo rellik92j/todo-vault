@@ -108,6 +108,65 @@ test("vault_unlink_item refuses an ambiguous call and names the labels", async (
   assert.equal(got.structuredContent.item.links.length, 2, "nothing was removed");
 });
 
+test("vault_relabel_link changes the label in place and keeps the date", async (t) => {
+  const { client, key } = await session(t);
+  await call(client, "vault_link_item", { key, type: "url", target: pr, label: "PR #6" });
+  await call(client, "vault_link_item", { key, type: "url", target: "https://example.com/docs" });
+  const before = (await call(client, "vault_get_item", { key })).structuredContent.item.links;
+
+  const result = await call(client, "vault_relabel_link", { key, type: "url", target: pr, newLabel: "PR #7" });
+  assert.equal(result.isError, undefined, result.content[0]?.text);
+  assert.deepEqual(result.structuredContent, {
+    key,
+    changed: true,
+    link: { type: "url", target: pr, label: "PR #7" },
+  });
+  assert.match(result.content[0].text, /now labelled "PR #7"/);
+
+  const after = (await call(client, "vault_get_item", { key })).structuredContent.item.links;
+  assert.deepEqual(
+    after.map((l: { label?: string }) => l.label),
+    ["PR #7", undefined],
+    "still first, the other link untouched",
+  );
+  assert.equal(after[0].addedAt, before[0].addedAt);
+
+  const again = await call(client, "vault_relabel_link", { key, type: "url", target: pr, newLabel: "PR #7" });
+  assert.equal(again.isError, undefined, again.content[0]?.text);
+  assert.equal(again.structuredContent.changed, false);
+  assert.match(again.content[0].text, /nothing was changed/);
+
+  const cleared = await call(client, "vault_relabel_link", { key, type: "url", target: pr, newLabel: "" });
+  assert.deepEqual(cleared.structuredContent.link, { type: "url", target: pr });
+  assert.match(cleared.content[0].text, /now without a label/);
+});
+
+test("vault_relabel_link refuses an ambiguous call and names the labels", async (t) => {
+  const { client, key } = await session(t);
+  await call(client, "vault_link_item", { key, type: "url", target: pr, label: "PR #7" });
+  await call(client, "vault_link_item", { key, type: "url", target: pr, label: "reviewed-in" });
+
+  const refused = await call(client, "vault_relabel_link", { key, type: "url", target: pr, newLabel: "x" });
+  assert.equal(refused.isError, true);
+  const text = refused.content[0]?.text ?? "";
+  assert.match(text, /"PR #7"/);
+  assert.match(text, /"reviewed-in"/);
+
+  const picked = await call(client, "vault_relabel_link", {
+    key,
+    type: "url",
+    target: pr,
+    label: "reviewed-in",
+    newLabel: "reviewed-on",
+  });
+  assert.equal(picked.isError, undefined, picked.content[0]?.text);
+  const got = await call(client, "vault_get_item", { key });
+  assert.deepEqual(
+    got.structuredContent.item.links.map((l: { label?: string }) => l.label),
+    ["PR #7", "reviewed-on"],
+  );
+});
+
 test("vault_link_item takes several targets, each with its own type and label", async (t) => {
   const { client, key } = await session(t);
   const other = await call(client, "vault_create_item", { project: "ACME", summary: "Blocker" });
