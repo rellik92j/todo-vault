@@ -32,6 +32,8 @@ const api: VaultApi = {
   addComment: (key, body) => ipcRenderer.invoke(CHANNELS.addComment, key, body),
   addLink: (key, link) => ipcRenderer.invoke(CHANNELS.addLink, key, link),
   removeLink: (key, link) => ipcRenderer.invoke(CHANNELS.removeLink, key, link),
+  relabelLink: (key, link, newLabel) =>
+    ipcRenderer.invoke(CHANNELS.relabelLink, key, link, newLabel),
   attachViaDialog: (key, copy) => ipcRenderer.invoke(CHANNELS.attachViaDialog, key, copy),
   attachPaths: (key, paths, copy) => ipcRenderer.invoke(CHANNELS.attachPaths, key, paths, copy),
   deleteItem: (key, cascade) => ipcRenderer.invoke(CHANNELS.deleteItem, key, cascade),

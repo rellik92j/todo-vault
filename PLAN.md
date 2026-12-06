@@ -5558,7 +5558,10 @@ back to remove and add. Nothing new is written to disk: only the value of an
 existing `label` changes, which every build reads.
 
 No CLI command (the CLI has no unlink either) and no desktop control yet; the
-desktop edit-label control is its own item, for the desktop role.
+desktop edit-label control is its own item, for the desktop role. (TV-36 added
+it: a ✎ on each link row in the detail panel opens the label for editing in
+place, and passes the row's current label so the right one of several labelled
+links to one target is changed. A refusal lands on the error banner.)
 
 **Tests.** `relabel-link.test.ts` has 8: addedAt, position and a hand-written
 nested field survive; the entry's keys come out in schema order; `""` drops the

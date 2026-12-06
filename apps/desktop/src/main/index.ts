@@ -410,6 +410,11 @@ function registerHandlers(): void {
     return service.snapshot();
   });
 
+  handle(CHANNELS.relabelLink, async (key: string, link: LinkRow, newLabel: string) => {
+    await service.relabelLink(key, link, newLabel);
+    return service.snapshot();
+  });
+
   handle(CHANNELS.attachViaDialog, async (key: string, copy: boolean) => {
     const result = await dialog.showOpenDialog({
       title: copy ? "Attach a copy" : "Link a file, leaving it where it is",

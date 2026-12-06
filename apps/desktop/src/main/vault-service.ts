@@ -29,7 +29,7 @@ import {
 } from "todo-vault";
 
 import type { AgendaScope, AgendaView, ProjectSummary, VaultSnapshot } from "../shared/api.js";
-import { removeLinkArgs, type LinkRow } from "../shared/links.js";
+import { relabelLinkArgs, removeLinkArgs, type LinkRow } from "../shared/links.js";
 
 async function isDirectory(target: string): Promise<boolean> {
   try {
@@ -407,6 +407,16 @@ export class VaultService extends EventEmitter {
 
   removeLink(key: string, link: LinkRow): Promise<Item> {
     return this.write((v) => v.removeLink(key, ...removeLinkArgs(link)));
+  }
+
+  /**
+   * Change one link's label where it stands, so it keeps its place, its date
+   * and any field a newer build put on it. Core's refusals (a label another
+   * link to the same target already has) travel to the banner unchanged.
+   */
+  async relabelLink(key: string, link: LinkRow, newLabel: string): Promise<Item> {
+    const { item } = await this.write((v) => v.relabelLink(key, relabelLinkArgs(link, newLabel)));
+    return item;
   }
 
   /**
