@@ -698,7 +698,7 @@ export function ItemDetail({
               <button
                 className="clear-btn"
                 title="Remove link"
-                onClick={() => void mutate(() => window.vault.removeLink(item.key, link.target))}
+                onClick={() => void mutate(() => window.vault.removeLink(item.key, link))}
               >
                 ✕
               </button>

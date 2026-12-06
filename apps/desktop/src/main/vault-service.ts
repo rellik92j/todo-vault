@@ -29,6 +29,7 @@ import {
 } from "todo-vault";
 
 import type { AgendaScope, AgendaView, ProjectSummary, VaultSnapshot } from "../shared/api.js";
+import { removeLinkArgs, type LinkRow } from "../shared/links.js";
 
 async function isDirectory(target: string): Promise<boolean> {
   try {
@@ -404,8 +405,8 @@ export class VaultService extends EventEmitter {
     return this.write((v) => v.addLink(key, link));
   }
 
-  removeLink(key: string, target: string): Promise<Item> {
-    return this.write((v) => v.removeLink(key, target));
+  removeLink(key: string, link: LinkRow): Promise<Item> {
+    return this.write((v) => v.removeLink(key, ...removeLinkArgs(link)));
   }
 
   /**
