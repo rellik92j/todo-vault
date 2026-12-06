@@ -209,6 +209,28 @@ async function writeSettings(
   );
 }
 
+/**
+ * The environment an Electron launched by a test should inherit.
+ *
+ * A dev server leaking in (`ELECTRON_RENDERER_URL`) would test an unbuilt
+ * renderer against a built main process — a mismatch nothing else in this
+ * harness would catch.
+ *
+ * `ELECTRON_RUN_AS_NODE` is dropped for a different reason: with it set (an
+ * agent's shell here has it) the binary starts as plain Node and dies with
+ * `bad option: --remote-debugging-port=0` before any window exists. Every
+ * launch here wants a real Electron, so the variable is never wanted.
+ */
+export function launchEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && key !== "ELECTRON_RENDERER_URL" && key !== "ELECTRON_RUN_AS_NODE") {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
 export async function launchHarness(options: LaunchOptions = {}): Promise<Harness> {
   await sweepStaleSiblings();
 
@@ -232,12 +254,7 @@ export async function launchHarness(options: LaunchOptions = {}): Promise<Harnes
   // (desktop's `predev`/`prebuild`) has already guaranteed the binary exists.
   const executablePath = createRequire(import.meta.url)("electron") as unknown as string;
 
-  // A dev server leaking in here would test an unbuilt renderer against a
-  // built main process — a mismatch nothing else in this harness would catch.
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && key !== "ELECTRON_RENDERER_URL") env[key] = value;
-  }
+  const env = launchEnv();
   Object.assign(env, options.env);
 
   const app = await electron.launch({

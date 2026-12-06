@@ -15,7 +15,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { after, before, describe, test } from "node:test";
 
-import { DESKTOP_ROOT, launchHarness, type Harness } from "./harness.mjs";
+import { DESKTOP_ROOT, launchEnv, launchHarness, type Harness } from "./harness.mjs";
 
 const isMinimized = (harness: Harness): Promise<boolean> =>
   harness.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.isMinimized());
@@ -60,6 +60,7 @@ describe("one launch, one window", { concurrency: 1 }, () => {
     const executablePath = createRequire(import.meta.url)("electron") as unknown as string;
     const second = spawn(executablePath, [DESKTOP_ROOT, `--user-data-dir=${harness.userDataDir}`], {
       cwd: DESKTOP_ROOT,
+      env: launchEnv(),
       stdio: "ignore",
     });
 
