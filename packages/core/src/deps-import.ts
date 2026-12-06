@@ -271,8 +271,21 @@ export function additionsByProject(
 }
 
 /** The plan as the lines `vault deps import-links` prints. */
-export function formatLinkImportPlan(plan: LinkImportPlan, result?: BulkUpdateResult): string[] {
+export function formatLinkImportPlan(
+  fullPlan: LinkImportPlan,
+  result?: BulkUpdateResult,
+  options: { committed?: boolean } = {},
+): string[] {
   const lines: string[] = [];
+  // After a write, only what landed counts as added. A refused item stays
+  // listed under "Refused on write", so the "+" lines below cannot be read as
+  // additions that never happened.
+  const plan: LinkImportPlan = result
+    ? {
+        ...fullPlan,
+        additions: fullPlan.additions.filter((a) => result.updated.some((i) => i.key === a.key)),
+      }
+    : fullPlan;
   const entries = plan.additions.reduce((n, a) => n + a.add.length, 0);
 
   if (!result) {
@@ -291,6 +304,11 @@ export function formatLinkImportPlan(plan: LinkImportPlan, result?: BulkUpdateRe
         ? `Added ${written} dependsOn entr${written === 1 ? "y" : "ies"} to ${result.updated.length} item(s) in one write.`
         : `Nothing written.`,
     );
+    if (result.updated.length && options.committed === false) {
+      lines.push(
+        "WARNING: git auto-commit is off, so these changes are in the files but NOT committed. The next write through the MCP server or CLI will sweep them into an unrelated commit. Commit them yourself, or re-run with --git (or VAULT_GIT=1).",
+      );
+    }
   }
 
   for (const { project, items, entries: n } of additionsByProject(plan)) {

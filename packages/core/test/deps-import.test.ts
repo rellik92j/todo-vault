@@ -13,7 +13,8 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 
-import { planLinkImport } from "../src/deps-import.js";
+import { formatLinkImportPlan, planLinkImport, type LinkImportPlan } from "../src/deps-import.js";
+import type { BulkUpdateResult } from "../src/vault.js";
 import { Vault } from "../src/vault.js";
 
 const execFileAsync = promisify(execFile);
@@ -168,6 +169,57 @@ test("closed items are counted and left alone", async () => {
   const out = await run(["deps", "import-links", "--label", "blocked-by", "--write", "--git", "--vault", dir]);
   assert.match(out, /Closed items left alone: 2 link\(s\) on 2 done or disregarded item\(s\)/);
   assert.deepEqual(await snapshot(dir), before);
+});
+
+test("--write without --git warns that nothing is committed, and --git does not", async () => {
+  const { dir, vault } = await gitVault();
+  const a = await item(vault, "A");
+  const b = await item(vault, "B");
+  await blockedBy(vault, b, a);
+
+  const commits = await commitCount(dir);
+  const out = await run(["deps", "import-links", "--label", "blocked-by", "--write", "--vault", dir]);
+  assert.match(out, /Added 1 dependsOn entry/);
+  assert.match(out, /WARNING: git auto-commit is off.*NOT committed/);
+  assert.equal(await commitCount(dir), commits, "no commit was made");
+  assert.deepEqual((await Vault.open(dir)).getItem(b).dependsOn, [a], "the file did change");
+
+  const c = await item(vault, "C");
+  await blockedBy(vault, c, a);
+  const committed = await run(["deps", "import-links", "--label", "blocked-by", "--write", "--git", "--vault", dir]);
+  assert.doesNotMatch(committed, /WARNING/);
+});
+
+test("a refused item is not listed as added", () => {
+  const plan = {
+    label: "blocked-by",
+    additions: [
+      { key: "ACME-2", add: ["ACME-1"] },
+      { key: "ACME-3", add: ["ACME-1"] },
+    ],
+    alreadyPresent: 0,
+    closed: { links: 0, items: 0 },
+    skipped: [],
+    mentions: [],
+    closedMentions: 0,
+  } as unknown as LinkImportPlan;
+
+  const refusedAll = formatLinkImportPlan(plan, {
+    updated: [],
+    skipped: [{ key: "ACME-2", reason: "cycle" }, { key: "ACME-3", reason: "cycle" }],
+  } as unknown as BulkUpdateResult).join("\n");
+  assert.match(refusedAll, /Nothing written/);
+  assert.match(refusedAll, /Refused on write \(2\)/);
+  assert.doesNotMatch(refusedAll, /\+ ACME-1/);
+  assert.doesNotMatch(refusedAll, /ACME: \d+ entr/);
+
+  const partial = formatLinkImportPlan(plan, {
+    updated: [{ key: "ACME-2" }],
+    skipped: [{ key: "ACME-3", reason: "cycle" }],
+  } as unknown as BulkUpdateResult).join("\n");
+  assert.match(partial, /Added 1 dependsOn entry to 1 item/);
+  assert.match(partial, /ACME-2 +\+ ACME-1/);
+  assert.doesNotMatch(partial, /ACME-3 +\+/);
 });
 
 test("a link pair that would make a cycle imports one direction and reports the other", async () => {
