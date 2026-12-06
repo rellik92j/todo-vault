@@ -17,3 +17,33 @@ export type LinkRow = Pick<Link, "type" | "target" | "label">;
 export function removeLinkArgs(row: LinkRow): [target: string, type: Link["type"], label: string] {
   return [row.target, row.type, row.label ?? ""];
 }
+
+/** The argument core's `relabelLink` takes, past the item key. */
+export type RelabelLinkArgs = {
+  type: Link["type"];
+  target: string;
+  label: string;
+  newLabel: string;
+};
+
+/**
+ * The arguments core's `relabelLink` takes to change one row's label in place.
+ *
+ * The row is named by its current label as well as its type and target, for
+ * the reason `removeLinkArgs` gives: with the label left out, core refuses as
+ * soon as two links share a type and target. A row with no label is spelled
+ * `""`. The new label is trimmed, and a blank one is `""`, which core reads as
+ * "remove the label".
+ */
+export function relabelLinkArgs(row: LinkRow, newLabel: string): RelabelLinkArgs {
+  return { type: row.type, target: row.target, label: row.label ?? "", newLabel: newLabel.trim() };
+}
+
+/**
+ * Whether a typed label would change anything. Core already writes nothing
+ * for an unchanged label, but the renderer asks first so that opening the
+ * editor and leaving it without a change makes no round trip at all.
+ */
+export function labelChanged(row: LinkRow, newLabel: string): boolean {
+  return newLabel.trim() !== (row.label ?? "");
+}

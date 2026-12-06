@@ -12,6 +12,7 @@ import { isTickedFor, todayIso } from "todo-vault/recurrence";
 import { classifyLinkTarget } from "todo-vault/link-target";
 import type { HistoryEntry, Item } from "todo-vault";
 import type { Result, VaultSnapshot } from "@shared/api";
+import { labelChanged, type LinkRow } from "@shared/links";
 
 import { parseUriList } from "./drops";
 import { HistoryList } from "./History";
@@ -144,6 +145,12 @@ export function ItemDetail({
   }, [unsentComment]);
   const [linkDraft, setLinkDraft] = useState({ type: "url", target: "", label: "" });
   const [showLinkForm, setShowLinkForm] = useState(false);
+  /**
+   * The index of the link row whose label is open for editing. An index is
+   * enough because a relabel keeps the row where it stands; it is cleared when
+   * the panel moves to another item, whose rows are different links.
+   */
+  const [editingLink, setEditingLink] = useState<number | null>(null);
   const [dropping, setDropping] = useState(false);
   /**
    * What a drop did, when that differs from what it looked like it would do.
@@ -207,6 +214,7 @@ export function ItemDetail({
     // The note describes a drop onto *this* item, so it must not follow the
     // panel to the next one.
     setDropNote(null);
+    setEditingLink(null);
   }, [item.key]);
 
   const patch = (fields: Record<string, unknown>): void => {
@@ -659,7 +667,15 @@ export function ItemDetail({
             <div className="link-row" key={`${link.type}-${link.target}-${index}`}>
               <span className="link-type">{linkTypeLabel(link)}</span>
               <span className="link-target">
-                {link.type === "item" ? (
+                {editingLink === index ? (
+                  <LinkLabelEditor
+                    link={link}
+                    onDone={() => setEditingLink(null)}
+                    onCommit={(next) =>
+                      void mutate(() => window.vault.relabelLink(item.key, link, next))
+                    }
+                  />
+                ) : link.type === "item" ? (
                   <button className="link-btn" onClick={() => onSelect(link.target)}>
                     {link.label ?? link.target}
                   </button>
@@ -696,9 +712,22 @@ export function ItemDetail({
                 />
               )}
               <button
+                className="clear-btn edit-btn"
+                title="Edit label"
+                aria-label="Edit label"
+                onClick={() => setEditingLink(editingLink === index ? null : index)}
+              >
+                ✎
+              </button>
+              <button
                 className="clear-btn"
                 title="Remove link"
-                onClick={() => void mutate(() => window.vault.removeLink(item.key, link))}
+                onClick={() => {
+                  // Removing a row shifts the ones below it, so an open editor
+                  // would now point at a different link.
+                  setEditingLink(null);
+                  void mutate(() => window.vault.removeLink(item.key, link));
+                }}
               >
                 ✕
               </button>
@@ -1145,6 +1174,63 @@ function linkTypeLabel(link: { type: string; target: string }): string {
   if (link.type !== "url") return link.type;
   const kind = classifyLinkTarget(link.target);
   return kind === "onedrive" || kind === "sharepoint" ? kind : link.type;
+}
+
+/**
+ * The label of one link row, open for editing in place (TV-36).
+ *
+ * Commits on Enter or blur and cancels on Escape, like the Editable fields. An
+ * unchanged label makes no call. A blank one removes the label, which is how
+ * core's `relabelLink` reads `""`. The editor closes either way: a refusal
+ * (a label another link to the same target already has) lands on the error
+ * banner, and the row still shows the label it kept.
+ */
+function LinkLabelEditor({
+  link,
+  onCommit,
+  onDone,
+}: {
+  link: LinkRow;
+  onCommit: (next: string) => void;
+  onDone: () => void;
+}): React.JSX.Element {
+  const [draft, setDraft] = useState(link.label ?? "");
+  // Enter commits and closes, and closing can blur the input on its way out;
+  // this keeps that second event from committing again.
+  const settled = useRef(false);
+
+  const finish = (commit: boolean): void => {
+    if (settled.current) return;
+    settled.current = true;
+    if (commit && labelChanged(link, draft)) onCommit(draft);
+    onDone();
+  };
+
+  return (
+    <>
+      <input
+        className="inline-input"
+        aria-label="Link label"
+        placeholder="label (blank for none)"
+        value={draft}
+        autoFocus
+        onFocus={(e) => e.currentTarget.select()}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => finish(true)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            finish(true);
+          } else if (e.key === "Escape") {
+            // The panel closes on Escape too; this one belongs to the field.
+            e.stopPropagation();
+            finish(false);
+          }
+        }}
+      />
+      <div className="mono-path">{link.target}</div>
+    </>
+  );
 }
 
 function formatBytes(bytes: number): string {

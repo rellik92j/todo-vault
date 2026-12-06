@@ -2035,6 +2035,12 @@ input[type="date"]::-webkit-calendar-picker-indicator:hover {
   color: var(--overdue);
 }
 
+/* The same quiet glyph as ✕, but it edits rather than removes, so it does not
+   turn the removal red on hover. */
+.clear-btn.edit-btn:hover {
+  color: var(--accent);
+}
+
 .field-note {
   font-size: 11px;
   color: var(--text-faint);

@@ -527,6 +527,13 @@ export interface VaultApi {
    * label names the unlabelled link, never every label on that target.
    */
   removeLink(key: string, link: LinkRow): Promise<Result<VaultSnapshot>>;
+  /**
+   * Change the label of the one link row named by its type, target and current
+   * label, in place: it keeps its position and its date. A blank `newLabel`
+   * removes the label. A label another link to the same target already has is
+   * refused by core, and the refusal comes back as `ok: false`.
+   */
+  relabelLink(key: string, link: LinkRow, newLabel: string): Promise<Result<VaultSnapshot>>;
 
   /**
    * The one git *write* across this boundary: set history up for the open vault
@@ -757,6 +764,7 @@ export const CHANNELS = {
   addComment: "vault:add-comment",
   addLink: "vault:add-link",
   removeLink: "vault:remove-link",
+  relabelLink: "vault:relabel-link",
   attachViaDialog: "vault:attach-dialog",
   attachPaths: "vault:attach-paths",
   deleteItem: "vault:delete-item",
