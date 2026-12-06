@@ -132,6 +132,24 @@ test("an entry already in dependsOn is kept as it is and the rest are appended",
   assert.deepEqual(vault.getItem(c).dependsOn, [b, a]);
 });
 
+test("an item holding a malformed entry on disk still gets its link imported, and keeps the entry", async () => {
+  // The reviewer's case from PR #124: passed as a { dependsOn } replacement,
+  // the whole list was shape-checked and the item skipped over `acme-2`.
+  const { dir, vault } = await gitVault();
+  const a = await item(vault, "A");
+  const c = await item(vault, "C");
+  await blockedBy(vault, c, a);
+  const file = vault.itemPath(c);
+  const raw = await fs.readFile(file, "utf8");
+  await fs.writeFile(file, raw.replace(/^cadence: none$/m, "cadence: none\ndependsOn:\n  - acme-2"), "utf8");
+  await execFileAsync("git", ["commit", "-am", "hand edit"], { cwd: dir });
+
+  const out = await run(["deps", "import-links", "--label", "blocked-by", "--write", "--git", "--vault", dir]);
+  assert.match(out, /Added 1 dependsOn entry to 1 item\(s\)/);
+  assert.doesNotMatch(out, /Item keys look like/);
+  assert.deepEqual((await Vault.open(dir)).getItem(c).dependsOn, ["acme-2", a]);
+});
+
 test("closed items are counted and left alone", async () => {
   const { dir, vault } = await gitVault();
   const a = await item(vault, "A");

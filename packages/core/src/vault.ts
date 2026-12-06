@@ -1158,7 +1158,10 @@ export class Vault {
         const existing = this.getItem(key);
         const fresh = add.filter((dep) => !existing.dependsOn.includes(dep));
         if (!fresh.length) continue;
-        const next = this.mergeUpdate(key, { dependsOn: [...existing.dependsOn, ...fresh] });
+        // Passed as the edited list, not a { dependsOn } replacement: a
+        // replacement shape-checks every key, and would skip an item that
+        // already holds a hand-malformed entry.
+        const next = this.mergeUpdate(key, {}, [...existing.dependsOn, ...fresh]);
         if (!originals.has(key)) originals.set(key, existing);
         this.items.set(key, next);
         candidates.push(next);
