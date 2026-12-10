@@ -92,6 +92,7 @@ typed list of its members; by name, they are:
   `onChanged(listener)` (returns an unsubscribe function), `stopWatching`,
   `useSyncedRoots`, `syncedRootFor`, `read(fn)` (runs `fn` against the open
   core `Vault`).
+- agent sessions: `prime(opts)`, below.
 - items: `listItems`, `getAgenda`, `getRelated`, `getHistory`, `createItem`,
   `updateItem`, `updateItems`, `transition`, `tick`, `moveItem`, `addComment`,
   `addLink`, `removeLink`, `relabelLink`, `attachPaths`, `deleteItem`,
@@ -104,7 +105,53 @@ typed list of its members; by name, they are:
 
 The source also exports these types, which `host.d.cts` carries:
 `VaultServiceOptions`, `VaultSnapshot`, `ProjectSummary`, `AgendaView`,
-`AgendaScope`, `AttachPathsResult`, `RelatedItems`, `LinkRow`.
+`AgendaScope`, `AttachPathsResult`, `RelatedItems`, `LinkRow`, and, for
+`prime`, `SessionStart`, `SessionStartOptions`, `HeldItem`, `ReviewRequest`
+and `AgentMatch`.
+
+#### `prime(opts)`
+
+`prime({ project, agent, category?, readyLimit? }): Promise<SessionStart>` is
+the read the MCP server's `vault_prime` tool makes at the start of an agent
+session (TV-74), with the same arguments and the same rules:
+
+- `held`: open items in `project` whose assignee matches `agent`, each as
+  `{ item, match, handoff, commentsAfterHandoff }`. `match` is `"exact"`, or
+  `"role"` when `agent` is a bare role and the assignee is `<agent>@<branch>`.
+  `handoff` is the latest HANDOFF comment or `null`.
+- `ready: { total, items }`: the ready set in work order, filtered by
+  `category` (one value or a list), cut to `readyLimit` rows. `total` counts
+  them all.
+- `needsUser`: open items in `project` labelled `needs-user`.
+- `reviewRequests`: open items in other projects labelled
+  `review-by:<project>`, each as `{ item, lastComment }`.
+- `friction: { open, unreadable }`: the scratch pad's `friction:` notes.
+
+It returns core's objects, not `vault_prime`'s JSON. Every row carries the
+whole `Item`, and every handoff and last comment the whole `Comment`, where
+the tool trims them to save an agent's context. The rows, their order, and
+each `match`, handoff and count are the same as the tool's for the same
+arguments. The tool's `project`, `agent` and `today` fields are left out: the
+caller passed the first two.
+
+`readyLimit` defaults to 10, as the tool's does. Anything that is not a whole
+number of 1 or more rejects with a `RangeError`. There is no upper limit,
+unlike the tool's 100, since a host may want the whole ready set. An unknown
+project rejects with core's error.
+
+It reloads the vault from disk and reads inside the service's queue, so it
+sees what an MCP server wrote a moment ago and never reads part-way through a
+write. It writes nothing and emits no `changed` event.
+
+`prime` first ships in the release after v0.10.0. A `host.cjs` from v0.10.0
+or earlier has no `prime`, and calling it there throws "not a function", so
+an embedder that may load an older `host.cjs` checks first:
+
+```ts
+if (typeof service.prime === "function") {
+  const start = await service.prime({ project: "TV", agent: "core-worker" });
+}
+```
 
 ### `rules.cjs`
 
