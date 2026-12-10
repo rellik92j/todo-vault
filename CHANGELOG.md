@@ -12,7 +12,7 @@ format (`SCHEMA.md`) and the MCP tool names and shapes.
 ## [0.10.0] - 2026-12-10
 
 The first release that carries the embed bundles: the pieces of this repo that
-SessionsAI pulls in and runs. The merged pull requests (#85 to #154) are the
+SessionsAI pulls in and runs. The merged pull requests (#85 to #156) are the
 detailed record; this entry groups them.
 
 ### Added
@@ -39,11 +39,14 @@ detailed record; this entry groups them.
     created in any status, and dependencies edited in place.
   - Labels are added and removed in place, `blocked-by` links become
     dependencies, and `list_items` can sort by the manual order.
-  - Write tools return compact results, unknown tool arguments are refused,
-    and the server warns when it is older than main.
+  - Write tools return compact results and unknown tool arguments are
+    refused.
   - The CLI refuses unknown flags and matches the MCP server.
 - **Links.** A link's label can be changed in place, from the detail panel too,
-  and an untyped remove refuses an ambiguous match.
+  and an untyped remove refuses an ambiguous match. A link's identity is its
+  type, target and label, so a second link to the same target under a
+  different label is kept where it used to be dropped silently.
+  `vault_link_item` reports `added`, and `vault_unlink_item` takes `label`.
 
 ### Changed
 
@@ -54,6 +57,8 @@ detailed record; this entry groups them.
 - Unknown item and nested frontmatter fields survive a rewrite by an older
   build, and `addLink` writes only known link fields.
 - A role row in `vault_prime` drops the handoff body.
+- A Jira push writes an item link's label in the description footer (`Related
+  vault item (blocked-by): KEY`), visible in Jira and the CSV export.
 
 ### Fixed
 
@@ -61,10 +66,8 @@ detailed record; this entry groups them.
 - Removing a link in the desktop app clears only the row clicked.
 - Opening a path refuses either reading of it, and `..` stops at a UNC share
   root.
-- History separators read as text, and the error banner's dismiss button clears
-  the detail panel.
-- The scratch and outside-click end-to-end tests pass on main, and the e2e
-  launch no longer inherits `ELECTRON_RUN_AS_NODE`.
+- History separators read as text, and the error banner's Dismiss button is no
+  longer hidden under the detail panel.
 - `import-links` warns when nothing is committed.
 
 ## [0.9.0] - 2026-10-01
