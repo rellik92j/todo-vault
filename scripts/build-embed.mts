@@ -22,14 +22,24 @@
  * - Nothing is external but Node builtins. Any other external, or any esbuild
  *   warning, fails the build, so a dependency that cannot bundle is caught
  *   here.
+ *
+ * The declarations (TV-63) are `host.d.cts` and `rules.d.cts`, not `.d.ts`:
+ * TypeScript pairs `./host.cjs` only with `./host.d.cts`, under every module
+ * resolution mode, and would leave `host.d.ts` beside it unread. Each is one
+ * self-contained file from dts-bundle-generator, with core's types and the zod
+ * types core's schema is written in inlined, so a consumer needs no
+ * `todo-vault` or `zod` package. The only import left is `node:events` in
+ * host.d.cts (VaultService extends EventEmitter), which @types/node provides.
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
+import { generateDtsBundle } from "dts-bundle-generator";
 import { build, type Metafile } from "esbuild";
 
 import { isMain, REPO_ROOT } from "./shared.mjs";
@@ -47,10 +57,26 @@ export const MANIFEST_NAME = "embed-manifest.json";
 export const NOTICES_NAME = "THIRD-PARTY-NOTICES.txt";
 
 /** Every file the build leaves in its output folder, and nothing else. */
-export const EMBED_FILES = ["mcp-server.cjs", "host.cjs", "rules.cjs", NOTICES_NAME, MANIFEST_NAME] as const;
+export const EMBED_FILES = [
+  "mcp-server.cjs",
+  "host.cjs",
+  "host.d.cts",
+  "rules.cjs",
+  "rules.d.cts",
+  NOTICES_NAME,
+  MANIFEST_NAME,
+] as const;
 
 /** The core subpaths rules.cjs re-exports, flat, under their own names. */
 export const RULES_SUBPATHS = ["ordering", "item-form", "link-rows", "open-target", "constants"] as const;
+
+/** The packages whose types the declaration files carry inlined, rather than importing them. */
+export const INLINED_TYPE_PACKAGES = ["todo-vault", "zod"] as const;
+
+/** rules.cjs's entry: one `export *` line per subpath. The declarations are built from the same text. */
+function rulesEntrySource(): string {
+  return RULES_SUBPATHS.map((sub) => `export * from "todo-vault/${sub}";`).join("\n") + "\n";
+}
 
 /** Licenses whose notice travelling with the code is all they ask. */
 export const ALLOWED_LICENSES = ["MIT", "ISC", "BSD-2-Clause", "BSD-3-Clause", "Apache-2.0"] as const;
@@ -77,7 +103,7 @@ export interface BundledPackage {
   license: string;
   /** Repo-relative, forward slashes, e.g. `node_modules/zod`. */
   dir: string;
-  /** Which of the three bundles carry it, sorted. */
+  /** Which bundles and declaration files carry it, sorted. */
   bundles: string[];
 }
 
@@ -127,7 +153,7 @@ function bundleSpecs(root: string): BundleSpec[] {
       platform: "neutral",
       entry: {
         stdin: {
-          contents: RULES_SUBPATHS.map((sub) => `export * from "todo-vault/${sub}";`).join("\n") + "\n",
+          contents: rulesEntrySource(),
           resolveDir: path.join(root, "packages", "host"),
           sourcefile: "rules-entry.js",
         },
@@ -154,16 +180,28 @@ function licenseOf(pkg: { license?: unknown }): string | null {
   return null;
 }
 
-function collectPackages(root: string, metafiles: Map<string, Metafile>): BundledPackage[] {
+/**
+ * `typesIn` maps a package folder (`node_modules/zod`) to the declaration
+ * files that carry its types inlined, which count as carrying it like a
+ * bundle does.
+ */
+function collectPackages(
+  root: string,
+  metafiles: Map<string, Metafile>,
+  typesIn: ReadonlyMap<string, readonly string[]>,
+): BundledPackage[] {
   const byDir = new Map<string, Set<string>>();
+  const add = (dir: string, file: string) => {
+    if (!byDir.has(dir)) byDir.set(dir, new Set());
+    byDir.get(dir)!.add(file);
+  };
   for (const [file, meta] of metafiles) {
     for (const input of Object.keys(meta.inputs)) {
       const dir = packageDirOf(input.replaceAll("\\", "/"));
-      if (!dir) continue;
-      if (!byDir.has(dir)) byDir.set(dir, new Set());
-      byDir.get(dir)!.add(file);
+      if (dir) add(dir, file);
     }
   }
+  for (const [dir, files] of typesIn) for (const file of files) add(dir, file);
   const packages: BundledPackage[] = [];
   for (const [dir, bundles] of byDir) {
     const pkg = JSON.parse(readFileSync(path.join(root, dir, "package.json"), "utf8")) as {
@@ -190,24 +228,110 @@ function legalTexts(root: string, pkg: BundledPackage): { license: string; notic
   return { license: read(licenseFile), notice: noticeFile ? read(noticeFile) : null };
 }
 
-function noticesText(root: string, packages: BundledPackage[]): string {
+/**
+ * The packages the bundles and declarations carry, and the notices file's
+ * text. Throws if a package's license is missing or not in ALLOWED_LICENSES,
+ * or if it has no LICENSE file, which fails the build. `root` is the folder
+ * the metafiles' input paths are relative to (esbuild's `absWorkingDir`).
+ * Exported for the test, which runs it over a fixture package.
+ */
+export function thirdPartyNotices(
+  root: string,
+  metafiles: Map<string, Metafile>,
+  typesIn: ReadonlyMap<string, readonly string[]> = new Map(),
+): { packages: BundledPackage[]; text: string } {
+  const packages = collectPackages(root, metafiles, typesIn);
   const rule = "=".repeat(78);
-  const own = readFileSync(path.join(root, "LICENSE"), "utf8").replace(/\r\n/g, "\n").trimEnd();
+  const own = readFileSync(path.join(REPO_ROOT, "LICENSE"), "utf8").replace(/\r\n/g, "\n").trimEnd();
   const parts = [
     "THIRD-PARTY NOTICES for the todo-vault embed bundles (mcp-server.cjs, host.cjs, rules.cjs)",
+    "and their declarations (host.d.cts, rules.d.cts)",
     "",
     "todo-vault itself:",
     "",
     own,
     "",
-    "The bundles also contain the following packages, under the licenses below.",
+    "The bundles and declarations also contain the following packages, under the licenses below.",
   ];
   for (const pkg of packages) {
     const { license, notice } = legalTexts(root, pkg);
     parts.push("", rule, `${pkg.name}@${pkg.version} (${pkg.license}), in ${pkg.bundles.join(", ")}`, rule, "", license);
     if (notice) parts.push("", "NOTICE:", "", notice);
   }
-  return parts.join("\n") + "\n";
+  return { packages, text: parts.join("\n") + "\n" };
+}
+
+/**
+ * Writes host.d.cts and rules.d.cts into `outDir`. The tsconfig and rules
+ * entry go in a temporary folder outside the repo, so the build leaves no file
+ * behind for the manifest's `dirty` to see. `paths` points the entry's
+ * `todo-vault/<subpath>` imports at core's built declarations, since nothing
+ * there can find the workspace's node_modules. Throws if either file still
+ * imports anything but a Node builtin, or references a types package other
+ * than node.
+ */
+function buildDeclarations(root: string, outDir: string): void {
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "tv-embed-dts-"));
+  try {
+    const rulesEntry = path.join(scratch, "rules-entry.ts");
+    writeFileSync(rulesEntry, rulesEntrySource());
+    const tsconfig = path.join(scratch, "tsconfig.json");
+    writeFileSync(
+      tsconfig,
+      JSON.stringify({
+        compilerOptions: {
+          target: "ES2022",
+          module: "NodeNext",
+          moduleResolution: "NodeNext",
+          lib: ["ES2023"],
+          strict: true,
+          skipLibCheck: true,
+          declaration: true,
+          types: ["node"],
+          typeRoots: [path.join(root, "node_modules", "@types")],
+          paths: { "todo-vault/*": [path.join(root, "packages", "core", "dist", "*.d.ts")] },
+        },
+      }),
+    );
+    const libraries = { inlinedLibraries: [...INLINED_TYPE_PACKAGES] };
+    // exportReferencedTypes off: each file exports what its .cjs's source
+    // exports and nothing more. The inlined core and zod types are declared
+    // in the file but not exported, so they are not part of the contract.
+    const output = { noBanner: true, exportReferencedTypes: false };
+    const [host, rules] = generateDtsBundle(
+      [
+        { filePath: path.join(root, "packages", "host", "src", "index.ts"), libraries, output },
+        { filePath: rulesEntry, libraries, output },
+      ],
+      { preferredConfigPath: tsconfig },
+    );
+    for (const [name, text] of [
+      ["host.d.cts", host!],
+      ["rules.d.cts", rules!],
+    ] as const) {
+      const stray = declarationImports(text).filter((spec) => !isBuiltin(spec) && spec !== "types:node");
+      if (stray.length > 0) throw new Error(`${name} still imports ${stray.join(", ")}, which should have been inlined`);
+      // LF whatever the checkout's line endings, so the sha256 is the same on every OS.
+      writeFileSync(path.join(outDir, name), text.replace(/\r\n/g, "\n"));
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}
+
+/**
+ * Every module a declaration file reaches outside itself: `from "x"`,
+ * `import("x")` and `require("x")` specifiers, and `/// <reference types="x" />`
+ * as `types:x`. Exported for the test.
+ */
+export function declarationImports(text: string): string[] {
+  const found = new Set<string>();
+  // `from` only at the start of an import or export statement, so prose in a
+  // doc comment cannot trip it.
+  for (const m of text.matchAll(/^\s*(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/gm)) found.add(m[1]!);
+  for (const m of text.matchAll(/\b(?:import|require)\s*\(\s*["']([^"']+)["']\s*\)/g)) found.add(m[1]!);
+  for (const m of text.matchAll(/^\/\/\/\s*<reference\s+types\s*=\s*["']([^"']+)["']/gm)) found.add(`types:${m[1]}`);
+  return [...found].sort();
 }
 
 function gitState(root: string): { sha: string | null; dirty: boolean } {
@@ -225,7 +349,8 @@ function describeFile(dir: string, name: string): ManifestFile {
 /**
  * Empties `outDir` and builds the embed into it. Throws, leaving whatever was
  * written so far, if esbuild warns or fails, if anything but a Node builtin
- * stays external, or if a bundled package's license is missing or not allowed.
+ * stays external, if a declaration file imports anything but a Node builtin,
+ * or if a bundled package's license is missing or not allowed.
  */
 export async function buildEmbed(options: { outDir: string; target?: string; root?: string }): Promise<EmbedResult> {
   const root = options.root ?? REPO_ROOT;
@@ -270,8 +395,18 @@ export async function buildEmbed(options: { outDir: string; target?: string; roo
   const stray = externals.filter((p) => !isBuiltin(p));
   if (stray.length > 0) throw new Error(`these stayed external but are not Node builtins: ${stray.join(", ")}`);
 
-  const packages = collectPackages(root, metafiles);
-  writeFileSync(path.join(outDir, NOTICES_NAME), noticesText(root, packages));
+  buildDeclarations(root, outDir);
+
+  // Both declaration files carry every third-party package whose types are
+  // inlined: zod's, through core's schema types, which both reach.
+  const typesIn = new Map(
+    INLINED_TYPE_PACKAGES.filter((name) => name !== "todo-vault").map((name) => [
+      `node_modules/${name}`,
+      ["host.d.cts", "rules.d.cts"],
+    ]),
+  );
+  const { packages, text } = thirdPartyNotices(root, metafiles, typesIn);
+  writeFileSync(path.join(outDir, NOTICES_NAME), text);
 
   const core = JSON.parse(readFileSync(path.join(root, "packages", "core", "package.json"), "utf8")) as { version: string };
   const manifest: EmbedManifest = {

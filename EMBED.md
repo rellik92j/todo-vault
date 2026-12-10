@@ -19,11 +19,12 @@ npm run build:embed -- --target node26  # any node<major>, 24 or later
 ```
 
 `build:embed` builds core first, then runs `scripts/build-embed.mts`, which
-empties `dist-embed/` at the repo root (gitignored) and writes exactly the five
+empties `dist-embed/` at the repo root (gitignored) and writes exactly the seven
 files below into it. The build fails, rather than writing a bundle that might
 not work, when esbuild reports any warning, when anything other than a Node
-builtin is left external, or when a bundled package has no license file or a
-license outside MIT, ISC, BSD-2-Clause, BSD-3-Clause and Apache-2.0.
+builtin is left external, when a declaration file still imports anything other
+than a Node builtin, or when a bundled package has no license file or a license
+outside MIT, ISC, BSD-2-Clause, BSD-3-Clause and Apache-2.0.
 
 `scripts/build-embed.test.mts` runs the same build in every `npm test` and
 checks each file, as described under each heading below.
@@ -52,25 +53,29 @@ Its start-up interface is the same as the unbundled server:
 `packages/host` with core and chokidar bundled in, for an extension host:
 `require("./host.cjs")`.
 
-Its only runtime export is the `VaultService` class:
+Its only runtime export is the `VaultService` class, which extends Node's
+`EventEmitter`. [`host.d.cts`](#hostdcts-and-rulesdcts) is the full,
+typed list of its members; by name, they are:
 
 - `new VaultService(options?)`, where `options` is `{ log?: (message, err) => void }`.
-- static `isEmptyish(dir)`.
-- instance: `onChanged(listener)` (returns an unsubscribe function), `root`,
-  `isOpen`, `open`, `init`, `reload`, `snapshot`, `stopWatching`, `listItems`,
-  `getAgenda`, `getRelated`, `getHistory`, `createItem`, `updateItem`,
-  `updateItems`, `transition`, `tick`, `moveItem`, `addComment`, `addLink`,
-  `removeLink`, `relabelLink`, `attachPaths`, `deleteItem`, `restoreItem`,
-  `listTrash`; the scratch pad (`listScratch`, `addScratch`, `updateScratch`,
-  `removeScratch`, `listTrashedScratch`, `promoteScratch`, `restoreScratch`);
-  projects (`createProject`, `updateProject`, `moveProject`, `hideProject`,
-  `unhideProject`); `itemPath`, `resolveAttachment`; and the Jira and history
-  methods.
+- static `looksLikeVault(root)` and `isEmptyish(root)`.
+- the vault: `root`, `isOpen` (getters), `open`, `init`, `reload`, `snapshot`,
+  `onChanged(listener)` (returns an unsubscribe function), `stopWatching`,
+  `useSyncedRoots`, `syncedRootFor`, `read(fn)` (runs `fn` against the open
+  core `Vault`).
+- items: `listItems`, `getAgenda`, `getRelated`, `getHistory`, `createItem`,
+  `updateItem`, `updateItems`, `transition`, `tick`, `moveItem`, `addComment`,
+  `addLink`, `removeLink`, `relabelLink`, `attachPaths`, `deleteItem`,
+  `restoreItem`, `listTrash`, `itemPath`, `resolveAttachment`.
+- the scratch pad: `listScratch`, `addScratch`, `updateScratch`,
+  `removeScratch`, `listTrashedScratch`, `promoteScratch`, `restoreScratch`.
+- projects: `createProject`, `updateProject`, `moveProject`, `hideProject`,
+  `unhideProject`.
+- Jira and history: `saveJiraMap`, `markPushed`, `turnOnHistory`.
 
-The source also exports these types, which a `.cjs` cannot carry:
+The source also exports these types, which `host.d.cts` carries:
 `VaultServiceOptions`, `VaultSnapshot`, `ProjectSummary`, `AgendaView`,
-`AgendaScope`, `AttachPathsResult`, `RelatedItems`, `LinkRow`. The embed ships
-no `.d.ts` files yet (TV-63).
+`AgendaScope`, `AttachPathsResult`, `RelatedItems`, `LinkRow`.
 
 ### `rules.cjs`
 
@@ -92,12 +97,46 @@ Its exports are these core subpaths, flattened, under the names the
 If `host.cjs` and `rules.cjs` are both loaded, the extension host holds two
 copies of this code. It is about 12 KB.
 
+### `host.d.cts` and `rules.d.cts`
+
+TypeScript declarations for `host.cjs` and `rules.cjs`. They are `.d.cts`, not
+`.d.ts`, because TypeScript pairs an import of `./host.cjs` only with
+`./host.d.cts`, under every `moduleResolution`. A `host.d.ts` beside it would
+never be read. So with the files side by side,
+
+```ts
+import { VaultService, type VaultSnapshot } from "./host.cjs";
+import { boardColumns, classifyOpen, type Status } from "./rules.cjs";
+```
+
+is fully typed with no further configuration.
+
+Each file is self-contained. Core's types, and the zod types core's schema is
+written in, are inlined, so a consumer needs neither the `todo-vault` nor the
+`zod` package. The only import left is `node:events` in `host.d.cts`, for
+`VaultService`'s base class, which `@types/node` provides. `rules.d.cts`
+imports nothing, so a webview's TypeScript can check it without Node types.
+
+Each file exports exactly what its `.cjs` exports at runtime, plus the types
+the same source exports: for `host.d.cts`, the types listed under `host.cjs`;
+for `rules.d.cts`, the leaf modules' types (`Status`, `Priority`, `ItemType`,
+`Cadence`, `AgendaScope`, `BacklogRow`, `BoardLane`, `RowGroup`, `LinkRow`,
+`RelabelLinkArgs`, `ItemFormValues`, `ItemFormSeed`, `OpenTarget`,
+`OpenDecision`). Core's other types, such as `Item` and `Project`, are declared
+in the files but not exported, so they are not part of this contract. Reach
+them through what is exported, e.g. `VaultSnapshot["items"][number]`.
+
+The files are built by `dts-bundle-generator` from `packages/host/src` and
+core's built declarations. The test type-checks a consumer that imports both
+from a folder with no `node_modules` above it, with `skipLibCheck` off.
+
 ### `THIRD-PARTY-NOTICES.txt`
 
 todo-vault's own MIT notice, then one entry for each bundled package: its
-name, version, SPDX license, which bundles contain it, and the full text of its
-LICENSE file (and its NOTICE file, if it has one). It travels with the bundles,
-as those licenses require.
+name, version, SPDX license, which bundles and declaration files contain it,
+and the full text of its LICENSE file (and its NOTICE file, if it has one). It
+travels with the bundles, as those licenses require. zod is listed in the two
+declaration files as well as in the bundles, since its types are inlined there.
 
 ### `embed-manifest.json`
 
@@ -111,7 +150,7 @@ Pretty-printed UTF-8 JSON describing the build.
 | `dirty` | `boolean` | `true` when `git status --porcelain` listed changes at build time, so `sha` does not describe the files exactly. Always `false` for CI and tag builds, which run on a clean checkout. `false` when `sha` is `null`. |
 | `builtAt` | `string` | ISO-8601 UTC, e.g. `"2026-12-10T12:00:00.000Z"`. |
 | `node` | `string` | The esbuild target the bundles were built for, e.g. `"node24"`. |
-| `files` | `Array<{ name: string; bytes: number; sha256: string }>` | The four other files (the manifest does not list itself), sorted by name in code-unit order, so `THIRD-PARTY-NOTICES.txt` comes first. `sha256` is 64 lowercase hex characters. |
+| `files` | `Array<{ name: string; bytes: number; sha256: string }>` | The six other files (the manifest does not list itself), sorted by name in code-unit order, so `THIRD-PARTY-NOTICES.txt` comes first. `sha256` is 64 lowercase hex characters. |
 
 ## Node floor
 

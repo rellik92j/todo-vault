@@ -3,27 +3,32 @@
  * works on its own from a folder with no node_modules or package.json above
  * it: the server over stdio under plain node, host.cjs and rules.cjs under
  * require. This is TV-51's "Done when", and the contract SessionsAI's sync
- * (SA-429) and server injection (SA-430) read.
+ * (SA-429) and server injection (SA-430) read. The declarations type-check a
+ * consumer from that same folder (TV-63), which SA-433 relies on.
  *
  * Needs packages/core/dist, as CI's check job and `npm run build:embed` both
  * build it first.
  */
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 
+import { build } from "esbuild";
+
 import {
   buildEmbed,
+  declarationImports,
   DEFAULT_TARGET,
   EMBED_FILES,
   MANIFEST_NAME,
   NOTICES_NAME,
   parseTarget,
+  thirdPartyNotices,
   type EmbedResult,
 } from "./build-embed.mjs";
 import { REPO_ROOT } from "./shared.mjs";
@@ -92,7 +97,7 @@ after(async () => {
   rmSync(vaultDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 });
 
-test("the output folder holds exactly the five contract files", () => {
+test("the output folder holds exactly the seven contract files", () => {
   assert.deepEqual(readdirSync(outDir).sort(), [...EMBED_FILES].sort());
 });
 
@@ -156,6 +161,136 @@ test("rules.cjs has no Node builtin in it, so a webview can bundle it", () => {
   assert.doesNotMatch(text, /require\(/);
 });
 
+// ------------------------------------------------------------ the declarations
+
+/**
+ * Type-checks `source` as `consumer.ts` beside the embed folder, which has no
+ * node_modules or package.json above it, so `todo-vault` and `zod` cannot be
+ * found. `types` names the @types packages it may see, read from this repo's
+ * node_modules/@types and nothing else. Returns tsc's output and exit code.
+ */
+function typecheckConsumer(name: string, source: string, types: string[]): { status: number | null; output: string } {
+  const dir = path.join(path.dirname(outDir), name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, "consumer.ts"), source);
+  writeFileSync(
+    path.join(dir, "tsconfig.json"),
+    JSON.stringify({
+      compilerOptions: {
+        target: "ES2022",
+        module: "NodeNext",
+        moduleResolution: "NodeNext",
+        lib: types.length === 0 ? ["ES2023", "DOM"] : ["ES2023"],
+        strict: true,
+        noEmit: true,
+        // Off by default, but said here: the declaration files themselves are checked.
+        skipLibCheck: false,
+        types,
+        typeRoots: [path.join(REPO_ROOT, "node_modules", "@types")],
+      },
+      files: ["consumer.ts"],
+    }),
+  );
+  const tsc = path.join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
+  const run = spawnSync(process.execPath, [tsc, "-p", path.join(dir, "tsconfig.json")], { cwd: dir, encoding: "utf8" });
+  return { status: run.status, output: `${run.stdout}${run.stderr}` };
+}
+
+test("host.d.cts and rules.d.cts type a consumer with no todo-vault or zod on the module path", () => {
+  // The consumer's expect-error lines prove the types are real: were either
+  // import `any`, the expectation would go unmet and tsc would fail on it.
+  const { status, output } = typecheckConsumer(
+    "consumer-host",
+    `import { VaultService, type VaultSnapshot } from "../dist-embed/host.cjs";
+import { boardColumns, classifyOpen, type Status } from "../dist-embed/rules.cjs";
+
+export async function columns(dir: string): Promise<Status[]> {
+  const svc = new VaultService({ log: (message, err) => console.error(message, err) });
+  const snap: VaultSnapshot = await svc.open(dir);
+  // @ts-expect-error snapshot items are Items, not strings
+  const wrong: string[] = snap.items;
+  void wrong;
+  return boardColumns(snap.items, snap.projects.map((p) => p.key)).map((c) => c.status);
+}
+
+export function opens(url: string): boolean {
+  const decision = classifyOpen({ kind: "external", value: url });
+  // @ts-expect-error classifyOpen returns a decision, not a boolean
+  const wrong: boolean = decision;
+  void wrong;
+  return decision.allowed;
+}
+
+export const looksLikeVault: (root: string) => Promise<boolean> = VaultService.looksLikeVault;
+`,
+    ["node"],
+  );
+  assert.equal(status, 0, output);
+});
+
+test("rules.d.cts needs no Node types, so a webview bundle can type it", () => {
+  const { status, output } = typecheckConsumer(
+    "consumer-rules",
+    `import { isClosed, STATUSES, type OpenDecision } from "../dist-embed/rules.cjs";
+export const open = STATUSES.filter((s) => !isClosed(s));
+export const allowed = (d: OpenDecision): boolean => d.allowed;
+`,
+    [],
+  );
+  assert.equal(status, 0, output);
+});
+
+/** The names a declaration file exports: `export <kind> Name` declarations and `export { A as B }` lists. */
+function declaredExports(text: string): string[] {
+  const names = new Set<string>();
+  for (const m of text.matchAll(/^export (?:declare )?(?:interface|type|class|const|function|enum) (\w+)/gm)) names.add(m[1]!);
+  for (const m of text.matchAll(/^export \{([^}]*)\}/gm)) {
+    for (const part of m[1]!.split(",").map((p) => p.trim()).filter(Boolean)) names.add(part.split(/\s+as\s+/).pop()!);
+  }
+  return [...names].sort();
+}
+
+test("host.d.cts exports VaultService and the eight types EMBED.md lists, and no more", () => {
+  assert.deepEqual(
+    declaredExports(readFileSync(path.join(outDir, "host.d.cts"), "utf8")),
+    [
+      "AgendaScope", "AgendaView", "AttachPathsResult", "LinkRow", "ProjectSummary", "RelatedItems", "VaultService",
+      "VaultServiceOptions", "VaultSnapshot",
+    ],
+  );
+});
+
+test("rules.d.cts exports rules.cjs's runtime names and the types EMBED.md lists, and no more", () => {
+  const types = [
+    "Status", "Priority", "ItemType", "Cadence", "AgendaScope", "BacklogRow", "BoardLane", "RowGroup", "LinkRow",
+    "RelabelLinkArgs", "ItemFormValues", "ItemFormSeed", "OpenTarget", "OpenDecision",
+  ];
+  assert.deepEqual(
+    declaredExports(readFileSync(path.join(outDir, "rules.d.cts"), "utf8")),
+    [...RULES_EXPORTS, ...types].sort(),
+  );
+});
+
+test("the declarations import nothing but node:events, and rules.d.cts not even that", () => {
+  assert.deepEqual(declarationImports(readFileSync(path.join(outDir, "host.d.cts"), "utf8")), ["node:events"]);
+  assert.deepEqual(declarationImports(readFileSync(path.join(outDir, "rules.d.cts"), "utf8")), []);
+});
+
+test("declarationImports finds import, export, import() and reference forms, and skips prose", () => {
+  const text = [
+    `import { EventEmitter } from 'node:events';`,
+    `import {`,
+    `  A,`,
+    `} from "multi-line";`,
+    `export * from "reexported";`,
+    `/// <reference types="node" />`,
+    `type T = import("dynamic").T;`,
+    `/** Imported from "prose", which is not an import. */`,
+    `interface X {}`,
+  ].join("\n");
+  assert.deepEqual(declarationImports(text), ["dynamic", "multi-line", "node:events", "reexported", "types:node"]);
+});
+
 test("the notices name every bundled package with its license text", () => {
   const notices = readFileSync(path.join(outDir, NOTICES_NAME), "utf8");
   const names = result.packages.map((p) => p.name);
@@ -167,6 +302,74 @@ test("the notices name every bundled package with its license text", () => {
     assert.ok(notices.includes(`${p.name}@${p.version} (${p.license}), in ${p.bundles.join(", ")}`), p.name);
   }
   assert.match(notices, /MIT License\n\nCopyright \(c\) 2026 rellik92j/);
+  const zod = result.packages.find((p) => p.name === "zod")!;
+  assert.ok(zod.bundles.includes("host.d.cts") && zod.bundles.includes("rules.d.cts"), "zod's types are inlined in both");
+});
+
+// ------------------------------------------------------------ license checks
+
+/**
+ * Bundles `import "<pkg>"` from a fixture root holding one package in
+ * node_modules, and runs the same license check the build runs over the
+ * metafile. A fixture, so nothing in the real node_modules is touched.
+ */
+async function noticesForFixture(pkg: { name: string; license?: string; files: Record<string, string> }) {
+  const root = mkdtempSync(path.join(os.tmpdir(), "tv-embed-license-"));
+  try {
+    const dir = path.join(root, "node_modules", pkg.name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      path.join(dir, "package.json"),
+      JSON.stringify({ name: pkg.name, version: "1.0.0", main: "index.js", ...(pkg.license ? { license: pkg.license } : {}) }),
+    );
+    writeFileSync(path.join(dir, "index.js"), "module.exports = 1;\n");
+    for (const [file, text] of Object.entries(pkg.files)) writeFileSync(path.join(dir, file), text);
+    const out = await build({
+      stdin: { contents: `import "${pkg.name}";\n`, resolveDir: root, sourcefile: "entry.js" },
+      bundle: true,
+      write: false,
+      metafile: true,
+      platform: "node",
+      absWorkingDir: root,
+      logLevel: "silent",
+    });
+    return thirdPartyNotices(root, new Map([["fixture.cjs", out.metafile]]));
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}
+
+test("a fixture package with an allowed license and a LICENSE file passes, with its NOTICE", async () => {
+  const { packages, text } = await noticesForFixture({
+    name: "fine-pkg",
+    license: "ISC",
+    files: { LICENSE: "ISC License text", NOTICE: "Notice text" },
+  });
+  assert.deepEqual(packages.map((p) => [p.name, p.license, p.bundles]), [["fine-pkg", "ISC", ["fixture.cjs"]]]);
+  assert.ok(text.includes("fine-pkg@1.0.0 (ISC), in fixture.cjs"));
+  assert.ok(text.includes("ISC License text"));
+  assert.ok(text.includes("NOTICE:\n\nNotice text"));
+});
+
+test("a bundled package under a license outside the allowed list fails the build", async () => {
+  await assert.rejects(
+    noticesForFixture({ name: "copyleft-pkg", license: "GPL-3.0", files: { LICENSE: "GPL text" } }),
+    /copyleft-pkg@1\.0\.0 .* has license GPL-3\.0, not one of MIT/,
+  );
+});
+
+test("a bundled package with no license field fails the build", async () => {
+  await assert.rejects(
+    noticesForFixture({ name: "unlicensed-pkg", files: { LICENSE: "text" } }),
+    /unlicensed-pkg@1\.0\.0 .* has license none/,
+  );
+});
+
+test("a bundled package with no LICENSE file fails the build", async () => {
+  await assert.rejects(
+    noticesForFixture({ name: "bare-pkg", license: "MIT", files: { "README.md": "no license here" } }),
+    /bare-pkg@1\.0\.0 has no LICENSE file/,
+  );
 });
 
 test("a target below node24, or not written as node<major>, is refused", () => {
