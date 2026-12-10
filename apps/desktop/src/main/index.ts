@@ -52,6 +52,7 @@ import { attachZoomShortcuts, restoreZoom } from "./zoom.js";
 import { applySavedTheme, applyTheme, backgroundColor, currentTheme } from "./theme.js";
 import { discoverSyncedRoots } from "./synced-roots.js";
 import { isInAppNavigation } from "./navigation.js";
+import { openPathRefusal } from "./open-path-check.js";
 import { APP_NAME } from "../shared/app-name.js";
 
 const service = new VaultService();
@@ -697,9 +698,10 @@ function registerHandlers(): void {
       } else {
         // `file`/`folder` links are by definition outside the vault, so the
         // containment guard above cannot apply here — core's refusal of
-        // executable extensions is the substitute for it.
-        const decision = classifyOpen({ kind: target.kind, value: target.value });
-        if (!decision.allowed) throw new Error(decision.reason);
+        // executable extensions is the substitute for it. It checks the path
+        // as written and as resolved, the string actually opened.
+        const refusal = openPathRefusal(target.kind, target.value);
+        if (refusal) throw new Error(refusal);
         resolved = path.resolve(target.value);
       }
 
