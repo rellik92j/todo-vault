@@ -167,6 +167,60 @@ function releaseExists(tag: string): boolean | null {
   return null;
 }
 
+/**
+ * The commit a tag points at, from `git ls-remote` output: the peeled `^{}`
+ * line for an annotated tag, else the tag's own line. null when the output
+ * does not list the tag.
+ */
+export function tagCommitFromLsRemote(output: string, tag: string): string | null {
+  const refs = new Map<string, string>();
+  for (const line of output.split(/\r?\n/)) {
+    const [sha, ref] = line.trim().split(/\s+/);
+    if (sha && ref) refs.set(ref, sha);
+  }
+  return refs.get(`refs/tags/${tag}^{}`) ?? refs.get(`refs/tags/${tag}`) ?? null;
+}
+
+/** The commit the tag points at on origin; null when it has none; undefined when git could not say. */
+function remoteTagCommit(tag: string): string | null | undefined {
+  const run = spawnSync("git", ["ls-remote", "--tags", "origin", `refs/tags/${tag}`, `refs/tags/${tag}^{}`], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  });
+  return run.status === 0 ? tagCommitFromLsRemote(run.stdout, tag) : undefined;
+}
+
+/**
+ * The dry run's first lines: what a push of `tag` would mean for this build.
+ * When the tag already exists at another commit it cannot carry this build,
+ * since the release job refuses a build of any commit but the tagged one, so
+ * the next release needs a version bump and a new tag rather than this one.
+ */
+export function dryRunHeadline(
+  tag: string,
+  builtSha: string | null,
+  tagCommit: string | null | undefined,
+  release: boolean | null,
+): string[] {
+  const releaseState =
+    release === null ? "could not be checked, so this assumes none" : release ? "exists" : "does not exist yet";
+  if (tagCommit && tagCommit !== builtSha) {
+    return [
+      `Dry run. Tag ${tag} already exists at ${tagCommit}, not at this build's commit (${builtSha ?? "unknown"}),`,
+      `so it cannot carry this build, and tags are not moved. The next release needs a version bump`,
+      `(packages/core/package.json, with the other package.json files in step), then a push of the new tag.`,
+      `For reference, the release for ${tag} ${releaseState}; a tag of this version at this commit would run:`,
+    ];
+  }
+  const where =
+    tagCommit === builtSha
+      ? `Tag ${tag} is at this commit, so its release job runs:`
+      : tagCommit === null
+        ? `Tag ${tag} does not exist yet. A push of ${tag} at this commit would run:`
+        : `Whether tag ${tag} exists could not be checked. A push of ${tag} at this commit would run:`;
+  return [`Dry run. The release for ${tag} ${releaseState}.`, where];
+}
+
 function quote(arg: string): string {
   return /^[\w@%+=:,./\\-]+$/.test(arg) ? arg : JSON.stringify(arg);
 }
@@ -186,8 +240,7 @@ if (isMain(import.meta.url)) {
     const commands = releaseCommands(folder, tag, exists ?? false);
 
     if (args.dryRun) {
-      const state = exists === null ? "could not be checked, so this assumes none" : exists ? "exists" : "does not exist yet";
-      console.log(`Dry run. The release for ${tag} ${state}. A push of tag ${tag} would run:`);
+      for (const line of dryRunHeadline(tag, folder.manifest.sha, remoteTagCommit(tag), exists)) console.log(line);
       for (const c of commands) console.log(`  gh ${c.map(quote).join(" ")}`);
       console.log(`which uploads ${folder.assets.length} files: ${folder.assets.join(", ")}`);
     } else {

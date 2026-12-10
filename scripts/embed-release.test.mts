@@ -11,7 +11,15 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 
-import { parseArgs, readEmbedFolder, releaseCommands, tagProblems, type FolderManifest } from "./embed-release.mjs";
+import {
+  dryRunHeadline,
+  parseArgs,
+  readEmbedFolder,
+  releaseCommands,
+  tagCommitFromLsRemote,
+  tagProblems,
+  type FolderManifest,
+} from "./embed-release.mjs";
 import { registeredToolNames } from "./smoke-embed.mjs";
 
 const SHA = "a".repeat(40);
@@ -123,6 +131,31 @@ test("arguments parse, and an unknown or valueless one is refused", () => {
   assert.equal(parseArgs([]).dryRun, false);
   assert.throws(() => parseArgs(["--tag"]), /--tag needs a value/);
   assert.throws(() => parseArgs(["--upload"]), /unknown argument --upload/);
+});
+
+test("the tag's commit is read from ls-remote, peeled for an annotated tag", () => {
+  const annotated = `${"1".repeat(40)}\trefs/tags/v0.9.0\n${"2".repeat(40)}\trefs/tags/v0.9.0^{}\n`;
+  assert.equal(tagCommitFromLsRemote(annotated, "v0.9.0"), "2".repeat(40));
+  assert.equal(tagCommitFromLsRemote(`${"3".repeat(40)}\trefs/tags/v1.0.0\r\n`, "v1.0.0"), "3".repeat(40));
+  assert.equal(tagCommitFromLsRemote("", "v1.0.0"), null);
+  assert.equal(tagCommitFromLsRemote(annotated, "v0.9"), null);
+});
+
+test("the dry run says a version bump is needed when the tag exists at another commit", () => {
+  const other = "c".repeat(40);
+  const text = dryRunHeadline("v0.9.0", SHA, other, false).join("\n");
+  assert.match(text, new RegExp(`Tag v0\\.9\\.0 already exists at ${other}, not at this build's commit \\(${SHA}\\)`));
+  assert.match(text, /needs a version bump/);
+  assert.doesNotMatch(text, /A push of v0\.9\.0/);
+});
+
+test("the dry run says a push would run the commands when the tag is new, or already here", () => {
+  assert.deepEqual(dryRunHeadline("v0.10.0", SHA, null, false), [
+    "Dry run. The release for v0.10.0 does not exist yet.",
+    "Tag v0.10.0 does not exist yet. A push of v0.10.0 at this commit would run:",
+  ]);
+  assert.match(dryRunHeadline("v0.10.0", SHA, SHA, true).join("\n"), /release for v0\.10\.0 exists\.\nTag v0\.10\.0 is at this commit/);
+  assert.match(dryRunHeadline("v0.10.0", SHA, undefined, null).join("\n"), /could not be checked.*\nWhether tag v0\.10\.0 exists could not be checked/);
 });
 
 test("the smoke test's tool scrape finds registerTool names in either layout", () => {

@@ -36,7 +36,9 @@ copies the built folder away from `node_modules`, checks it against its
 manifest, opens a temporary vault through `host.cjs`, and runs `mcp-server.cjs`
 through `initialize`, `tools/list` and `vault_ready` with `VAULT_GIT=1`. The
 Node 24 leg also runs the release step below with `--dry-run`, printing the
-`gh` commands a tag push would run.
+`gh` commands a tag push would run. When the tag for the current version
+already exists at another commit, the dry run says so: that build cannot be
+released under it, and the next release needs a version bump first.
 
 When the user pushes a tag `v<version>` (e.g. `v0.9.0`), the workflow's
 `release` job takes the Node 24 leg's folder, the one that passed the smoke
