@@ -21,7 +21,9 @@ detailed record; this entry groups them.
   folder (MCP server and host bundles, the host and rules types, and an
   `embed-manifest.json` naming the version and commit). CI builds and
   smoke-tests it on every pull request, and attaches it to a `v<version>` tag
-  the user pushes.
+  the user pushes. The embed's type files export `Item`, `Project`, `Comment`,
+  `Link`, `Attachment`, `ScratchNote`, `Status`, `ItemType`, `Priority`,
+  `Cadence`, `LinkType` and `SyncState` by name.
 - **`@todo-vault/host`**, a fourth workspace holding `VaultService`, the vault
   service the desktop app and the embedded server both run on.
 - **Scratch pad.** Notes in their own files, a sidebar section and a page, edit
