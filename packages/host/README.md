@@ -49,4 +49,4 @@ with `todo-vault` and `chokidar` bundled in. `test/bundle.test.ts` does exactly
 that, asserts there are no warnings and nothing external but Node builtins, then
 `require`s the result and opens a vault through it.
 
-Node 22 or later, as for the rest of the workspace.
+Node 24 or later, as for the rest of the workspace.

@@ -202,7 +202,7 @@ gh pr merge --merge --delete-branch
 anything failed. Run straight after `gh pr create`, it can race the workflow
 and report no checks. Wait for them to appear first:
 `until gh pr checks N | grep -q .; do sleep 3; done`. `main` is protected, so
-the merge is refused until `typecheck + tests (Node 22)`, `(Node 24)` and
+the merge is refused until `typecheck + tests (Node 24)`, `(Node 26)` and
 `build` all pass. A PR with merge conflicts runs no CI at all, so rebase it
 first.
 
