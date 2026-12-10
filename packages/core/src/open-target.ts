@@ -46,12 +46,23 @@ export type OpenDecision = { allowed: true } | { allowed: false; reason: string 
  * The refusal messages are the desktop's own, word for word, so a host that
  * switches to this function changes no text a person sees.
  *
- * The extension check reads the path as `path.win32.resolve` does, on every
- * platform: both `/` and `\` separate segments, and `.` and `..` segments are
- * resolved before the last one is taken (see `baseName`). It is stricter than the desktop's `path.extname` check in one respect: trailing
- * dots and spaces are dropped before the extension is taken, because Windows
- * drops them when it opens the file — `evil.exe.` runs `evil.exe`, while
- * `extname` reports its extension as `"."`.
+ * A path is read twice, because the same string names different files on
+ * different platforms, and a host does not know which platform will act on
+ * it (TV-64). It is refused if either reading names an executable:
+ *
+ * - The Windows reading, as `path.win32.resolve` does: both `/` and `\`
+ *   separate segments, and `.` and `..` segments are resolved before the last
+ *   one is taken. It is stricter than the desktop's `path.extname` check in
+ *   one respect: trailing dots and spaces are dropped before the extension is
+ *   taken, because Windows drops them when it opens the file — `evil.exe.`
+ *   runs `evil.exe`, while `extname` reports its extension as `"."`.
+ * - The POSIX reading, as `path.posix.resolve` does on macOS and Linux: only
+ *   `/` separates segments, and `\` is an ordinary character, so
+ *   `/Users/u/x\.jar` is a file named `x\.jar`, a `.jar`. Trailing dots and
+ *   spaces are kept, since POSIX keeps them in the name.
+ *
+ * The refusal names the segment from the reading that refused, the Windows
+ * one when both do.
  */
 export function classifyOpen(target: OpenTarget): OpenDecision {
   if (target.kind === "external") {
@@ -67,15 +78,25 @@ export function classifyOpen(target: OpenTarget): OpenDecision {
     return { allowed: true };
   }
 
-  const name = baseName(target.value);
-  const ext = extensionOf(name);
-  if (EXECUTABLE_EXTENSIONS.has(ext)) {
-    return {
-      allowed: false,
-      reason: `Refusing to open ${name} — a ${ext} file would run rather than open`,
-    };
-  }
+  const windowsName = baseName(target.value, WINDOWS_SEPARATORS);
+  const windowsExt = extensionOf(windowsName.replace(/[. ]+$/, ""));
+  if (EXECUTABLE_EXTENSIONS.has(windowsExt)) return refuseExecutable(windowsName, windowsExt);
+
+  const posixName = baseName(target.value, POSIX_SEPARATOR);
+  const posixExt = extensionOf(posixName);
+  if (EXECUTABLE_EXTENSIONS.has(posixExt)) return refuseExecutable(posixName, posixExt);
+
   return { allowed: true };
+}
+
+const WINDOWS_SEPARATORS = /[\\/]/;
+const POSIX_SEPARATOR = "/";
+
+function refuseExecutable(name: string, ext: string): OpenDecision {
+  return {
+    allowed: false,
+    reason: `Refusing to open ${name} — a ${ext} file would run rather than open`,
+  };
 }
 
 /**
@@ -83,9 +104,10 @@ export function classifyOpen(target: OpenTarget): OpenDecision {
  * `path.basename(path.resolve(value))` names — without `node:path`, so this
  * module stays a leaf.
  *
- * Both separators split segments. Empty and `.` segments are dropped and each
- * `..` pops the one before it, the normalisation `path.win32.resolve` does.
- * Taking the last segment as written instead would let `C:\a\evil.exe\.` or
+ * `separator` splits segments: both `/` and `\` for the Windows reading, `/`
+ * alone for the POSIX one. Empty and `.` segments are dropped and each `..`
+ * pops the one before it, the normalisation `path.resolve` does. Taking the
+ * last segment as written instead would let `C:\a\evil.exe\.` or
  * `C:\a\evil.exe\sub\..` through while the desktop refuses them both.
  *
  * Deliberately "" — and so allowed — when nothing is left: an empty value, or
@@ -96,9 +118,9 @@ export function classifyOpen(target: OpenTarget): OpenDecision {
  * root in Windows; here it can, which only ever names more of the path to
  * check, never less.
  */
-function baseName(value: string): string {
+function baseName(value: string, separator: RegExp | string): string {
   const segments: string[] = [];
-  for (const segment of value.split(/[\\/]/)) {
+  for (const segment of value.split(separator)) {
     if (segment === "" || segment === ".") continue;
     if (segment === "..") segments.pop();
     else segments.push(segment);
@@ -107,12 +129,12 @@ function baseName(value: string): string {
 }
 
 /**
- * The lower-cased extension of a file name, by `path.extname`'s rules — from
+ * The lower-cased extension of a file name, by `path.extname`'s rules: from
  * the last dot, and none for a name whose only dot leads it (`.js` is a
- * dotfile, not a script) — after the trailing dots and spaces Windows ignores.
+ * dotfile, not a script). The Windows reading strips trailing dots and spaces
+ * before calling this; the POSIX reading does not.
  */
 function extensionOf(name: string): string {
-  const effective = name.replace(/[. ]+$/, "");
-  const dot = effective.lastIndexOf(".");
-  return dot > 0 ? effective.slice(dot).toLowerCase() : "";
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot).toLowerCase() : "";
 }
