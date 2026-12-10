@@ -7,6 +7,7 @@ export {
   TURN_ON_HISTORY_SUBJECT,
   SCRATCH_MAX_CHARS,
 } from "./vault.js";
+export { compareByManualRank } from "./ordering.js";
 export type {
   VaultOptions,
   AgendaBand,

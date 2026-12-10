@@ -190,15 +190,33 @@ export function boardColumns(
           (projectRank.get(a.project) ?? Number.MAX_SAFE_INTEGER) -
           (projectRank.get(b.project) ?? Number.MAX_SAFE_INTEGER);
         if (byProject !== 0) return byProject;
-
-        if (a.rank !== undefined && b.rank !== undefined && a.rank !== b.rank) {
-          return a.rank - b.rank;
-        }
-        if (a.rank !== undefined && b.rank === undefined) return -1;
-        if (a.rank === undefined && b.rank !== undefined) return 1;
-        return a.key.localeCompare(b.key, undefined, { numeric: true });
+        return compareByManualRank(a, b);
       }),
   }));
+}
+
+/**
+ * Manual order within one project: rank ascending, ranked before unranked,
+ * then key.
+ *
+ * The one comparator behind both the board's columns and core's
+ * `compareByRank` (`vault_list_items sort: "rank"`, and `moveItem`'s
+ * renumbering), so the two cannot disagree about a column (TV-59).
+ *
+ * Unranked items fall back to key order, not work order. It is what the board
+ * has always shown; it is stable, so an unranked card does not move when its
+ * due date or priority is edited; and since keys only grow, a freshly created
+ * item lands at the end of the column. It is also what `renumber` freezes on
+ * the first drag in a never-ranked project, so that drag leaves every other
+ * card where the board was already showing it.
+ */
+export function compareByManualRank(a: Item, b: Item): number {
+  if (a.rank !== undefined && b.rank !== undefined && a.rank !== b.rank) {
+    return a.rank - b.rank;
+  }
+  if (a.rank !== undefined && b.rank === undefined) return -1;
+  if (a.rank === undefined && b.rank !== undefined) return 1;
+  return a.key.localeCompare(b.key, undefined, { numeric: true });
 }
 
 /** One rendered run of agenda rows: a whole section, or one of its bands. */

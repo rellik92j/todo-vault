@@ -7,6 +7,7 @@ import {
   backlogOrder,
   boardColumns,
   boardLanes,
+  compareByManualRank,
   groupIntoBands,
   visibleBoardStatuses,
   BOARD_ORDER,
@@ -262,6 +263,44 @@ test("a grouped lane column is one project in rank order", () => {
     todo?.items.map((i) => i.key),
     ["A1", "A2"],
   );
+});
+
+// ------------------------------------------------------- compareByManualRank
+
+test("compareByManualRank: rank ascending, ranked before unranked, then key by number", () => {
+  const cards = [
+    card("ACME-10", "ACME", "todo"),
+    card("ACME-2", "ACME", "todo"),
+    card("ACME-7", "ACME", "todo", 3000),
+    card("ACME-9", "ACME", "todo", 1000),
+    card("ACME-1", "ACME", "todo", 1000),
+    card("ACME-3", "ACME", "todo", 2000),
+  ];
+  assert.deepEqual(
+    [...cards].sort(compareByManualRank).map((c) => c.key),
+    // Equal ranks fall to key; unranked ACME-2 sorts before ACME-10 by number, not text.
+    ["ACME-1", "ACME-9", "ACME-3", "ACME-7", "ACME-2", "ACME-10"],
+  );
+});
+
+test("compareByManualRank ignores priority and due date, so unranked cards stay in key order", () => {
+  const urgent = { ...card("ACME-5", "ACME", "todo"), priority: "highest", dueDate: "2026-01-01" } as Item;
+  const idle = { ...card("ACME-4", "ACME", "todo"), priority: "lowest" } as Item;
+  assert.deepEqual([urgent, idle].sort(compareByManualRank).map((c) => c.key), ["ACME-4", "ACME-5"]);
+});
+
+test("a one-project boardColumns column is the items sorted by compareByManualRank", () => {
+  const cards = [
+    card("ACME-4", "ACME", "todo"),
+    card("ACME-3", "ACME", "todo", 2000),
+    card("ACME-2", "ACME", "in_progress"),
+    card("ACME-1", "ACME", "todo"),
+    card("ACME-5", "ACME", "todo", 1000),
+  ];
+  for (const column of boardColumns(cards, ["ACME"])) {
+    const expected = cards.filter((c) => c.status === column.status).sort(compareByManualRank);
+    assert.deepEqual(column.items.map((c) => c.key), expected.map((c) => c.key), `the ${column.status} column`);
+  }
 });
 
 // --------------------------------------------------- which columns are shown

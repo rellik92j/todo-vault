@@ -337,7 +337,7 @@ Args:
     A blank or whitespace-only linkTarget or linkLabel is an error, not "no filter" — leave the argument out to list without one.
   - sort ('work'|'rank', default 'work'): the order of the rows.
       work — work order: items with a due date first, earliest first; then by priority, highest first; then by key number.
-      rank — the manual order vault_move_item sets, as a board column shows it: ranked items in their set order, then never-ranked items in work order, with done and disregard items last. Ranks are per project, so pass project with it; across several projects the rows are grouped by project in sidebar order, each group in its own manual order.
+      rank — the manual order vault_move_item sets, as a board column shows it: ranked items in their set order, then never-ranked items by key number, oldest first, with done and disregard items last. Ranks are per project, so pass project with it; across several projects the rows are grouped by project in sidebar order, each group in its own manual order.
   - limit (number, 1-500, default 100), offset (number, default 0)
 
 Returns: { total, count, offset, sort, items: [{ key, type, summary, status, priority, dueDate?, ... }], has_more }
