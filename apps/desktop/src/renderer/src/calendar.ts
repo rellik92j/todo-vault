@@ -13,9 +13,10 @@ export interface CalendarDay {
 const PRIORITY_RANK = new Map(PRIORITIES.map((p, index) => [p, index]));
 
 /**
- * Priority, then key — the comparator `boardColumns` uses for its within-status
- * tie-break, applied here because a shared date cannot order two items the way
- * a shared status column already does.
+ * Priority, then key. `boardColumns` has no priority step: within a status it
+ * orders by project, then rank, then key. The calendar adds priority because
+ * a day cell has no manual rank to lean on, so without it the most urgent item
+ * on a busy date would sit wherever its key happened to fall.
  */
 function compareWithinDay(a: Item, b: Item): number {
   const byPriority =
