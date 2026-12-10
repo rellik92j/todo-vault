@@ -78,17 +78,58 @@ test("nothing from the desktop app reaches the bundle", () => {
   );
 });
 
+/** Module specifiers named by static, dynamic and require imports in `text`. */
+function importedSpecifiers(text: string): string[] {
+  const specs: string[] = [];
+  for (const match of text.matchAll(/(?:\bfrom|\bimport|\bimport\s*\(|\brequire\s*\()\s*["'`]([^"'`]+)["'`]/g)) {
+    specs.push(match[1]!);
+  }
+  return specs;
+}
+
+function isForbidden(spec: string): boolean {
+  return (
+    spec === "electron" ||
+    spec.startsWith("electron/") ||
+    spec.startsWith("@shared") ||
+    spec.includes("apps/desktop")
+  );
+}
+
+/** Every .ts file under `dir`, at any depth, as paths relative to `dir`. */
+function tsFilesUnder(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, encoding: "utf8" })
+    .filter((f) => f.endsWith(".ts"))
+    .sort();
+}
+
+test("the source scan catches static, dynamic and require imports of forbidden modules", () => {
+  const sample = [
+    'import a from "electron";',
+    'const b = await import("electron");',
+    "const c = require('electron/main');",
+    'import("@shared/types");',
+    'export { d } from "../../apps/desktop/x";',
+    'import ok from "node:fs";',
+  ].join("\n");
+  assert.deepEqual(importedSpecifiers(sample).filter(isForbidden), [
+    "electron",
+    "electron",
+    "electron/main",
+    "@shared/types",
+    "../../apps/desktop/x",
+  ]);
+});
+
 test("the host's source imports no electron, @shared alias or desktop path", () => {
   const srcDir = path.join(hostDir, "src");
+  const files = tsFilesUnder(srcDir);
+  assert.ok(files.length > 0, "the scan found no source files");
   const offenders: string[] = [];
-  for (const file of readdirSync(srcDir)) {
-    if (!file.endsWith(".ts")) continue;
+  for (const file of files) {
     const text = readFileSync(path.join(srcDir, file), "utf8");
-    for (const match of text.matchAll(/(?:from|import|require\()\s*["']([^"']+)["']/g)) {
-      const spec = match[1]!;
-      if (spec === "electron" || spec.startsWith("electron/") || spec.startsWith("@shared") || spec.includes("apps/desktop")) {
-        offenders.push(`${file}: ${spec}`);
-      }
+    for (const spec of importedSpecifiers(text)) {
+      if (isForbidden(spec)) offenders.push(`${file}: ${spec}`);
     }
   }
   assert.deepEqual(offenders, []);
