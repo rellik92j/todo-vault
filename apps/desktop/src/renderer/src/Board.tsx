@@ -17,7 +17,7 @@ import type { Item, Status } from "todo-vault";
 import { isTickedFor, todayIso } from "todo-vault/recurrence";
 
 import { BOARD_ORDER, Cadence, STATUS_LABELS, canTransition, isOverdue } from "./pieces";
-import { boardLanes } from "./ordering";
+import { boardLanes } from "todo-vault/ordering";
 
 /**
  * The strip sits visually on top of whatever column is beneath it, but dnd-kit's
@@ -75,8 +75,8 @@ export function Board({
   grouped: boolean;
   /**
    * The columns the current filters leave reachable, in `BOARD_ORDER` order —
-   * `visibleBoardStatuses` in ordering.ts owns the rule. Drives the header row,
-   * `--columns`, and the ungrouped column list; a status missing from this list
+   * `visibleBoardStatuses` in core's `todo-vault/ordering` owns the rule.
+   * Drives the header row, `--columns`, and the ungrouped column list; a status missing from this list
    * draws no column at all.
    */
   statuses: Status[];

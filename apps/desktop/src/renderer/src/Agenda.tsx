@@ -2,7 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import type { Item } from "todo-vault";
 import { isTickedFor, todayIso } from "todo-vault/recurrence";
 import type { AgendaScope, AgendaView } from "@shared/api";
-import { groupIntoBands } from "./ordering";
+import { groupIntoBands } from "todo-vault/ordering";
 import { AgendaDueDate, Cadence, PriorityMark, StatusPill, TickButton } from "./pieces";
 
 /** The phrase each scope reads naturally with, e.g. "Due ${phrase}". */

@@ -3,9 +3,8 @@ import type { ThemePreference } from "@shared/api";
 /**
  * The theme control's state machine, such as it is.
  *
- * Pure and separate from App.tsx for the same reason ordering.ts and
- * selection.ts are: it is the only part of this feature a test can reach without
- * launching Electron. Everything else — that `themeSource` actually flips the
+ * Pure and separate from App.tsx for the same reason selection.ts is: it is
+ * the only part of this feature a test can reach without launching Electron. Everything else — that `themeSource` actually flips the
  * media query, that the picker popup follows — needs a real window.
  *
  * `ThemePreference` comes from the shared contract rather than being restated

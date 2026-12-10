@@ -28,7 +28,7 @@ import { ShortcutHelp } from "./ShortcutHelp";
 import { ClaudeSettings } from "./ClaudeSettings";
 import { JiraSettings } from "./JiraSettings";
 import { isTypingTarget } from "./shortcuts";
-import { backlogOrder, boardLanes, visibleBoardStatuses } from "./ordering";
+import { backlogOrder, boardLanes, visibleBoardStatuses } from "todo-vault/ordering";
 import { monthGrid, stepMonth } from "./calendar";
 import { rangeBetween } from "./selection";
 import { THEME_DESCRIPTIONS, THEME_LABELS, nextTheme } from "./theme";
@@ -466,8 +466,8 @@ export function App(): React.JSX.Element {
   /**
    * The keys of the current view, in the order it is actually displaying them,
    * which is what `j`/`k` walk. Each view's ordering is the one it renders with —
-   * imported from `ordering.ts` rather than recomputed here, because a cursor
-   * that steps through a different order than the eye sees is worse than no
+   * imported from core's `todo-vault/ordering` rather than recomputed here,
+   * because a cursor that steps through a different order than the eye sees is worse than no
    * cursor at all. The agenda's comes back over IPC, hence the reported copy.
    */
   const orderedKeys = useMemo<string[]>(() => {

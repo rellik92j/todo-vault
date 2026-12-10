@@ -1,7 +1,7 @@
 /**
  * Drives the board's filter-driven column set end to end — the part of
  * `plans/PLAN-board-hide-closed-columns.md` no unit test can reach, because it
- * is layout and a drag gesture rather than a pure function. `ordering.test.ts`
+ * is layout and a drag gesture rather than a pure function. core's `ordering.test.ts`
  * already proves `visibleBoardStatuses` picks the right statuses; this proves
  * the board actually draws them, and that the one thing the change puts at
  * risk — closing a card whose column got hidden — still works.

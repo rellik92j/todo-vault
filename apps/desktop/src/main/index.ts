@@ -16,6 +16,8 @@ import {
   type TurnOnHistoryOptions,
 } from "todo-vault";
 import type { ProjectMeta } from "todo-vault/jira-meta";
+import type { LinkRow } from "todo-vault/link-rows";
+import { classifyOpen } from "todo-vault/open-target";
 import {
   CHANNELS,
   type AgendaScope,
@@ -50,8 +52,8 @@ import { attachZoomShortcuts, restoreZoom } from "./zoom.js";
 import { applySavedTheme, applyTheme, backgroundColor, currentTheme } from "./theme.js";
 import { discoverSyncedRoots } from "./synced-roots.js";
 import { isInAppNavigation } from "./navigation.js";
+import { openPathRefusal } from "./open-path-check.js";
 import { APP_NAME } from "../shared/app-name.js";
-import type { LinkRow } from "../shared/links.js";
 
 const service = new VaultService();
 let mainWindow: BrowserWindow | undefined;
@@ -93,18 +95,11 @@ app.on("second-instance", () => {
   mainWindow.focus();
 });
 
-// Link targets reach this handler from hand-edited frontmatter and the MCP
-// server, not just this UI, so an unchecked scheme is a local-code-execution
-// vector (file:, javascript:, ms-msdt:, search-ms:), not just a UX nicety.
-const ALLOWED_EXTERNAL_SCHEMES = new Set(["http:", "https:", "mailto:"]);
-
-// A `file`/`folder` link can point anywhere, written by the MCP server or a
-// hand-edited frontmatter file just as easily as by this app. shell.openPath
-// runs these rather than opening them, so refuse them instead of executing
-// whatever a vault happens to contain.
-const EXECUTABLE_EXTENSIONS = new Set([
-  ".exe", ".bat", ".cmd", ".com", ".scr", ".msi", ".ps1", ".vbs", ".js", ".jar", ".lnk", ".url", ".reg",
-]);
+// Link targets reach openTarget and the window-open handler from hand-edited
+// frontmatter and the MCP server, not just this UI, so which schemes and which
+// file extensions may be opened is a security rule, not a UX nicety. Core's
+// `classifyOpen` owns it, so every host that opens a link refuses the same
+// things (TV-55, TV-56).
 
 /**
  * Wrap a handler so nothing ever rejects across IPC.
@@ -197,18 +192,13 @@ function createWindow(): void {
   );
 
   // External links open in the real browser, never inside the app shell —
-  // and only for a scheme on the allowlist above.
+  // and only for a scheme core's classifyOpen allows.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    let scheme: string;
-    try {
-      scheme = new URL(url).protocol;
-    } catch {
-      return { action: "deny" };
-    }
-    if (ALLOWED_EXTERNAL_SCHEMES.has(scheme)) {
+    const decision = classifyOpen({ kind: "external", value: url });
+    if (decision.allowed) {
       void shell.openExternal(url);
     } else {
-      console.error(`[main] refused to open external link with scheme ${scheme}`);
+      console.error(`[main] refused to open external link: ${decision.reason}`);
     }
     return { action: "deny" };
   });
@@ -690,15 +680,8 @@ function registerHandlers(): void {
     CHANNELS.openTarget,
     async (target: { kind: "attachment" | "file" | "folder" | "external"; value: string }) => {
       if (target.kind === "external") {
-        let scheme: string;
-        try {
-          scheme = new URL(target.value).protocol;
-        } catch {
-          throw new Error(`${target.value} is not a valid URL`);
-        }
-        if (!ALLOWED_EXTERNAL_SCHEMES.has(scheme)) {
-          throw new Error(`Refusing to open a ${scheme} link`);
-        }
+        const decision = classifyOpen({ kind: "external", value: target.value });
+        if (!decision.allowed) throw new Error(decision.reason);
         await shell.openExternal(target.value);
         return null;
       }
@@ -714,15 +697,12 @@ function registerHandlers(): void {
         }
       } else {
         // `file`/`folder` links are by definition outside the vault, so the
-        // containment guard above cannot apply here — the extension refusal
-        // list is the substitute for it.
+        // containment guard above cannot apply here — core's refusal of
+        // executable extensions is the substitute for it. It checks the path
+        // as written and as resolved, the string actually opened.
+        const refusal = openPathRefusal(target.kind, target.value);
+        if (refusal) throw new Error(refusal);
         resolved = path.resolve(target.value);
-        const ext = path.extname(resolved).toLowerCase();
-        if (EXECUTABLE_EXTENSIONS.has(ext)) {
-          throw new Error(
-            `Refusing to open ${path.basename(resolved)} — a ${ext} file would run rather than open`,
-          );
-        }
       }
 
       try {

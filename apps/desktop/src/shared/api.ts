@@ -20,7 +20,7 @@ import type {
   UpdateProjectInput,
 } from "todo-vault";
 import type { FieldValueKind, ProjectMeta } from "todo-vault/jira-meta";
-import type { LinkRow } from "./links.js";
+import type { LinkRow } from "todo-vault/link-rows";
 
 /**
  * The contract between the main process and the renderer.

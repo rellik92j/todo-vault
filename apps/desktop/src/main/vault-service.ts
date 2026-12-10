@@ -29,7 +29,7 @@ import {
 } from "todo-vault";
 
 import type { AgendaScope, AgendaView, ProjectSummary, VaultSnapshot } from "../shared/api.js";
-import { relabelLinkArgs, removeLinkArgs, type LinkRow } from "../shared/links.js";
+import { relabelLinkArgs, removeLinkArgs, type LinkRow } from "todo-vault/link-rows";
 
 async function isDirectory(target: string): Promise<boolean> {
   try {
