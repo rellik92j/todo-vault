@@ -9,6 +9,62 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Until 1.0.0
 the version is pre-1.0 semver: 1.0.0 is reserved for freezing the vault file
 format (`SCHEMA.md`) and the MCP tool names and shapes.
 
+## [0.10.0] - 2026-12-10
+
+The first release that carries the embed bundles: the pieces of this repo that
+SessionsAI pulls in and runs. The merged pull requests (#85 to #154) are the
+detailed record; this entry groups them.
+
+### Added
+
+- **Embed bundles for SessionsAI.** `npm run build:embed` builds a self-contained
+  folder (MCP server and host bundles, the host and rules types, and an
+  `embed-manifest.json` naming the version and commit). CI builds and
+  smoke-tests it on every pull request, and attaches it to a `v<version>` tag
+  the user pushes.
+- **`@todo-vault/host`**, a fourth workspace holding `VaultService`, the vault
+  service the desktop app and the embedded server both run on.
+- **Scratch pad.** Notes in their own files, a sidebar section and a page, edit
+  in place, a pasted list becoming several notes, promotion to an item from a
+  side panel in one commit, drafting by Claude, and a live count on the More
+  row. Claude can use the pad through MCP.
+- **MCP and CLI.**
+  - `vault_prime`: a session's held items, the ready set, items waiting on the
+    user and review requests from other projects in one call.
+  - `vault_ready`, `vault_claim`, `vault_relabel_link`, and many links or
+    comments in one call.
+  - Items are found by link target or label (`linkMatch` for exact matches),
+    created in any status, and dependencies edited in place.
+  - Labels are added and removed in place, `blocked-by` links become
+    dependencies, and `list_items` can sort by the manual order.
+  - Write tools return compact results, unknown tool arguments are refused,
+    and the server warns when it is older than main.
+  - The CLI refuses unknown flags and matches the MCP server.
+- **Links.** A link's label can be changed in place, from the detail panel too,
+  and an untyped remove refuses an ambiguous match.
+
+### Changed
+
+- Node 24 is the minimum.
+- The rank form and link rules live in core, and the desktop app uses them.
+  The board and the manual-order sort agree on the order of unranked items.
+- The MCP server bundles to CommonJS without shims.
+- Unknown item and nested frontmatter fields survive a rewrite by an older
+  build, and `addLink` writes only known link fields.
+- A role row in `vault_prime` drops the handoff body.
+
+### Fixed
+
+- A dropped file without a path no longer creates a link.
+- Removing a link in the desktop app clears only the row clicked.
+- Opening a path refuses either reading of it, and `..` stops at a UNC share
+  root.
+- History separators read as text, and the error banner's dismiss button clears
+  the detail panel.
+- The scratch and outside-click end-to-end tests pass on main, and the e2e
+  launch no longer inherits `ELECTRON_RUN_AS_NODE`.
+- `import-links` warns when nothing is committed.
+
 ## [0.9.0] - 2026-10-01
 
 The first numbered release. Everything from the initial 0.1.0 scaffold up to

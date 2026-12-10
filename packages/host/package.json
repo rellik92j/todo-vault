@@ -1,6 +1,6 @@
 {
   "name": "@todo-vault/host",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": true,
   "description": "The vault service a UI host runs (watcher, write queue, snapshots), with no Electron in it",
   "type": "module",
