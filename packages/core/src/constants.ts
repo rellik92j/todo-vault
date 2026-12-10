@@ -64,6 +64,19 @@ export type AgendaScope = (typeof AGENDA_SCOPES)[number];
 export const DONE_STATUSES: readonly Status[] = ["done", "disregard"];
 
 /**
+ * Whether a status means the item is finished with, however it ended.
+ *
+ * Takes a string rather than a `Status` because its callers hold whatever was
+ * on disk or came over a wire, and an unknown status is simply not closed.
+ * Moved here from the desktop renderer (TV-55) so a second UI asks the same
+ * question the same way; anything asking "is this still live" — an open-only
+ * filter, sidebar counts, the overdue flag — should ask this.
+ */
+export function isClosed(status: string): boolean {
+  return DONE_STATUSES.includes(status as Status);
+}
+
+/**
  * The one reserved label. An item carrying it is never ready to start
  * (Vault.isReady): it names a goal whose work lives in other items, like an
  * epic, but is a task or story so it can sit under one.
