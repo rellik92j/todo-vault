@@ -1,6 +1,6 @@
 {
   "name": "todo-vault-workspace",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "description": "Local-first, Jira-shaped task vault, plus the desktop app over it",
   "workspaces": [
