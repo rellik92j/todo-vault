@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to the app, the `vault` CLI and the MCP server. They share
-one version: the three packages are built and shipped together, and
+one version: the four packages are built and shipped together, and
 `scripts/versions.mts` fails the test suite if their `package.json` files
 disagree.
 

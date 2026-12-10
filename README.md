@@ -155,9 +155,9 @@ It returns to the menu when the command finishes.
    [4] MCP server                       stdio server over the vault
 
   Check
-   [5] Test                             both workspaces
-   [6] Typecheck                        both workspaces, plus these scripts
-   [7] Build                            both workspaces
+   [5] Test                             core, host and desktop
+   [6] Typecheck                        core, host and desktop, plus these scripts
+   [7] Build                            core, host and desktop
 
   Vault
    [8] Vault CLI…                       asks for arguments, e.g. agenda week
@@ -188,10 +188,10 @@ Three options ask for input:
 | `npm run dev` | Builds the core and launches the app with hot reload. |
 | `npm run preview` | Builds the core, then the production preview. Closest to what ships. |
 | `npm run preview:skip-build` | The same preview without rebuilding. |
-| `npm run build` | Builds both workspaces. |
-| `npm test` | Runs the unit tests in both workspaces and the scripts. |
+| `npm run build` | Builds all three workspaces (core, host, desktop). |
+| `npm test` | Runs the unit tests in core, host and desktop, and the scripts. |
 | `npm run e2e` | Builds, then drives the real app against a throwaway vault. Slow. |
-| `npm run typecheck` | Both workspaces, plus `scripts/`. |
+| `npm run typecheck` | Core, host and desktop, plus `scripts/`. |
 | `npm run vault -- <args>` | The vault CLI. |
 | `npm run mcp` | The MCP server, over stdio. |
 | `npm run seed -- <dir>` | Builds the example vault. |
