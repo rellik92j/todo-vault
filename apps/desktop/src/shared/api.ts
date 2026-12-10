@@ -560,13 +560,17 @@ export interface VaultApi {
    * by what it is: directories become `folder` links, and files inside a synced
    * folder are linked in place rather than copied. `linkedInstead` names those,
    * so the panel can say what happened instead of silently doing something
-   * other than what the gesture implied.
+   * other than what the gesture implied. A blank path (a dropped File with no
+   * file on disk, such as an image dragged from a browser) is skipped, and
+   * `skippedNoPath` counts them.
    */
   attachPaths(
     key: string,
     paths: string[],
     copy: boolean,
-  ): Promise<Result<{ snapshot: VaultSnapshot; linkedInstead: string[] }>>;
+  ): Promise<
+    Result<{ snapshot: VaultSnapshot; linkedInstead: string[]; skippedNoPath: number }>
+  >;
 
   /**
    * Trash an item. Without `cascade` this fails when the item has children, and

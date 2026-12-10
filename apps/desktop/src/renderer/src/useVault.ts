@@ -84,7 +84,7 @@ export interface VaultState {
     key: string,
     paths: string[],
     copy: boolean,
-  ) => Promise<{ error: string | null; linkedInstead: string[] }>;
+  ) => Promise<{ error: string | null; linkedInstead: string[]; skippedNoPath: number }>;
   restore: (files: string[]) => Promise<void>;
   /**
    * Add a scratch note. Resolves to the error rather than raising the shared
@@ -290,16 +290,20 @@ export function useVault(): VaultState {
       // errors as well.
       if (!result.ok) {
         setError(result.message);
-        return { error: result.message, linkedInstead: [] };
+        return { error: result.message, linkedInstead: [], skippedNoPath: 0 };
       }
       generation.current += 1;
       setError(null);
       setSnapshot(result.value.snapshot);
-      return { error: null, linkedInstead: result.value.linkedInstead };
+      return {
+        error: null,
+        linkedInstead: result.value.linkedInstead,
+        skippedNoPath: result.value.skippedNoPath,
+      };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       setError(message);
-      return { error: message, linkedInstead: [] };
+      return { error: message, linkedInstead: [], skippedNoPath: 0 };
     } finally {
       setBusy(false);
     }
