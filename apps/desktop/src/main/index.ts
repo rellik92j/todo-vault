@@ -429,8 +429,8 @@ function registerHandlers(): void {
   handle(CHANNELS.attachPaths, async (key: string, paths: string[], copy: boolean) => {
     // `downgradeSynced` is on here and off in the dialog handler above: see
     // VaultService.attachPaths for why a drop and a picker differ.
-    const { linkedInstead } = await service.attachPaths(key, paths, copy, true);
-    return { snapshot: await service.snapshot(), linkedInstead };
+    const { linkedInstead, skippedNoPath } = await service.attachPaths(key, paths, copy, true);
+    return { snapshot: await service.snapshot(), linkedInstead, skippedNoPath };
   });
 
   handle(CHANNELS.deleteItem, async (key: string, cascade: boolean) => {

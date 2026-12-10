@@ -86,7 +86,7 @@ export function ItemDetail({
     key: string,
     paths: string[],
     copy: boolean,
-  ) => Promise<{ error: string | null; linkedInstead: string[] }>;
+  ) => Promise<{ error: string | null; linkedInstead: string[]; skippedNoPath: number }>;
   /**
    * Bumped by App each time a click beside the panel was refused because a
    * comment is unsent. Each bump shows the notice by the comment box and
@@ -288,14 +288,24 @@ export function ItemDetail({
     const files = Array.from(event.dataTransfer.files);
     if (files.length) {
       const paths = window.vault.pathsForFiles(files);
-      void attachPaths(item.key, paths, true).then(({ error, linkedInstead }) => {
-        if (error || !linkedInstead.length) return;
-        const names = linkedInstead.map((p) => p.split(/[\\/]/).pop() ?? p);
-        setDropNote(
-          `${names.join(", ")} ${names.length === 1 ? "is" : "are"} in a synced folder, so ` +
-            `${names.length === 1 ? "it was" : "they were"} linked in place rather than copied — ` +
-            `one version, still owned by OneDrive.`,
-        );
+      void attachPaths(item.key, paths, true).then(({ error, linkedInstead, skippedNoPath }) => {
+        if (error) return;
+        const notes: string[] = [];
+        if (linkedInstead.length) {
+          const names = linkedInstead.map((p) => p.split(/[\\/]/).pop() ?? p);
+          notes.push(
+            `${names.join(", ")} ${names.length === 1 ? "is" : "are"} in a synced folder, so ` +
+              `${names.length === 1 ? "it was" : "they were"} linked in place rather than copied — ` +
+              `one version, still owned by OneDrive.`,
+          );
+        }
+        if (skippedNoPath > 0) {
+          notes.push(
+            `${skippedNoPath} dropped ${skippedNoPath === 1 ? "item" : "items"} had no file on ` +
+              `disk and ${skippedNoPath === 1 ? "was" : "were"} not attached.`,
+          );
+        }
+        if (notes.length) setDropNote(notes.join(" "));
       });
       return;
     }

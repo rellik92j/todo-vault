@@ -446,12 +446,21 @@ export class VaultService extends EventEmitter {
     paths: string[],
     copy: boolean,
     downgradeSynced = false,
-  ): Promise<{ item: Item; linkedInstead: string[] }> {
+  ): Promise<{ item: Item; linkedInstead: string[]; skippedNoPath: number }> {
     return this.write(async (v) => {
       let item = v.getItem(key);
       const linkedInstead: string[] = [];
+      let skippedNoPath = 0;
 
       for (const source of paths) {
+        // Electron gives '' for a dropped File with no file on disk (an image
+        // dragged from a browser). path.resolve('') is main's working folder,
+        // which would be linked as a folder, so a blank path is skipped and
+        // counted for the caller instead.
+        if (!source.trim()) {
+          skippedNoPath += 1;
+          continue;
+        }
         const abs = path.resolve(source);
         if (await isDirectory(abs)) {
           item = await v.addLink(key, { type: "folder", target: abs, label: path.basename(abs) });
@@ -463,7 +472,7 @@ export class VaultService extends EventEmitter {
         item = await v.addAttachment(key, abs, { copy: copy && !synced });
       }
 
-      return { item, linkedInstead };
+      return { item, linkedInstead, skippedNoPath };
     });
   }
 
