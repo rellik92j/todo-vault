@@ -1,5 +1,5 @@
 /**
- * Pull, reinstall, rebuild core.
+ * Pull, reinstall, rebuild core and host.
  *
  *   npm run update
  *
@@ -141,7 +141,12 @@ function main(): number {
   const install = runNpm(["install"]);
   if (install !== 0) return install;
 
-  return runNpm(["run", "build", "-w", "todo-vault"]);
+  const core = runNpm(["run", "build", "-w", "todo-vault"]);
+  if (core !== 0) return core;
+
+  // Host after core: it compiles against core's types, and the desktop bundles
+  // its dist the way it bundles core's (TV-50).
+  return runNpm(["run", "build", "-w", "@todo-vault/host"]);
 }
 
 // Only when run as a command; the tests import the two pure functions above.

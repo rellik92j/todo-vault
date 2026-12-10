@@ -176,7 +176,7 @@ people, updating issues that changed, and the CSV route.
 
 Already cloned and just want the latest changes? `npm run menu`, then press
 `U` — it pulls (refusing rather than surprising you with a merge if your copy
-has diverged), reinstalls (a no-op if nothing changed), and rebuilds core, in
+has diverged), reinstalls (a no-op if nothing changed), and rebuilds core and host, in
 that order.
 
 By hand, the same three steps:
@@ -189,7 +189,7 @@ npm run dev
 ```
 
 **If you start the app from the desktop shortcut, `U` on its own is not
-enough.** It rebuilds the core only, and the shortcut builds nothing itself. Press
+enough.** It rebuilds core and host only, and the shortcut builds nothing itself. Press
 `7` (Build) after `U`, or run `npm run build`. The shortcut also checks after it
 starts and offers to run the build for you, which is why that dialog appears.
 
@@ -218,9 +218,9 @@ pulling never touches them.
 
 ```bash
 npm run menu            # numbered launcher — pick any of the below by keypress
-npm run update          # pull, install, rebuild core — the [U] menu entry
-npm run dev             # build core, launch the app
-npm run preview         # build core, launch the production build
+npm run update          # pull, install, rebuild core and host — the [U] menu entry
+npm run dev             # build core and host, launch the app
+npm run preview         # build core and host, launch the production build
 npm run shortcut        # desktop shortcut that starts the app with no terminal
 npm run check-updates   # is the build stale, or is a newer version upstream?
 npm run build           # both workspaces

@@ -7,7 +7,7 @@ import test from "node:test";
 import { finish, fixture } from "./helpers.js";
 
 // The first two tests are TV-43's, copied from apps/desktop/test/attach-paths.test.ts
-// with the import changed. The desktop's copy stays until TV-50 moves it onto this package.
+// with the import changed. TV-50 deleted the desktop's copy when the app moved onto this package.
 
 test("attachPaths writes nothing for blank and whitespace-only paths, and reports them", async () => {
   const f = await fixture();

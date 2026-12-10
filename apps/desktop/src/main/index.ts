@@ -18,6 +18,7 @@ import {
 import type { ProjectMeta } from "todo-vault/jira-meta";
 import type { LinkRow } from "todo-vault/link-rows";
 import { classifyOpen } from "todo-vault/open-target";
+import { VaultService } from "@todo-vault/host";
 import {
   CHANNELS,
   type AgendaScope,
@@ -33,7 +34,6 @@ import {
   type ThemePreference,
   type VaultSnapshot,
 } from "../shared/api.js";
-import { VaultService } from "./vault-service.js";
 import { readSettings, rememberVault } from "./settings.js";
 import { clearApiKey, clearSecret, getSecret, secretStatus, setApiKey, setSecret } from "./secrets.js";
 import {
