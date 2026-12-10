@@ -143,14 +143,66 @@ test("a backslash is a filename character on POSIX, so a path is refused if that
   assert.deepEqual(classifyOpen({ kind: "file", value: "/home/u/x\\.jar." }), ALLOWED);
 });
 
+test("a .. never climbs above a UNC path's server and share in the Windows reading", () => {
+  // TV-65: Windows stops at \\srv\evil.exe, the share root, which the desktop
+  // names evil.exe and refuses.
+  for (const [value, name, ext] of [
+    ["\\\\srv\\evil.exe\\..", "evil.exe", ".exe"],
+    ["//srv/run.bat/..", "run.bat", ".bat"],
+    ["\\/srv\\x.jar/..\\..", "x.jar", ".jar"],
+    ["/\\srv//y.cmd\\sub\\..\\..\\..", "y.cmd", ".cmd"],
+    ["\\\\srv\\share\\a\\..\\..\\z.ps1", "z.ps1", ".ps1"],
+  ]) {
+    assert.deepEqual(
+      classifyOpen({ kind: "file", value }),
+      refusal(`Refusing to open ${name} — a ${ext} file would run rather than open`),
+      value,
+    );
+  }
+  // Below the share, a `..` pops as usual.
+  assert.deepEqual(classifyOpen({ kind: "folder", value: "\\\\srv\\share\\evil.exe\\.." }), ALLOWED);
+  // With no share there is no UNC root: to Windows, `\\evil.exe\` is a file
+  // at the top of the current drive, and refused as one.
+  assert.deepEqual(
+    classifyOpen({ kind: "file", value: "\\\\evil.exe\\" }),
+    refusal("Refusing to open evil.exe — a .exe file would run rather than open"),
+  );
+  // `\\.\` is a device root, not a server: `..` pops what follows it.
+  assert.deepEqual(classifyOpen({ kind: "file", value: "\\\\.\\evil.exe\\.." }), ALLOWED);
+  // A share named `.` is kept, so the Windows reading names `.` and allows it,
+  // and the POSIX reading's `\a.JAR` is the one refused, as on the desktop.
+  assert.deepEqual(
+    classifyOpen({ kind: "file", value: "/\\a.JAR/." }),
+    refusal("Refusing to open \\a.JAR — a .jar file would run rather than open"),
+  );
+});
+
 /**
  * Every combination of a few prefixes, up to three segments, either separator
  * between them, and an optional trailing separator. The segments cover
  * executable and harmless extensions, upper case, trailing dots and spaces,
  * dotfiles, a backslash inside a name, and `.`, `..` and empty segments.
+ *
+ * The UNC prefixes stop at the server, so the first segment is the share:
+ * an executable share, a `.` or `..` share, or none, with `..` climbing past
+ * it. They cover `\\`, `//` and both mixed openings, a third separator (no
+ * UNC root), and the `\\.\` and `\\?\` device roots.
  */
 function generatedPaths(): string[] {
-  const prefixes = ["/home/u/", "C:\\a\\", "C:/a/", "\\\\srv\\share\\", ""];
+  const prefixes = [
+    "/home/u/",
+    "C:\\a\\",
+    "C:/a/",
+    "\\\\srv\\share\\",
+    "",
+    "\\\\srv\\",
+    "//srv/",
+    "\\/srv\\",
+    "/\\srv/",
+    "\\\\\\srv\\",
+    "\\\\.\\",
+    "//?/",
+  ];
   const segments = [
     "evil.exe",
     "Run.BAT",
@@ -245,6 +297,10 @@ test("core refuses every listed path the desktop refuses, with the same message"
     "\\\\server\\share\\run.vbs",
     "\\\\server\\share\\dir\\..\\run.reg",
     "\\\\server\\share\\report.pdf",
+    "\\\\srv\\evil.exe\\..",
+    "//srv/run.bat/..",
+    "\\/srv\\x.jar/..\\..",
+    "/\\a.JAR/.",
     "/home/me/app.jar",
     "/home/me/app.jar/../readme",
     "/home/me/Projects/",

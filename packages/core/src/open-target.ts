@@ -52,7 +52,8 @@ export type OpenDecision = { allowed: true } | { allowed: false; reason: string 
  *
  * - The Windows reading, as `path.win32.resolve` does: both `/` and `\`
  *   separate segments, and `.` and `..` segments are resolved before the last
- *   one is taken. It is stricter than the desktop's `path.extname` check in
+ *   one is taken, with no `..` climbing above a UNC path's `\\server\share`.
+ *   It is stricter than the desktop's `path.extname` check in
  *   one respect: trailing dots and spaces are dropped before the extension is
  *   taken, because Windows drops them when it opens the file — `evil.exe.`
  *   runs `evil.exe`, while `extname` reports its extension as `"."`.
@@ -78,11 +79,11 @@ export function classifyOpen(target: OpenTarget): OpenDecision {
     return { allowed: true };
   }
 
-  const windowsName = baseName(target.value, WINDOWS_SEPARATORS);
+  const windowsName = windowsBaseName(target.value);
   const windowsExt = extensionOf(windowsName.replace(/[. ]+$/, ""));
   if (EXECUTABLE_EXTENSIONS.has(windowsExt)) return refuseExecutable(windowsName, windowsExt);
 
-  const posixName = baseName(target.value, POSIX_SEPARATOR);
+  const posixName = baseName([], target.value, POSIX_SEPARATOR);
   const posixExt = extensionOf(posixName);
   if (EXECUTABLE_EXTENSIONS.has(posixExt)) return refuseExecutable(posixName, posixExt);
 
@@ -100,30 +101,64 @@ function refuseExecutable(name: string, ext: string): OpenDecision {
 }
 
 /**
+ * A UNC root as `path.win32.resolve` matches one: two separators of either
+ * kind, a server, one or more separators, and a share. `\\srv\share`,
+ * `//srv/share` and `\/srv\share` all match; `\\\srv\share` does not, since
+ * its server would be empty, and neither does `\\srv` with no share.
+ */
+const UNC_ROOT = /^[\\/]{2}([^\\/]+)[\\/]+([^\\/]+)/;
+
+/**
+ * The Windows reading's last segment: `baseName` with both separators, and
+ * with a UNC path's server and share held as a root that `..` cannot pop.
+ *
+ * Windows never climbs above `\\server\share`, so `\\srv\evil.exe\..` is the
+ * share root, named `evil.exe`, and `path.basename` of it names the share.
+ * Letting `..` pop the share would name less than the desktop checks, and
+ * allow what it refuses (TV-65). A share named `.` or `..` is kept as written,
+ * as `path.win32.resolve` keeps it.
+ *
+ * `\\.\` and `\\?\` are device roots, not UNC ones: there the root is the
+ * `.` or `?` alone, and `..` may pop what follows it, as it does in Node.
+ */
+function windowsBaseName(value: string): string {
+  const unc = UNC_ROOT.exec(value);
+  if (unc !== null && unc[1] !== "." && unc[1] !== "?") {
+    return baseName([unc[1]!, unc[2]!], value.slice(unc[0].length), WINDOWS_SEPARATORS);
+  }
+  return baseName([], value, WINDOWS_SEPARATORS);
+}
+
+/**
  * The last segment of the path once it is resolved — what the desktop's
  * `path.basename(path.resolve(value))` names — without `node:path`, so this
  * module stays a leaf.
  *
+ * `root` is the segments `value` hangs from, which no `..` pops: a UNC
+ * path's server and share, with `value` the rest of the path after them.
  * `separator` splits segments: both `/` and `\` for the Windows reading, `/`
  * alone for the POSIX one. Empty and `.` segments are dropped and each `..`
- * pops the one before it, the normalisation `path.resolve` does. Taking the
- * last segment as written instead would let `C:\a\evil.exe\.` or
- * `C:\a\evil.exe\sub\..` through while the desktop refuses them both.
+ * pops the one before it, down to the root, the normalisation `path.resolve`
+ * does. Taking the last segment as written instead would let
+ * `C:\a\evil.exe\.` or `C:\a\evil.exe\sub\..` through while the desktop
+ * refuses them both.
  *
  * Deliberately "" — and so allowed — when nothing is left: an empty value, or
  * a relative path whose `..` climbs past its start. The desktop resolves those
  * against its working directory and checks the launch folder's name instead,
  * but a host never opens an empty path, and the working directory is not
- * something a link target chooses. A `..` cannot climb out of a UNC share's
- * root in Windows; here it can, which only ever names more of the path to
- * check, never less.
+ * something a link target chooses. A drive letter, which Windows also keeps
+ * as a root, is popped like any other segment. That changes no verdict:
+ * every segment after it is kept or popped as it would be anyway, and `C:`
+ * itself has no extension.
  */
-function baseName(value: string, separator: RegExp | string): string {
-  const segments: string[] = [];
+function baseName(root: readonly string[], value: string, separator: RegExp | string): string {
+  const segments = [...root];
   for (const segment of value.split(separator)) {
     if (segment === "" || segment === ".") continue;
-    if (segment === "..") segments.pop();
-    else segments.push(segment);
+    if (segment === "..") {
+      if (segments.length > root.length) segments.pop();
+    } else segments.push(segment);
   }
   return segments[segments.length - 1] ?? "";
 }
