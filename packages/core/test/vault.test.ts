@@ -19,6 +19,7 @@ import { parseFrontmatter } from "../src/markdown.js";
 import { diffArray, diffFrontmatter, keyFromPath, parseGitLog } from "../src/history.js";
 import { diffLines } from "../src/text-diff.js";
 import { FRONTMATTER_ORDER } from "../src/constants.js";
+import { boardColumns, BOARD_ORDER } from "../src/ordering.js";
 import { classifyLinkTarget } from "../src/link-target.js";
 import { isSyncedPath, syncedRootFor } from "../src/links.js";
 import {
@@ -1995,7 +1996,7 @@ test("moveItem reorders by hand and survives a closed gap", async () => {
   const order = () =>
     vault.listItems({ sort: "rank" }).items.map((i) => i.summary);
 
-  // Nothing is ranked yet, so rank order falls through to work order.
+  // Nothing is ranked yet, so rank order falls through to key order.
   assert.deepEqual(order(), ["A", "B", "C"]);
 
   // Drop C between A and B. The first manual move backfills ranks across the
@@ -2081,6 +2082,106 @@ test("work order and rank order stay separate sorts", async () => {
     ["Whenever", "Urgent"],
     "rank order honours the drag",
   );
+});
+
+/**
+ * Four items whose work order (due date, then priority) is the exact reverse
+ * of their key order, so any place the two tie-breaks are confused shows up.
+ */
+async function invertedWorkOrder(vault: Vault): Promise<string[]> {
+  const keys: string[] = [];
+  keys.push((await vault.createItem({ project: "ACME", summary: "Lowest", priority: "lowest" })).key);
+  keys.push((await vault.createItem({ project: "ACME", summary: "Medium", priority: "medium" })).key);
+  keys.push((await vault.createItem({ project: "ACME", summary: "Highest", priority: "highest" })).key);
+  keys.push(
+    (await vault.createItem({ project: "ACME", summary: "Due", priority: "highest", dueDate: "2026-01-01" })).key,
+  );
+  const batch = new Set(keys);
+  assert.deepEqual(
+    vault
+      .listItems({ project: "ACME", sort: "work" })
+      .items.map((i) => i.key)
+      .filter((key) => batch.has(key)),
+    [...keys].reverse(),
+    "the fixture's work order inverts its key order",
+  );
+  return keys;
+}
+
+const rankKeys = (vault: Vault, status?: Item["status"]) =>
+  vault.listItems({ project: "ACME", sort: "rank", ...(status ? { status: [status] } : {}) }).items.map((i) => i.key);
+
+const boardKeys = (vault: Vault, status: Item["status"]) =>
+  boardColumns(vault.listItems({ project: "ACME" }).items, ["ACME"])
+    .find((c) => c.status === status)!
+    .items.map((i) => i.key);
+
+test("unranked items sort by key under sort: 'rank', not by work order (TV-59)", async () => {
+  const vault = await tmpVault();
+  const [one, two, three, four] = await invertedWorkOrder(vault);
+  assert.deepEqual(rankKeys(vault), [one, two, three, four]);
+  assert.deepEqual(rankKeys(vault), boardKeys(vault, "todo"));
+});
+
+test("the first drag in a never-ranked project moves only the dragged card (TV-59)", async () => {
+  const vault = await tmpVault();
+  const [one, two, three, four] = await invertedWorkOrder(vault);
+
+  // Before: the column the board shows and the listing agree, in key order.
+  assert.deepEqual(boardKeys(vault, "todo"), [one, two, three, four]);
+  assert.deepEqual(rankKeys(vault, "todo"), [one, two, three, four]);
+
+  // The first drag renumbers the whole project. It must freeze the order the
+  // board was showing, so only the dragged card changes place. Freezing work
+  // order instead gave [four, three, one, two].
+  await vault.moveItem(two, {});
+  assert.deepEqual(rankKeys(vault, "todo"), [one, three, four, two]);
+  assert.deepEqual(boardKeys(vault, "todo"), [one, three, four, two]);
+  for (const key of [one, two, three, four]) {
+    assert.equal(typeof vault.getItem(key).rank, "number", `${key} is ranked after the first drag`);
+  }
+});
+
+test("an urgent item created after ranking lands after older unranked ones (TV-59)", async () => {
+  const vault = await tmpVault();
+  const a = await vault.createItem({ project: "ACME", summary: "A" });
+  const b = await vault.createItem({ project: "ACME", summary: "B" });
+  await vault.moveItem(a.key, {});
+
+  const older = await vault.createItem({ project: "ACME", summary: "Older", priority: "lowest" });
+  const urgent = await vault.createItem({
+    project: "ACME",
+    summary: "Urgent",
+    priority: "highest",
+    dueDate: "2026-01-01",
+  });
+
+  assert.deepEqual(rankKeys(vault), [b.key, a.key, older.key, urgent.key]);
+  assert.deepEqual(rankKeys(vault), boardKeys(vault, "todo"));
+});
+
+test("every status column of sort: 'rank' matches boardColumns, ranked and unranked mixed (TV-59)", async () => {
+  const vault = await tmpVault();
+  // Ranked: the first four, after one drag.
+  const ranked = await invertedWorkOrder(vault);
+  await vault.moveItem(ranked[0], {});
+  // Unranked: four more, again inverting work order, spread over statuses.
+  const unranked = await invertedWorkOrder(vault);
+
+  await vault.transition(ranked[1], "in_progress");
+  await vault.transition(unranked[1], "in_progress");
+  await vault.transition(unranked[2], "in_progress");
+  await vault.transition(ranked[2], "blocked");
+  await vault.transition(unranked[3], "blocked");
+  await vault.transition(ranked[3], "done");
+  await vault.transition(unranked[0], "done");
+
+  for (const status of BOARD_ORDER) {
+    assert.deepEqual(rankKeys(vault, status), boardKeys(vault, status), `the ${status} column`);
+  }
+  // Spot-check one column outright, so a shared mistake cannot pass both sides.
+  assert.deepEqual(rankKeys(vault, "in_progress"), [ranked[1], unranked[1], unranked[2]]);
+  assert.deepEqual(rankKeys(vault, "blocked"), [ranked[2], unranked[3]]);
 });
 
 test("a rank listing across projects groups by project in sidebar order", async () => {

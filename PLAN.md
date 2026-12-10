@@ -5633,3 +5633,52 @@ with exactly `{ author, at }` in `lastComment`, null for an item with no
 comments, no description or comment text anywhere in the reply; and the
 five-key cap with "+2 more". Not verified: the desktop app, which does not call
 `vault_prime`.
+
+## The board and `sort: "rank"` agree on never-ranked items ✅ built
+
+Two orders of one column disagreed. The board (`boardColumns`, now in
+`todo-vault/ordering`) drew unranked cards by key. Core's `compareByRank`,
+behind `vault_list_items sort: "rank"`, drew them in work order, by due date
+and then priority. The tool description promised the latter was "as a board
+column shows it", and for an undragged item it was not. Found while moving the
+board's rules into core. TV-59.
+
+The disagreement reached further than the listing. `compareByRank` also orders
+`moveItem`'s neighbours and `renumber`, which ranks a whole project the first
+time anything in it is dragged. That froze the project in work order, so the
+first drag reshuffled cards nobody touched: a high-priority card jumped above
+older ones the board had been showing first. Every card created afterwards is
+unranked again, so the next drag did the same to those.
+
+**Key order wins.** It is what every board has shown since ranks existed, so
+choosing it changes no board, here or in SessionsAI's views. It is stable: an
+unranked card keeps its place when its due date or priority is edited, and a
+"manual" order that moves on a priority edit is not manual. Keys only grow, so
+a new item lands at the end of the column, which is what `compareByRank`'s own
+comment already claimed. And it makes `renumber` freeze what the board showed,
+so the first drag moves only the dragged card. Urgency has its own tools
+(`sort: "work"`, `vault_ready`, `vault_prime`). Settled at plan review.
+
+**One comparator.** `compareByManualRank` in `ordering.ts` (rank, ranked
+before unranked, key by number) is the board's within-project step, and
+`compareByRank` keeps only its closed-last step before delegating to it.
+Within one status column closed-last does nothing, so the two agree by
+construction. `ordering.ts` stays a leaf; `vault.ts` imports from it, not the
+other way round.
+
+**What an older build does.** Nothing new is written: the same `rank` field
+with the same numbers. An agent on an older server still gets undragged items
+in work order under `sort: "rank"`, which differs only where due date or
+priority inverts key order. An older core that performs the first drag in a
+never-ranked project still freezes work order, writing ordinary ranks that
+every build then reads alike.
+
+**Tests.** `vault.test.ts`: a fixture whose work order is the reverse of its
+key order; the listing in key order; the first drag's full column before and
+after, against both the listing and `boardColumns`; an urgent item created
+after ranking landing after an older unranked one; and every status column of
+a mixed ranked and unranked project matching `boardColumns`.
+`mcp-list-sort.test.ts`: one status over stdio against `boardColumns`, and the
+description's new wording. `ordering.test.ts`: the comparator alone, and a
+one-project column equal to the items sorted by it. Not verified: the desktop
+app, which still carries its own copy of the board's comparator until TV-56.

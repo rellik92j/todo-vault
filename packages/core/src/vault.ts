@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { HISTORY_LOG_FORMAT, parseGitLog, type HistoryPage } from "./history.js";
 import { syncedRootFor } from "./links.js";
 import { parseFrontmatter, serializeFrontmatter } from "./markdown.js";
+import { compareByManualRank } from "./ordering.js";
 import {
   BulkUpdateInput,
   CADENCES,
@@ -3600,25 +3601,26 @@ function sortByWorkOrder(a: Item, b: Item): number {
 }
 
 /**
- * Manual order, for a board column.
+ * Manual order, for `vault_list_items sort: "rank"` and for `moveItem`'s
+ * neighbours and renumbering.
  *
- * Ranked items come first in the order they were dragged into; unranked ones
- * fall to the bottom in urgency order, so a freshly created item lands at the
- * end of the column rather than somewhere arbitrary in the middle.
+ * Closed items go last; within open and within closed it is the board's own
+ * comparator, `compareByManualRank`: ranked items in the order they were
+ * dragged into, then unranked ones by key. Within one status column the
+ * closed-last step does nothing, so a column read through here matches the
+ * board's `boardColumns` exactly (TV-59).
+ *
+ * Unranked items used to fall back to work order (due date, then priority).
+ * That made the listing disagree with the board, and made `renumber` freeze a
+ * never-ranked project in work order on its first drag, so cards the user had
+ * not touched jumped about.
  */
 export function compareByRank(a: Item, b: Item): number {
   const aDone = DONE_STATUSES.includes(a.status) ? 1 : 0;
   const bDone = DONE_STATUSES.includes(b.status) ? 1 : 0;
   if (aDone !== bDone) return aDone - bDone;
 
-  if (a.rank !== undefined && b.rank !== undefined) {
-    if (a.rank !== b.rank) return a.rank - b.rank;
-    return a.key.localeCompare(b.key, undefined, { numeric: true });
-  }
-  if (a.rank !== undefined) return -1;
-  if (b.rank !== undefined) return 1;
-
-  return sortByWorkOrder(a, b);
+  return compareByManualRank(a, b);
 }
 
 /**

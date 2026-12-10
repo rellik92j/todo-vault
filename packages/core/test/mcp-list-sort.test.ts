@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
+import { boardColumns } from "../src/ordering.js";
 import { Vault } from "../src/vault.js";
 
 /**
@@ -87,6 +88,42 @@ test("vault_list_items returns the order vault_move_item set under sort: 'rank'"
 
   const bogus = await call(client, "vault_list_items", { sort: "manual" });
   assert.equal(bogus.isError, true, "an unknown sort is refused, not ignored");
+});
+
+test("sort: 'rank' over MCP returns a status column exactly as boardColumns draws it (TV-59)", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vault-mcp-list-sort-board-"));
+  const setup = await Vault.init(root);
+  await setup.createProject({ key: "ACME", name: "Acme rollout" });
+  const first = await setup.createItem({ project: "ACME", summary: "Ranked A" });
+  await setup.createItem({ project: "ACME", summary: "Ranked B" });
+  await setup.moveItem(first.key, {});
+  // Created after the drag, so unranked, and urgent in reverse key order: work
+  // order would put them the other way round.
+  await setup.createItem({ project: "ACME", summary: "Later", priority: "lowest" });
+  await setup.createItem({ project: "ACME", summary: "Latest", priority: "highest", dueDate: "2026-01-01" });
+
+  const client = await connect(root);
+  t.after(() => client.close());
+
+  const result = await call(client, "vault_list_items", { project: "ACME", status: ["todo"], sort: "rank" });
+  assert.equal(result.isError, undefined, result.content[0]?.text);
+  const listed = (result.structuredContent.items as Array<{ key: string }>).map((i) => i.key);
+
+  const column = boardColumns(setup.listItems({ project: "ACME" }).items, ["ACME"]).find((c) => c.status === "todo")!;
+  assert.deepEqual(listed, column.items.map((i) => i.key));
+  assert.deepEqual(listed, ["ACME-2", "ACME-1", "ACME-3", "ACME-4"]);
+});
+
+test("vault_list_items says never-ranked items come back by key", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vault-mcp-list-sort-desc-rank-"));
+  await Vault.init(root);
+  const client = await connect(root);
+  t.after(() => client.close());
+
+  const { tools } = await client.listTools();
+  const description = tools.find((tool) => tool.name === "vault_list_items")?.description ?? "";
+  assert.match(description, /never-ranked items by key number/);
+  assert.doesNotMatch(description, /never-ranked items in work order/);
 });
 
 test("vault_move_item and vault_ready name the listing that shows manual order", async (t) => {
