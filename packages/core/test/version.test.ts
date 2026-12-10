@@ -13,8 +13,15 @@ const pkg = JSON.parse(
   readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"),
 ) as { version: string };
 
+// src/version.generated.ts is checked in and derived from package.json. This is
+// what catches a version bumped by hand without regenerating it.
 test("VERSION is this workspace's package.json version", () => {
-  assert.equal(VERSION, pkg.version);
+  assert.equal(
+    VERSION,
+    pkg.version,
+    "src/version.generated.ts is out of date with packages/core/package.json. " +
+      "Run `npm run build -w todo-vault` (or `node packages/core/scripts/write-version.mjs`) and commit the file.",
+  );
   assert.match(VERSION, /^\d+\.\d+\.\d+/);
 });
 
