@@ -65,12 +65,16 @@ let mainWindow: BrowserWindow | undefined;
  * Refused outright rather than allowed-and-focused, because two copies over one
  * vault do real damage rather than cosmetic damage. Each keeps its own write
  * queue (see VaultService.serialize), and nothing serializes across processes.
- * When the two collide, `allocateKey`'s read-modify-write of `.counters.json`
- * hands both creates the same key, and the second silently overwrites the first
- * while both windows report success. Concurrent `git add -A`s fight over
- * `index.lock`, which turns one window's history banner red over a failure the
- * other window's next commit quietly absorbs. Being out of date is not a
- * problem: each window's watcher does catch up with the other's edits.
+ * Two creates are not handed the same key: a new item claims its key by
+ * creating its file with `createFileExclusive` (packages/core/src/util.ts, used
+ * by `createItem` in vault.ts), and the create that loses that race takes the
+ * next key. What the queues still do not cover is every other write: two copies
+ * each read, change and write an item (or the counters) with last write wins,
+ * so one window's edit can silently replace the other's while both report
+ * success. Concurrent `git add -A`s fight over `index.lock`, which turns one
+ * window's history banner red over a failure the other window's next commit
+ * quietly absorbs. Being out of date is not a problem: each window's watcher
+ * does catch up with the other's edits.
  *
  * The lock is keyed on `userData`, so each e2e run's throwaway
  * `--user-data-dir` gets a lock of its own and parallel runs do not refuse
