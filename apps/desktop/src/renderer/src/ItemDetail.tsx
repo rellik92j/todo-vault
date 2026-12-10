@@ -12,7 +12,7 @@ import { isTickedFor, todayIso } from "todo-vault/recurrence";
 import { classifyLinkTarget } from "todo-vault/link-target";
 import type { HistoryEntry, Item } from "todo-vault";
 import type { Result, VaultSnapshot } from "@shared/api";
-import { labelChanged, type LinkRow } from "@shared/links";
+import { labelChanged, type LinkRow } from "todo-vault/link-rows";
 
 import { parseUriList } from "./drops";
 import { HistoryList } from "./History";

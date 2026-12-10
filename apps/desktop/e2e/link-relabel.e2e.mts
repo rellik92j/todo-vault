@@ -4,7 +4,7 @@
  * already has is refused with core's own message. Driven in the detail panel,
  * against the built app.
  *
- * The arguments the ✎ hands core are unit-tested in test/relabel-link.test.ts.
+ * The arguments the ✎ hands core are unit-tested in core's test/link-rows.test.ts.
  * What only a real window shows is the wiring: that the renderer passes the
  * row and the typed label through preload and the IPC channel to core's
  * relabelLink, and that a refusal reaches the banner.

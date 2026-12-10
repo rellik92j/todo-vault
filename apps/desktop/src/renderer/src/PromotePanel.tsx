@@ -7,7 +7,10 @@ import { prefill } from "./promote";
 import { shortAge } from "./scratch";
 import { useItemForm } from "./useItemForm";
 
-/** What carries from one promote to the next. See STICKY_FIELDS in item-form.ts. */
+/**
+ * What carries from one promote to the next. See STICKY_FIELDS in core's
+ * `todo-vault/item-form`.
+ */
 export interface StickyFields {
   project: string;
   parent: string;

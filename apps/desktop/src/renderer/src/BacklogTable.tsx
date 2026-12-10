@@ -1,7 +1,7 @@
 import type { Item } from "todo-vault";
 import { isTickedFor, todayIso } from "todo-vault/recurrence";
 import { Cadence, DueDate, PriorityMark, StatusPill } from "./pieces";
-import { backlogOrder } from "./ordering";
+import { backlogOrder } from "todo-vault/ordering";
 
 /**
  * The backlog, in work order — the derived one: unfinished first, then due date,

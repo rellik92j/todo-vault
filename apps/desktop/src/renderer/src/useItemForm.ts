@@ -9,7 +9,7 @@ import {
   toInput,
   type ItemFormSeed,
   type ItemFormValues,
-} from "./item-form";
+} from "todo-vault/item-form";
 import { legalParents } from "./pieces";
 
 /**

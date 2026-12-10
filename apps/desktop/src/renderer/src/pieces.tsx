@@ -1,9 +1,17 @@
 // Runtime values come from the constants subpath, which imports nothing.
 // Importing them from the package root would pull vault.js — and node:fs — into
 // the renderer bundle. Types are erased, so they can come from the root.
-import { DONE_STATUSES, TRANSITIONS, type ItemType, type Status } from "todo-vault/constants";
+import { TRANSITIONS, isClosed, type Status } from "todo-vault/constants";
 import { isTickedFor, todayIso } from "todo-vault/recurrence";
 import type { Item } from "todo-vault";
+
+// The parent hierarchy (legalParents, CHILD_TYPES), the closed test and the
+// board's column order live in core, so a second UI over the vault reads them
+// the same way (TV-55). Re-exported so this stays the place the renderer
+// reaches for them, with one implementation, not two.
+export { CHILD_TYPES, legalParents } from "todo-vault/item-form";
+export { BOARD_ORDER } from "todo-vault/ordering";
+export { isClosed };
 
 /**
  * Which statuses an item can actually move to, straight from the core's table.
@@ -19,40 +27,6 @@ export function legalTransitions(from: Status): readonly Status[] {
 export function canTransition(from: Status, to: Status): boolean {
   return from === to || legalTransitions(from).includes(to);
 }
-
-/**
- * Which items an item of this type and project could hang off, mirroring the
- * core's `assertParentValid` — epics take no parent, subtasks hang off a story,
- * task, or bug, and everything else off an epic.
- *
- * Same reasoning as legalTransitions: a picker that only offers legal parents
- * cannot submit a pairing the vault will refuse. One copy, read by both the
- * create form and the detail panel, so the two cannot disagree about what the
- * hierarchy allows.
- */
-export function legalParents(items: Item[], project: string, type: ItemType): Item[] {
-  if (type === "epic") return [];
-  return items.filter((candidate) => {
-    if (candidate.project !== project) return false;
-    return type === "subtask"
-      ? ["story", "task", "bug"].includes(candidate.type)
-      : candidate.type === "epic";
-  });
-}
-
-/**
- * Which types may hang off an item of this type — the inverse reading of
- * legalParents, which answers the same rule from the child's side. Two
- * readings, one hierarchy: epics take story/task/bug, those three take
- * subtasks, and a subtask takes nothing.
- */
-export const CHILD_TYPES: Record<ItemType, readonly ItemType[]> = {
-  epic: ["story", "task", "bug"],
-  story: ["subtask"],
-  task: ["subtask"],
-  bug: ["subtask"],
-  subtask: [],
-};
 
 /**
  * Every name the vault has used for a given person-field, for the suggestion
@@ -94,19 +68,6 @@ export function knownReporters(items: Item[]): string[] {
   return knownPeople(items, "reporter");
 }
 
-/**
- * Whether a status means the item is finished with, however it ended.
- *
- * Straight from the core's array rather than a comparison against "done",
- * because there are now two ways to be closed and every view had its own copy of
- * the one-status version. Anything asking "is this still live" — the open-only
- * filter, the sidebar counts, the overdue flag, the palette's ranking — asks
- * this. The board and the status pill are where the two deliberately differ.
- */
-export function isClosed(status: string): boolean {
-  return DONE_STATUSES.includes(status as Status);
-}
-
 /** Small presentational pieces shared by the table, board, agenda, and detail. */
 
 export const STATUS_LABELS: Record<string, string> = {
@@ -117,23 +78,6 @@ export const STATUS_LABELS: Record<string, string> = {
   done: "Done",
   disregard: "Disregarded",
 };
-
-/**
- * A column each, including disregard.
- *
- * Not folding it into Done: a column only shows items whose status it names, so
- * a status missing from this list would make those cards vanish from the board
- * with no explanation. Six columns overflow a narrow window, and `.content`
- * scrolls, which is the cheaper of the two failures.
- */
-export const BOARD_ORDER = [
-  "todo",
-  "in_progress",
-  "in_review",
-  "blocked",
-  "done",
-  "disregard",
-] as const;
 
 // Was a hand-rolled copy of the core's, from before there was a pure module to
 // take it from. Re-exported rather than deleted so this stays the place the

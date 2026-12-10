@@ -2,7 +2,7 @@
  * The ✕ on a link row removes that row and no other, when several rows share
  * one target. Driven in the detail panel, against the built app.
  *
- * The arguments the ✕ hands core are unit-tested in test/remove-link.test.ts.
+ * The arguments the ✕ hands core are unit-tested in core's test/link-rows.test.ts.
  * What only a real window shows is the wiring: that the renderer passes the
  * clicked row through preload and the IPC channel to the main process intact.
  * Before, it passed the target alone, and every row on that target went.
