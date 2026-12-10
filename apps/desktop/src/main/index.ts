@@ -52,7 +52,7 @@ import { attachZoomShortcuts, restoreZoom } from "./zoom.js";
 import { applySavedTheme, applyTheme, backgroundColor, currentTheme } from "./theme.js";
 import { discoverSyncedRoots } from "./synced-roots.js";
 import { isInAppNavigation } from "./navigation.js";
-import { openPathRefusal } from "./open-path-check.js";
+import { openAttachmentRefusal, openPathRefusal } from "./open-path-check.js";
 import { APP_NAME } from "../shared/app-name.js";
 
 const service = new VaultService();
@@ -695,6 +695,11 @@ function registerHandlers(): void {
         if (relative.startsWith("..") || path.isAbsolute(relative)) {
           throw new Error(`${target.value} is outside the vault`);
         }
+        // Inside the vault is not the same as safe to open: an attachment
+        // can arrive through the MCP server or sync, and openPath runs an
+        // executable rather than opening it (TV-60).
+        const refusal = openAttachmentRefusal(target.value, resolved);
+        if (refusal) throw new Error(refusal);
       } else {
         // `file`/`folder` links are by definition outside the vault, so the
         // containment guard above cannot apply here — core's refusal of
