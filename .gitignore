@@ -1,6 +1,10 @@
 node_modules/
 dist/
 
+# npm run build:embed's output (EMBED.md): what SessionsAI vendors. Built
+# output like dist/, so never committed.
+/dist-embed/
+
 # Personal Claude Code settings. .claude/settings.json is the shared one.
 .claude/settings.local.json
 

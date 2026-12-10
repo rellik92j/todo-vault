@@ -16,6 +16,8 @@
     "test": "tsx --test scripts/*.test.mts && npm run test --workspaces --if-present",
     "typecheck": "tsc --noEmit -p tsconfig.json && npm run typecheck --workspaces --if-present",
     "build": "npm run build --workspaces --if-present",
+    "//build:embed": "SessionsAI's vendored files (EMBED.md). Core is built first because host.cjs reaches core through the todo-vault package, whose exports point at packages/core/dist. `npm run build:embed -- --target node22` overrides the node24 default.",
+    "build:embed": "npm run build -w todo-vault && tsx scripts/build-embed.mts",
     "dev": "npm run build -w todo-vault && npm run dev -w @todo-vault/desktop",
     "//preview": "Building core first is not optional: `start` alone assembles the desktop bundle around whatever packages/core/dist was left containing, which looks like a clean build while carrying a stale core. The sequence lives here rather than in the menu so it holds for anyone typing the command directly — a rule only the menu enforces is not enforced.",
     "preview": "npm run build -w todo-vault && npm run start -w @todo-vault/desktop",
@@ -31,6 +33,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "esbuild": "~0.28.0",
     "tsx": "^4.19.0",
     "typescript": "^5.9.3"
   },

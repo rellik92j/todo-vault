@@ -466,6 +466,7 @@ checks must pass before a pull request merges.
 | [`IDEAS.md`](IDEAS.md) | Unscheduled ideas, newest first |
 | [`PLAN-LINKS.md`](PLAN-LINKS.md) | The design for OneDrive-aware links |
 | [`PACKAGING.md`](PACKAGING.md) | Moving a working copy, and the plan for a real `.exe` |
+| [`EMBED.md`](EMBED.md) | The bundles SessionsAI vendors (`npm run build:embed`): files, exports, manifest |
 
 ---
 
