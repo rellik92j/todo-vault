@@ -57,6 +57,10 @@ export type OpenDecision = { allowed: true } | { allowed: false; reason: string 
  *   one respect: trailing dots and spaces are dropped before the extension is
  *   taken, because Windows drops them when it opens the file — `evil.exe.`
  *   runs `evil.exe`, while `extname` reports its extension as `"."`.
+ *   Before that, an NTFS stream suffix is dropped from the last segment
+ *   (TV-71): `evil.exe::$DATA` and `evil.exe:stream` are streams of
+ *   `evil.exe`, and the first names the file itself, so they are read, and
+ *   refused, as `evil.exe`. See `withoutStream`.
  * - The POSIX reading, as `path.posix.resolve` does on macOS and Linux: only
  *   `/` separates segments, and `\` is an ordinary character, so
  *   `/Users/u/x\.jar` is a file named `x\.jar`, a `.jar`. Trailing dots and
@@ -79,7 +83,7 @@ export function classifyOpen(target: OpenTarget): OpenDecision {
     return { allowed: true };
   }
 
-  const windowsName = windowsBaseName(target.value);
+  const windowsName = withoutStream(windowsBaseName(target.value));
   const windowsExt = extensionOf(windowsName.replace(/[. ]+$/, ""));
   if (EXECUTABLE_EXTENSIONS.has(windowsExt)) return refuseExecutable(windowsName, windowsExt);
 
@@ -161,6 +165,27 @@ function baseName(root: readonly string[], value: string, separator: RegExp | st
     } else segments.push(segment);
   }
   return segments[segments.length - 1] ?? "";
+}
+
+/**
+ * The Windows reading's file name with any NTFS stream suffix dropped:
+ * `evil.exe::$DATA`, `evil.exe:$DATA` and `evil.exe:stream` all become
+ * `evil.exe`. Windows allows no `:` in a file name, so everything from the
+ * first one on is a stream name and type, and the file is what precedes it.
+ *
+ * A leading drive letter is dropped first, so `C:` is not taken for a file
+ * named `C` with a stream: `C:evil.exe`, a path relative to drive C's working
+ * directory, names `evil.exe`, as `path.win32.resolve` reads it, and a bare
+ * `C:` left as the last segment by `..` becomes "", which has no extension.
+ * That also reads a one-letter file's stream, `a:evil.exe`, as `evil.exe`
+ * and refuses it: the stricter reading, kept because it can only refuse more.
+ *
+ * The POSIX reading does not call this. There `:` is an ordinary character.
+ */
+function withoutStream(name: string): string {
+  const file = name.replace(/^[A-Za-z]:/, "");
+  const colon = file.indexOf(":");
+  return colon === -1 ? file : file.slice(0, colon);
 }
 
 /**
