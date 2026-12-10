@@ -344,6 +344,87 @@ test("NEW: trailing dots and spaces do not hide an executable extension", () => 
   );
 });
 
+// New (TV-71): an NTFS stream suffix names a stream of the file before it,
+// and `::$DATA` the file itself, so `evil.exe::$DATA` runs evil.exe. The
+// desktop's path.extname check took the extension as `.exe::$data`.
+test("NEW: an NTFS stream suffix does not hide an executable extension", () => {
+  for (const value of [
+    "C:\\x\\evil.exe::$DATA",
+    "C:\\x\\evil.exe:$DATA",
+    "C:\\x\\evil.exe:stream",
+    "C:\\x\\evil.exe:stream:$DATA",
+    "C:/x/evil.exe::$DATA",
+    "C:\\x\\evil.exe:",
+    "\\\\srv\\share\\evil.exe::$DATA",
+    "\\\\?\\C:\\x\\evil.exe::$DATA",
+  ]) {
+    assert.deepEqual(
+      classifyOpen({ kind: "file", value }),
+      refusal("Refusing to open evil.exe — a .exe file would run rather than open"),
+      value,
+    );
+  }
+  assert.deepEqual(
+    classifyOpen({ kind: "folder", value: "C:\\x\\EVIL.EXE::$DATA" }),
+    refusal("Refusing to open EVIL.EXE — a .exe file would run rather than open"),
+  );
+  // Stream first, then the trailing dots and spaces Windows drops.
+  assert.deepEqual(
+    classifyOpen({ kind: "file", value: "C:\\x\\evil.exe. ::$DATA" }),
+    refusal("Refusing to open evil.exe.  — a .exe file would run rather than open"),
+  );
+});
+
+test("a stream of a harmless file, or of a folder, is still allowed", () => {
+  for (const value of [
+    "C:\\x\\notes.txt::$DATA",
+    "C:\\x\\notes.txt:payload",
+    "C:\\x\\Projects::$INDEX_ALLOCATION",
+    "C:\\x\\notes.txt:stream:$DATA",
+  ]) {
+    assert.deepEqual(classifyOpen({ kind: "file", value }), ALLOWED, value);
+  }
+  // A stream named like an executable is not one to Windows, but on POSIX the
+  // whole string is a file name ending `.exe`, so that reading refuses it.
+  assert.deepEqual(
+    classifyOpen({ kind: "file", value: "C:\\x\\notes.txt:evil.exe" }),
+    refusal("Refusing to open C:\\x\\notes.txt:evil.exe — a .exe file would run rather than open"),
+  );
+});
+
+test("a drive letter is not taken for a file with a stream", () => {
+  // Drive-relative: `C:evil.exe` is evil.exe in drive C's working directory.
+  assert.deepEqual(
+    classifyOpen({ kind: "file", value: "C:evil.exe" }),
+    refusal("Refusing to open evil.exe — a .exe file would run rather than open"),
+  );
+  assert.deepEqual(classifyOpen({ kind: "file", value: "C:notes.md" }), ALLOWED);
+  // A bare drive left by `..`, and a drive root, have no extension.
+  assert.deepEqual(classifyOpen({ kind: "folder", value: "C:\\a\\.." }), ALLOWED);
+  assert.deepEqual(classifyOpen({ kind: "folder", value: "C:\\" }), ALLOWED);
+  // A one-letter file's stream reads like a drive: `a:b.jar` is refused as
+  // `b.jar`, the stricter reading.
+  assert.deepEqual(
+    classifyOpen({ kind: "file", value: "/home/u/a:b.jar" }),
+    refusal("Refusing to open b.jar — a .jar file would run rather than open"),
+  );
+});
+
+test("the POSIX reading keeps a colon as an ordinary character", () => {
+  // Windows reads stream `c.jar` of a file `ab`, which has no extension. On
+  // macOS and Linux this is a file named `ab:c.jar`, a `.jar`.
+  assert.deepEqual(
+    classifyOpen({ kind: "file", value: "/home/u/ab:c.jar" }),
+    refusal("Refusing to open ab:c.jar — a .jar file would run rather than open"),
+  );
+  // The other way round: POSIX takes the extension as `.jar:y` and allows it,
+  // and the Windows reading, which drops stream `y`, is the one that refuses.
+  assert.deepEqual(
+    classifyOpen({ kind: "file", value: "/home/u/x.jar:y" }),
+    refusal("Refusing to open x.jar — a .jar file would run rather than open"),
+  );
+});
+
 // Not new: the desktop already lower-cases the extension. Asserted here
 // because the PLAN's review asked for it beside the trailing-dot cases.
 test("the extension is compared case-insensitively", () => {
