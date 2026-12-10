@@ -63,6 +63,10 @@ jobs:
       # needs no Electron. The desktop bundle is the build job's business.
       - run: npm run build -w todo-vault
 
+      # Same reason, one link further: apps/desktop imports `@todo-vault/host`
+      # (TV-50), whose types are its dist too. After core, which it builds on.
+      - run: npm run build -w @todo-vault/host
+
       - run: npm run typecheck
 
       - run: npm test

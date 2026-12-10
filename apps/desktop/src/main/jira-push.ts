@@ -47,6 +47,7 @@ import {
   type PushAttempt,
   type PushJournal,
 } from "todo-vault";
+import type { VaultService } from "@todo-vault/host";
 
 import type {
   JiraAskField,
@@ -61,7 +62,6 @@ import { choicesFor } from "../shared/jira-choices.js";
 import { fieldName, namedFieldErrors } from "./jira-names.js";
 import { parseStoredCredential } from "./jira-credential.js";
 import { getSecret } from "./secrets.js";
-import type { VaultService } from "./vault-service.js";
 
 // ---------------------------------------------------------------- journal
 

@@ -46,13 +46,16 @@ export const BOTH = 4;
  * `out/main/index.js` rather than required from disk at runtime. A freshly built
  * `dist` therefore changes nothing about what the shortcut opens, which is
  * exactly the trap `npm run update` leaves behind by rebuilding core alone.
+ * `packages/host` is the same case: `@todo-vault/host` is excluded too (TV-50).
  */
 const SOURCE_PATHS = [
   "packages/core/src",
+  "packages/host/src",
   "apps/desktop/src",
   "apps/desktop/electron.vite.config.ts",
   "package.json",
   "packages/core/package.json",
+  "packages/host/package.json",
   "apps/desktop/package.json",
 ];
 
