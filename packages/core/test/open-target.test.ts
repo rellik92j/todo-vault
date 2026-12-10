@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import test from "node:test";
 
 import { classifyOpen, EXECUTABLE_EXTENSIONS } from "../src/open-target.js";
@@ -78,6 +79,86 @@ test("either separator splits the path, and a trailing one is ignored", () => {
   );
   // A dot in a folder name is not the file's extension.
   assert.deepEqual(classifyOpen({ kind: "file", value: "C:\\tools.exe\\readme" }), ALLOWED);
+});
+
+test("dot segments are resolved before the last segment is taken, as the desktop's path.resolve does", () => {
+  for (const [value, name, ext] of [
+    ["C:\\a\\evil.exe\\.", "evil.exe", ".exe"],
+    ["C:\\a\\evil.exe\\sub\\..", "evil.exe", ".exe"],
+    ["C:/a/evil.exe/./", "evil.exe", ".exe"],
+    ["C:\\a\\evil.exe\\.\\.", "evil.exe", ".exe"],
+    ["C:\\a\\run.bat\\x\\..\\", "run.bat", ".bat"],
+  ]) {
+    assert.deepEqual(
+      classifyOpen({ kind: "file", value }),
+      refusal(`Refusing to open ${name} — a ${ext} file would run rather than open`),
+      value,
+    );
+  }
+  // And the other way: a `..` can take an executable name out of the path.
+  assert.deepEqual(classifyOpen({ kind: "folder", value: "C:\\a\\evil.exe\\.." }), ALLOWED);
+});
+
+test("an empty path is allowed, as is a relative one that climbs past its start", () => {
+  // Deliberate (see baseName): the desktop checks its launch folder's name here.
+  assert.deepEqual(classifyOpen({ kind: "file", value: "" }), ALLOWED);
+  assert.deepEqual(classifyOpen({ kind: "file", value: "evil.exe/.." }), ALLOWED);
+});
+
+/**
+ * The desktop's openTarget check, as apps/desktop/src/main/index.ts runs it on
+ * Windows: path.resolve, then extname, lower-cased, against the list.
+ */
+function desktopRefusal(value: string): string | null {
+  const resolved = path.win32.resolve(value);
+  const ext = path.win32.extname(resolved).toLowerCase();
+  return EXECUTABLE_EXTENSIONS.has(ext)
+    ? `Refusing to open ${path.win32.basename(resolved)} — a ${ext} file would run rather than open`
+    : null;
+}
+
+test("core refuses every path the desktop refuses, with the same message", () => {
+  // Absolute paths only: a relative one resolves against the test runner's
+  // working directory, which is not something a link target chooses.
+  const table = [
+    "C:\\a\\evil.exe",
+    "C:\\a\\evil.exe\\",
+    "C:\\a\\evil.exe\\.",
+    "C:\\a\\evil.exe\\sub\\..",
+    "C:/a/evil.exe/./",
+    "C:\\a\\evil.exe\\.\\.",
+    "C:\\a\\run.bat\\x\\..\\",
+    "C:\\a\\x\\..\\..\\b\\tool.ps1",
+    "C:\\a\\.\\script.JS",
+    "C:\\a\\\\double\\\\setup.msi",
+    "C:/a\\mixed/link.lnk",
+    "C:\\..\\..\\up.cmd",
+    "C:\\a\\evil.exe\\..",
+    "C:\\a\\notes.md",
+    "C:\\a\\.bat",
+    "C:\\a\\archive.tar.gz",
+    "C:\\a\\evil.exe.",
+    "C:\\a\\evil.exe ",
+    "\\\\server\\share\\run.vbs",
+    "\\\\server\\share\\dir\\..\\run.reg",
+    "\\\\server\\share\\report.pdf",
+    "/home/me/app.jar",
+    "/home/me/app.jar/../readme",
+    "/home/me/Projects/",
+  ];
+  const differences: string[] = [];
+  for (const value of table) {
+    const desktop = desktopRefusal(value);
+    const core = classifyOpen({ kind: "file", value });
+    if (desktop !== null) {
+      assert.deepEqual(core, refusal(desktop), `the desktop refuses ${value}`);
+    } else if (!core.allowed) {
+      differences.push(value);
+    }
+  }
+  // The only paths core refuses and the desktop does not are the approved
+  // trailing-dot and trailing-space cases.
+  assert.deepEqual(differences, ["C:\\a\\evil.exe.", "C:\\a\\evil.exe "]);
 });
 
 test("a dotfile has no extension, as path.extname reads it", () => {

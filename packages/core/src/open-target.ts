@@ -46,9 +46,9 @@ export type OpenDecision = { allowed: true } | { allowed: false; reason: string 
  * The refusal messages are the desktop's own, word for word, so a host that
  * switches to this function changes no text a person sees.
  *
- * The extension check reads the path as Windows does, on every platform: both
- * `/` and `\` separate segments, and trailing separators are ignored. It is
- * stricter than the desktop's `path.extname` check in one respect: trailing
+ * The extension check reads the path as `path.win32.resolve` does, on every
+ * platform: both `/` and `\` separate segments, and `.` and `..` segments are
+ * resolved before the last one is taken (see `baseName`). It is stricter than the desktop's `path.extname` check in one respect: trailing
  * dots and spaces are dropped before the extension is taken, because Windows
  * drops them when it opens the file — `evil.exe.` runs `evil.exe`, while
  * `extname` reports its extension as `"."`.
@@ -78,10 +78,32 @@ export function classifyOpen(target: OpenTarget): OpenDecision {
   return { allowed: true };
 }
 
-/** The last segment of a path, with either separator, ignoring trailing ones. */
+/**
+ * The last segment of the path once it is resolved — what the desktop's
+ * `path.basename(path.resolve(value))` names — without `node:path`, so this
+ * module stays a leaf.
+ *
+ * Both separators split segments. Empty and `.` segments are dropped and each
+ * `..` pops the one before it, the normalisation `path.win32.resolve` does.
+ * Taking the last segment as written instead would let `C:\a\evil.exe\.` or
+ * `C:\a\evil.exe\sub\..` through while the desktop refuses them both.
+ *
+ * Deliberately "" — and so allowed — when nothing is left: an empty value, or
+ * a relative path whose `..` climbs past its start. The desktop resolves those
+ * against its working directory and checks the launch folder's name instead,
+ * but a host never opens an empty path, and the working directory is not
+ * something a link target chooses. A `..` cannot climb out of a UNC share's
+ * root in Windows; here it can, which only ever names more of the path to
+ * check, never less.
+ */
 function baseName(value: string): string {
-  const trimmed = value.replace(/[\\/]+$/, "");
-  return trimmed.slice(Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\")) + 1);
+  const segments: string[] = [];
+  for (const segment of value.split(/[\\/]/)) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") segments.pop();
+    else segments.push(segment);
+  }
+  return segments[segments.length - 1] ?? "";
 }
 
 /**
