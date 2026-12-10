@@ -63,6 +63,7 @@ interface HostModule {
     createProject(input: { key: string; name: string }): Promise<unknown>;
     createItem(input: { project: string; summary: string }): Promise<{ key: string }>;
     snapshot(): Promise<{ items: { key: string; summary: string }[] }>;
+    prime(opts: { project: string; agent: string }): Promise<{ ready: { total: number; items: { key: string }[] } }>;
     stopWatching(): Promise<void>;
   };
 }
@@ -141,6 +142,9 @@ test("host.cjs exports VaultService, which opens a vault, writes an item and rea
     const item = await svc.createItem({ project: "ACME", summary: "Written through host.cjs" });
     const snap = await svc.snapshot();
     assert.ok(snap.items.some((i) => i.key === item.key && i.summary === "Written through host.cjs"));
+    // TV-74: the session-start view runs in the bundle too.
+    const start = await svc.prime({ project: "ACME", agent: "core-worker" });
+    assert.deepEqual(start.ready.items.map((i) => i.key), [item.key]);
   } finally {
     await svc.stopWatching();
   }
@@ -218,9 +222,18 @@ test("host.d.cts and rules.d.cts type a consumer with no todo-vault or zod on th
   // The IsAny lines do the same for core's types imported by name (TV-66).
   const { status, output } = typecheckConsumer(
     "consumer-host",
-    `import { VaultService, type VaultSnapshot, type Item, type Project } from "../dist-embed/host.cjs";
+    `import { VaultService, type VaultSnapshot, type Item, type Project, type SessionStart, type HeldItem } from "../dist-embed/host.cjs";
 import { boardColumns, classifyOpen, type Status } from "../dist-embed/rules.cjs";
-${IS_ANY}${notAnyChecks("Host", "../dist-embed/host.cjs", NAMED_CORE_TYPES)}${notAnyChecks("Rules", "../dist-embed/rules.cjs", NAMED_CORE_TYPES)}
+${IS_ANY}${notAnyChecks("Host", "../dist-embed/host.cjs", [...NAMED_CORE_TYPES, "SessionStart", "HeldItem"])}${notAnyChecks("Rules", "../dist-embed/rules.cjs", NAMED_CORE_TYPES)}
+export async function resumable(svc: VaultService): Promise<Item[]> {
+  const start: SessionStart = await svc.prime({ project: "TV", agent: "core-worker@x", readyLimit: 5 });
+  const mine: HeldItem[] = start.held.filter((h) => h.match === "exact");
+  // @ts-expect-error a held row's match is "exact" or "role"
+  const wrong: HeldItem["match"] = "maybe";
+  void wrong;
+  return mine.map((h) => h.item);
+}
+
 export function firstOpen(snap: VaultSnapshot): Item | undefined {
   const projects: Project[] = snap.projects;
   void projects;
@@ -334,7 +347,7 @@ const CORE_TYPES = [
 /** host.d.cts's types from host's source, which EMBED.md lists under host.cjs. */
 const HOST_SOURCE_TYPES = [
   "AgendaScope", "AgendaView", "AttachPathsResult", "LinkRow", "ProjectSummary", "RelatedItems", "VaultServiceOptions",
-  "VaultSnapshot",
+  "VaultSnapshot", "AgentMatch", "HeldItem", "ReviewRequest", "SessionStart", "SessionStartOptions",
 ];
 
 test("host.d.cts exports VaultService, host's types and core's data types, and no more", () => {

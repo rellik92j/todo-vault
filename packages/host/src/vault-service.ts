@@ -7,6 +7,7 @@ import { SCRATCH_DIR } from "todo-vault/constants";
 import {
   jiraMapPath,
   loadJiraMap,
+  sessionStart,
   syncedRootFor,
   Vault,
   writeJiraMap,
@@ -22,6 +23,8 @@ import {
   type RemoveScratchResult,
   type ScratchNote,
   type ScratchTrashEntry,
+  type SessionStart,
+  type SessionStartOptions,
   type Status,
   type TrashEntry,
   type TurnOnHistoryOptions,
@@ -358,6 +361,43 @@ export class VaultService extends EventEmitter {
    */
   getHistory(query: HistoryQuery): Promise<HistoryPage> {
     return this.requireVault().history(query);
+  }
+
+  /**
+   * What an agent session needs before it picks work, the same read the MCP
+   * server's `vault_prime` makes (TV-74): the items `agent` holds in
+   * `project`, each with its latest HANDOFF and the count of comments after
+   * it; the ready set; the items labelled `needs-user`; other projects' items
+   * asking this one for a review; and the friction-note count.
+   *
+   * It returns core's objects, not vault_prime's JSON. A tool reply is
+   * trimmed to spare an agent's context (role rows lose the handoff body,
+   * review requests lose the comment body), and a host in-process has no
+   * reason to lose that: every row carries the full `Item` and `Comment`.
+   * The rows, their order, `match`, handoffs and counts are the same.
+   *
+   * Queued, and reloaded inside its slot, unlike `listItems` and `getAgenda`.
+   * vault_prime reloads before it reads, so this does too: the answer is
+   * fresh as of the call even if an MCP server wrote a moment ago. Queuing
+   * keeps it out of the middle of a write batch, and `sessionStart` reads the
+   * scratch folder from the working tree, which a write may be rewriting. It
+   * writes nothing and emits no `changed` event.
+   *
+   * `readyLimit` defaults to 10, as vault_prime's does. Anything that is not
+   * a whole number of 1 or more is a RangeError; there is no upper cap, since
+   * a host may want the whole ready set. An unknown project rejects with
+   * core's error.
+   */
+  prime(opts: SessionStartOptions): Promise<SessionStart> {
+    const readyLimit = opts.readyLimit ?? 10;
+    if (!Number.isInteger(readyLimit) || readyLimit < 1) {
+      return Promise.reject(new RangeError(`readyLimit must be a whole number of 1 or more, not ${readyLimit}`));
+    }
+    return this.serialize(async () => {
+      const vault = this.requireVault();
+      await vault.load();
+      return sessionStart(vault, { ...opts, readyLimit });
+    });
   }
 
   // ----------------------------------------------------------- mutations
