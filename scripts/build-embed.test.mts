@@ -169,12 +169,13 @@ test("the notices name every bundled package with its license text", () => {
   assert.match(notices, /MIT License\n\nCopyright \(c\) 2026 rellik92j/);
 });
 
-test("a target below node22, or not written as node<major>, is refused", () => {
-  assert.equal(parseTarget("node22"), "node22");
+test("a target below node24, or not written as node<major>, is refused", () => {
   assert.equal(parseTarget("node24"), "node24");
-  assert.throws(() => parseTarget("node20"), /node22 or later/);
-  assert.throws(() => parseTarget("es2022"), /node22 or later/);
-  assert.throws(() => parseTarget("node24.1"), /node22 or later/);
+  assert.equal(parseTarget("node26"), "node26");
+  assert.throws(() => parseTarget("node22"), /node24 or later/);
+  assert.throws(() => parseTarget("node20"), /node24 or later/);
+  assert.throws(() => parseTarget("es2022"), /node24 or later/);
+  assert.throws(() => parseTarget("node24.1"), /node24 or later/);
 });
 
 // ------------------------------------------------------------- the MCP server

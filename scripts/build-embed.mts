@@ -10,7 +10,7 @@
  *
  * Run it as `npm run build:embed` from the root, which builds core first:
  * host.cjs reaches core through the `todo-vault` package, whose exports point
- * at packages/core/dist. `-- --target node22` overrides the default target.
+ * at packages/core/dist. `-- --target node26` overrides the default target.
  *
  * Settings, and why:
  * - Unminified, so a stack trace in a SessionsAI bug report is readable. The
@@ -38,7 +38,7 @@ import { isMain, REPO_ROOT } from "./shared.mjs";
 export const DEFAULT_TARGET = "node24";
 
 /** The lowest Node major a target may name: core's `engines` floor. */
-export const MIN_NODE_MAJOR = 22;
+export const MIN_NODE_MAJOR = 24;
 
 /** Bumped only when the contract in EMBED.md changes incompatibly. */
 export const MANIFEST_VERSION = 1;
@@ -91,7 +91,7 @@ export interface EmbedResult {
   packages: BundledPackage[];
 }
 
-/** Returns the target if it names Node 22 or later, as `node<major>`; throws otherwise. */
+/** Returns the target if it names Node 24 or later, as `node<major>`; throws otherwise. */
 export function parseTarget(target: string): string {
   const match = /^node(\d+)$/.exec(target);
   if (!match || Number(match[1]) < MIN_NODE_MAJOR) {

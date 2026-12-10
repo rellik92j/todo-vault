@@ -15,7 +15,7 @@ safe. Renames, removals and changes of type are not (see
 ```bash
 npm ci
 npm run build:embed                     # default target node24
-npm run build:embed -- --target node22  # any node<major>, 22 or later
+npm run build:embed -- --target node26  # any node<major>, 24 or later
 ```
 
 `build:embed` builds core first, then runs `scripts/build-embed.mts`, which
@@ -116,8 +116,8 @@ Pretty-printed UTF-8 JSON describing the build.
 ## Node floor
 
 The default target is `node24`, SessionsAI's floor (VS Code ^1.123.0, Electron
-42, Node 24). Any `node22` or later is accepted, since core's `engines` is
-`>=22`. The test suite runs the bundles on Node 22 and 24 in CI.
+42, Node 24). Any `node24` or later is accepted, since core's `engines` is
+`>=24`. The test suite runs the bundles on Node 24 and 26 in CI.
 
 ## Compatibility
 
