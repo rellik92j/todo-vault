@@ -18,6 +18,7 @@ import {
   type Item,
 } from "./schema.js";
 import { formatZodError, isTickedFor, todayIso } from "./util.js";
+import { anyInteger, nonnegativeNumber } from "./zod3-numbers.js";
 import { VERSION } from "./version.js";
 import path from "node:path";
 
@@ -256,10 +257,11 @@ function guard<A extends unknown[], R>(
  *
  * Only the `unrecognized_keys` issue is rewritten; every other issue (a missing
  * or ill-typed known argument) keeps zod's default text, so those errors read
- * exactly as they did before tools became strict.
+ * exactly as they did before tools became strict. Returning undefined is how a
+ * zod 4 error map hands an issue on to zod's own message.
  */
-const unknownArgumentError: z.ZodErrorMap = (issue, ctx) => {
-  if (issue.code !== z.ZodIssueCode.unrecognized_keys) return { message: ctx.defaultError };
+const unknownArgumentError = (issue: z.core.$ZodRawIssue) => {
+  if (issue.code !== "unrecognized_keys") return undefined;
   const names = issue.keys.map((k) => JSON.stringify(k)).join(", ");
   const noun = issue.keys.length === 1 ? "argument" : "arguments";
   const pronoun = issue.keys.length === 1 ? "it" : "them";
@@ -292,7 +294,7 @@ const unknownArgumentError: z.ZodErrorMap = (issue, ctx) => {
  * so a tool registered without this fails CI.
  */
 function strictArgs<S extends z.ZodRawShape>(shape: S) {
-  return z.object(shape, { errorMap: unknownArgumentError }).strict();
+  return z.strictObject(shape, { error: unknownArgumentError });
 }
 
 /**
@@ -366,7 +368,7 @@ Don't use when: you want today's or this week's priorities — vault_get_agenda 
       linkMatch: z.enum(["substring", "exact"]).optional(),
       sort: z.enum(["work", "rank"]).default("work"),
       limit: z.number().int().min(1).max(500).default(100),
-      offset: z.number().int().min(0).default(0),
+      offset: anyInteger().min(0).default(0),
     }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -451,7 +453,7 @@ Don't use when: you want everything open, including what is blocked or taken —
       label: z.string().optional(),
       type: z.enum(ITEM_TYPES).optional(),
       limit: z.number().int().min(1).max(500).default(100),
-      offset: z.number().int().min(0).default(0),
+      offset: anyInteger().min(0).default(0),
     }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -705,7 +707,7 @@ const CREATE_ITEM_ARGS = {
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   cadence: z.enum(CADENCES).optional(),
-  estimate: z.number().nonnegative().optional(),
+  estimate: nonnegativeNumber().optional(),
   dependsOn: z.array(itemKey).optional(),
 };
 
@@ -791,7 +793,7 @@ Setting status to 'in_progress' also sets startDate to today when the item has n
       startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
       dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
       cadence: z.enum(CADENCES).optional(),
-      estimate: z.number().nonnegative().nullable().optional(),
+      estimate: nonnegativeNumber().nullable().optional(),
       dependsOn: z.array(itemKey).optional(),
       addDependsOn: z.array(itemKey).optional(),
       // Any text, not itemKey: a malformed entry a hand edit left on the item

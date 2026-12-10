@@ -557,7 +557,9 @@ test("a link passed to createItem is still checked strictly", async () => {
       summary: "x",
       links: [{ type: "url", target: "https://example.com", pinned: true }],
     }),
-    /Unrecognized key\(s\) in object: 'pinned'/,
+    // The field and where it sits, not zod's sentence around them, which
+    // changed between zod 3 and zod 4 (TV-70).
+    (err: Error) => /"unrecognized_keys"/.test(err.message) && /"pinned"/.test(err.message) && /"links",\s*0/.test(err.message),
   );
 });
 

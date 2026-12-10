@@ -35,10 +35,11 @@ export interface IssueState {
   editable: Record<string, JiraFieldMeta>;
 }
 
-const IssueResponse = z.object({ id: z.string(), key: z.string(), fields: z.record(z.unknown()) });
+const IssueResponse = z.object({ id: z.string(), key: z.string(), fields: z.record(z.string(), z.unknown()) });
 
 const EditMetaResponse = z.object({
   fields: z.record(
+    z.string(),
     z
       .object({
         name: z.string(),

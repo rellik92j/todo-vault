@@ -16,13 +16,16 @@
  * - the folder matches its manifest (embed-release.mts's readEmbedFolder);
  * - host.cjs opens a new temporary vault, writes a project and an item, and
  *   reads them back in a snapshot;
+ * - host.cjs loads, in a second vault, an item file with numbers zod 3 took
+ *   and zod 4 alone would refuse (rank and bytes above 2^53, estimate .inf),
+ *   and a save keeps them as written (TV-70);
  * - rules.cjs loads and its rules answer;
  * - mcp-server.cjs, under this Node with VAULT_GIT=1 on that vault, answers
  *   `initialize` with the manifest's version, lists every tool the source
  *   registers, and lists the item from a `vault_ready` call.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -70,6 +73,56 @@ async function smokeHost(dir: string, vaultDir: string): Promise<string> {
   } finally {
     await svc.stopWatching();
   }
+}
+
+/**
+ * An item file carrying numbers zod 4 would refuse but zod 3 took: a rank and
+ * attachment bytes above 2^53 and `estimate: .inf` (TV-70). host.cjs must load
+ * it, with the values intact, and a save through it must keep them as written.
+ */
+async function smokeHostOldNumbers(dir: string, vaultDir: string): Promise<void> {
+  const host = createRequire(dir + path.sep)(path.join(dir, "host.cjs")) as {
+    VaultService: new () => Omit<VaultServiceLike, "snapshot"> & {
+      snapshot(): Promise<{ items: { key: string; rank?: number; estimate?: number; attachments: { bytes?: number }[] }[] }>;
+      updateItem(key: string, patch: { summary: string }): Promise<unknown>;
+    };
+  };
+  const first = new host.VaultService();
+  let key: string;
+  try {
+    await first.init(vaultDir);
+    await first.createProject({ key: "NUMS", name: "Numbers" });
+    key = (await first.createItem({ project: "NUMS", summary: "Numbers zod 3 took" })).key;
+  } finally {
+    await first.stopWatching();
+  }
+  const file = readdirSync(vaultDir, { recursive: true, encoding: "utf8" })
+    .map((rel) => path.join(vaultDir, rel))
+    .find((p) => p.endsWith(".md") && /^key: NUMS-1$/m.test(readFileSync(p, "utf8")));
+  check(file, "host.cjs wrote NUMS-1 but no file has it");
+  const edited = readFileSync(file, "utf8")
+    .replace(/^priority: medium$/m, "priority: medium\nestimate: .inf")
+    .replace(/^sync:$/m, "rank: 10000000000000000\nattachments:\n  - path: attachments/a.bin\n    bytes: 18014398509481984\nsync:");
+  writeFileSync(file, edited);
+
+  const second = new host.VaultService();
+  try {
+    await second.init(vaultDir);
+    const item = (await second.snapshot()).items.find((i) => i.key === key);
+    check(item, `host.cjs did not load ${key} with a rank of 1e16, bytes above 2^53 and estimate .inf`);
+    check(
+      item.rank === 1e16 && item.estimate === Infinity && item.attachments[0]?.bytes === 18014398509481984,
+      `host.cjs loaded ${key} with the wrong numbers: ${JSON.stringify(item)}`,
+    );
+    await second.updateItem(key, { summary: "Saved through host.cjs" });
+    const saved = readFileSync(file, "utf8");
+    for (const line of ["estimate: .inf", "rank: 10000000000000000", "    bytes: 18014398509481984"]) {
+      check(saved.split(/\r?\n/).includes(line), `a save through host.cjs lost "${line}"`);
+    }
+  } finally {
+    await second.stopWatching();
+  }
+  console.log(`  host.cjs: loaded and saved ${key} with rank 1e16, bytes above 2^53 and estimate .inf`);
 }
 
 function smokeRules(dir: string): void {
@@ -180,6 +233,9 @@ export async function smokeEmbed(dir: string): Promise<void> {
     const vaultDir = path.join(scratch, "vault");
     mkdirSync(vaultDir);
     const itemKey = await smokeHost(copy, vaultDir);
+    const numbersVault = path.join(scratch, "numbers-vault");
+    mkdirSync(numbersVault);
+    await smokeHostOldNumbers(copy, numbersVault);
     smokeRules(copy);
     await smokeServer(copy, vaultDir, manifest.version, itemKey);
   } finally {

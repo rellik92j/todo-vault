@@ -145,6 +145,10 @@ written in, are inlined, so a consumer needs neither the `todo-vault` nor the
 `zod` package. The only import left is `node:events` in `host.d.cts`, for
 `VaultService`'s base class, which `@types/node` provides. `rules.d.cts`
 imports nothing, so a webview's TypeScript can check it without Node types.
+The inlined zod types, and the zod bundled into the `.cjs` files, are zod 4
+(since TV-70; zod 3 before). A consumer that writes its own zod schemas
+against these types, or passes them to a zod-aware library, should use zod 4
+too; one that only reads `Item` and the other plain data types is unaffected.
 
 Each file exports exactly what its `.cjs` exports at runtime, plus types:
 

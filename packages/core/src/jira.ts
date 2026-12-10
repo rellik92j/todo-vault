@@ -39,7 +39,7 @@ export const JiraMapSchema = z
       subtask: z.string().default("Subtask"),
     }),
     priorities: z
-      .record(z.string())
+      .record(z.string(), z.string())
       .default({
         highest: "Highest",
         high: "High",
@@ -77,7 +77,7 @@ export const JiraMapSchema = z
      * Keys are matched case-insensitively, as `listItems` matches people.
      */
     people: z
-      .record(z.object({ accountId: z.string().min(1), displayName: z.string().optional() }).strict())
+      .record(z.string(), z.object({ accountId: z.string().min(1), displayName: z.string().optional() }).strict())
       .default({}),
     /**
      * Jira fields with no vault equivalent, keyed by field id. `value` is stored
@@ -87,20 +87,23 @@ export const JiraMapSchema = z
      */
     extraFields: z
       .record(
+        z.string(),
         z
           .object({
             name: z.string().optional(),
             mode: z.enum(["always", "ask"]).default("always"),
-            value: z.unknown(),
+            // .optional() is not redundant: zod 4 requires an unknown() key
+            // to be present, where zod 3 let an `ask` field leave it out.
+            value: z.unknown().optional(),
             issueTypes: z.array(z.string()).optional(),
           })
           .strict(),
       )
       .default({}),
     /** The older form of `extraFields`: always sent, no names. Still read. */
-    defaults: z.record(z.unknown()).default({}),
+    defaults: z.record(z.string(), z.unknown()).default({}),
     /** Local statuses to Jira transition names, applied after creation. */
-    statusTransitions: z.record(z.string()).default({}),
+    statusTransitions: z.record(z.string(), z.string()).default({}),
   })
   .strict()
   .superRefine((map, ctx) => {
