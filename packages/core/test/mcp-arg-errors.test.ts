@@ -8,6 +8,7 @@
  * message is this server's own, so that one is held to the letter.
  */
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -63,6 +64,96 @@ test("offset above 2^53 returns an empty page, as it did before zod 4, and is pu
     const offset = (tools.find((tool) => tool.name === name)!.inputSchema.properties as Record<string, unknown>).offset;
     assert.deepEqual(offset, { default: 0, type: "integer", minimum: 0 }, name);
   }
+});
+
+/**
+ * Starts the server and talks raw JSON-RPC lines to it, for arguments the
+ * SDK Client cannot send: its JSON.stringify writes Infinity as null.
+ */
+async function rawServer(t: test.TestContext, root: string) {
+  const tsx = createRequire(import.meta.url).resolve("tsx/cli");
+  const server = fileURLToPath(new URL("../src/mcp-server.ts", import.meta.url));
+  const child = spawn(process.execPath, [tsx, server], {
+    env: { ...process.env, VAULT_DIR: root },
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  t.after(() => child.kill());
+  const waiting = new Map<number, (message: unknown) => void>();
+  let buffer = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    buffer += chunk;
+    let newline: number;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (!line) continue;
+      const message = JSON.parse(line) as { id?: number };
+      if (typeof message.id === "number") waiting.get(message.id)?.(message);
+    }
+  });
+  let nextId = 1;
+  /** Sends `params` as written: a JSON text, so `1e400` reaches the server as such. */
+  const send = (method: string, params: string) => {
+    const id = nextId++;
+    const answer = new Promise<unknown>((resolve) => waiting.set(id, resolve));
+    child.stdin.write(`{"jsonrpc":"2.0","id":${id},"method":"${method}","params":${params}}\n`);
+    return answer;
+  };
+  await send(
+    "initialize",
+    JSON.stringify({ protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "raw", version: "0" } }),
+  );
+  child.stdin.write(`{"jsonrpc":"2.0","method":"notifications/initialized"}\n`);
+  return send;
+}
+
+test("estimate 1e400 (Infinity in JSON) is accepted by create and update, as it was before zod 4", async (t) => {
+  // JSON.parse("1e400") is Infinity. zod 3's z.number() took it and zod 4's
+  // refuses it, so the tools' estimate uses nonnegativeNumber() (TV-70 review).
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vault-mcp-arg-errors-"));
+  const setup = await Vault.init(root);
+  await setup.createProject({ key: "ACME", name: "Acme rollout" });
+  const existing = await setup.createItem({ project: "ACME", summary: "Original" });
+  const send = await rawServer(t, root);
+
+  type Reply = { result?: ToolResult };
+  const created = (await send(
+    "tools/call",
+    '{"name":"vault_create_item","arguments":{"project":"ACME","summary":"Unbounded","estimate":1e400}}',
+  )) as Reply;
+  assert.equal(created.result?.isError, undefined, created.result?.content[0]?.text);
+  const updated = (await send(
+    "tools/call",
+    `{"name":"vault_update_item","arguments":{"key":"${existing.key}","estimate":1e400}}`,
+  )) as Reply;
+  assert.equal(updated.result?.isError, undefined, updated.result?.content[0]?.text);
+
+  const vault = await Vault.open(root);
+  const estimates = vault
+    .listItems({ project: "ACME" })
+    .items.map((item) => [item.summary, item.estimate]);
+  assert.deepEqual(estimates.sort(), [
+    ["Original", Infinity],
+    ["Unbounded", Infinity],
+  ]);
+
+  // A negative is still refused, and named.
+  const negative = (await send(
+    "tools/call",
+    `{"name":"vault_update_item","arguments":{"key":"${existing.key}","estimate":-1}}`,
+  )) as Reply;
+  assert.equal(negative.result?.isError, true);
+  assert.match(negative.result?.content[0]?.text ?? "", / at estimate$/);
+});
+
+test("estimate is still published as a non-negative number", async (t) => {
+  const { client } = await setUp(t);
+  const { tools } = await client.listTools();
+  const estimate = (name: string) =>
+    (tools.find((tool) => tool.name === name)!.inputSchema.properties as Record<string, unknown>).estimate;
+  assert.deepEqual(estimate("vault_create_item"), { type: "number", minimum: 0 });
+  assert.deepEqual(estimate("vault_update_item"), { anyOf: [{ type: "number", minimum: 0 }, { type: "null" }] });
 });
 
 test("offset still refuses a fraction and a negative", async (t) => {

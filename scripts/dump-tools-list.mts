@@ -97,11 +97,12 @@ export const NORMALIZATIONS = {
   "nullable-anyof": "type: [x, \"null\"] is rewritten as anyOf: [{type: x, ...}, {type: \"null\"}]",
   /**
    * zod 4 annotates formats (date-time, email, ...) with both `format` and the
-   * `pattern` it checks. Hidden only where the before side has no `format` or
-   * `pattern` key at that place at all; an existing pattern that changes is
-   * still printed.
+   * `pattern` it checks. Hidden: a `format` the before side lacks at that
+   * place, and a `pattern` the before side lacks *only when it comes with such
+   * a new `format`*. A new `pattern` on a field with no new `format` is a
+   * real tightening and is printed, as is a changed `format` or `pattern`.
    */
-  "added-format-pattern": "a format or pattern key present only in the after dump is ignored",
+  "added-format-pattern": "a format present only in the after dump, and the pattern written beside it, are ignored",
 } as const;
 
 export type RuleName = keyof typeof NORMALIZATIONS;
@@ -149,8 +150,9 @@ export function diffJson(a: Json | undefined, b: Json | undefined, at: string, c
   if (JSON.stringify(a) === JSON.stringify(b)) return [];
   if (isObject(a) && isObject(b)) {
     const lines: string[] = [];
+    const formatAdded = !("format" in a) && typeof b.format === "string";
     for (const key of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) {
-      if (!(key in a) && (key === "format" || key === "pattern") && !("format" in a) && !("pattern" in a)) {
+      if (formatAdded && !(key in a) && (key === "format" || key === "pattern")) {
         counts.set("added-format-pattern", (counts.get("added-format-pattern") ?? 0) + 1);
         continue;
       }

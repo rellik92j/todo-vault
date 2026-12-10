@@ -18,7 +18,7 @@ import {
   type Item,
 } from "./schema.js";
 import { formatZodError, isTickedFor, todayIso } from "./util.js";
-import { anyInteger } from "./zod3-numbers.js";
+import { anyInteger, nonnegativeNumber } from "./zod3-numbers.js";
 import { VERSION } from "./version.js";
 import path from "node:path";
 
@@ -707,7 +707,7 @@ const CREATE_ITEM_ARGS = {
   startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   cadence: z.enum(CADENCES).optional(),
-  estimate: z.number().nonnegative().optional(),
+  estimate: nonnegativeNumber().optional(),
   dependsOn: z.array(itemKey).optional(),
 };
 
@@ -793,7 +793,7 @@ Setting status to 'in_progress' also sets startDate to today when the item has n
       startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
       dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
       cadence: z.enum(CADENCES).optional(),
-      estimate: z.number().nonnegative().nullable().optional(),
+      estimate: nonnegativeNumber().nullable().optional(),
       dependsOn: z.array(itemKey).optional(),
       addDependsOn: z.array(itemKey).optional(),
       // Any text, not itemKey: a malformed entry a hand edit left on the item
