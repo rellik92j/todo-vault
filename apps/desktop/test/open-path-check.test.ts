@@ -30,9 +30,12 @@ test("a UNC path whose .. stops at the share root is refused by its resolved for
   const value = "\\\\srv\\evil.exe\\..";
   // Windows cannot climb out of a share, so this resolves to the share itself.
   assert.equal(path.win32.resolve(value), "\\\\srv\\evil.exe\\");
-  // Core alone, reading the link as written, lets it through: the resolved
-  // check is what refuses it.
-  assert.deepEqual(classifyOpen({ kind: "file", value }), { allowed: true });
+  // Core's own Windows reading keeps the share root too (TV-65), so the link
+  // as written and its resolved form are both refused, with one message.
+  assert.deepEqual(classifyOpen({ kind: "file", value }), {
+    allowed: false,
+    reason: "Refusing to open evil.exe — a .exe file would run rather than open",
+  });
   assert.equal(
     openPathRefusal("file", value, path.win32.resolve),
     "Refusing to open evil.exe — a .exe file would run rather than open",
