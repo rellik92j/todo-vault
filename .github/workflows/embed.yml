@@ -1,0 +1,112 @@
+# The embed bundles SessionsAI vendors (EMBED.md): built and smoke-tested on
+# every PR and push to main, and attached to the GitHub release of a `v*` tag
+# when the user pushes one (TV-52, under TV-48).
+#
+# Its own workflow rather than more jobs in ci.yml, for two reasons. It is the
+# only workflow that runs on tags, and ci.yml's jobs have no business there.
+# And the tag job is the only thing in this repo that may write to GitHub, so
+# keeping it in a file whose default permission is read-only makes the one
+# grant of `contents: write` easy to see.
+#
+# What it never does: create or move a tag, bump a version, build the desktop
+# app or an installer, or touch the desktop shortcut. Tags and releases are the
+# user's. The tag job only adds files to the release of the tag that was pushed,
+# creating the release entry when there is none; `gh release create
+# --verify-tag` refuses rather than create a tag that is not already there.
+
+name: Embed
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    # The repo's tags are v<version>, e.g. v0.9.0. embed-release.mts refuses
+    # a tag that does not match the manifest's version.
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  embed:
+    # Same Node versions as ci.yml's check job. 24 is the only runtime
+    # SessionsAI loads the embed in (VS Code ^1.123.0); 26 is the next one.
+    # SA-426 showed that only running the bundle catches an API too new for
+    # the runtime, which is why this runs it rather than just building it.
+    name: embed build + smoke (Node ${{ matrix.node }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['24', '26']
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - run: npm ci
+
+      # Builds core first, then the bundles into dist-embed/, targeting node24
+      # on both legs: what differs between them is the Node that runs it.
+      - run: npm run build:embed
+
+      # Runs the folder that would be shipped, copied away from node_modules:
+      # host.cjs opens a temporary vault, and mcp-server.cjs answers
+      # initialize, tools/list and vault_ready on it with VAULT_GIT=1.
+      - run: npx tsx scripts/smoke-embed.mts dist-embed
+
+      # The tag job's upload, in dry-run: the same checks (folder matches its
+      # manifest, tag is v<version>, built from this commit, clean tree) and
+      # the gh commands a tag push would run, printed rather than run. The
+      # read-only token is enough to ask whether the release exists.
+      - name: Show what a tag push would attach to its release
+        if: matrix.node == '24'
+        run: npx tsx scripts/embed-release.mts --dir dist-embed --expect-sha ${{ github.sha }} --dry-run
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      # The Node 24 leg's folder is the one the tag job uploads, so the bytes
+      # attached to a release are bytes that passed the smoke test above.
+      - if: matrix.node == '24'
+        uses: actions/upload-artifact@v7
+        with:
+          name: embed
+          path: dist-embed/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: attach embed to release
+    # Tag pushes only. needs: embed means both Node legs passed first.
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: embed
+    runs-on: windows-latest
+    # The only write grant in the repo's workflows: enough to create a release
+    # entry for an existing tag and upload files to it.
+    permissions:
+      contents: write
+    steps:
+      # The checkout and install are for the script and tsx, not a rebuild.
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - run: npm ci
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: embed
+          path: dist-embed
+
+      - name: Attach the embed files to the tag's release
+        run: npx tsx scripts/embed-release.mts --dir dist-embed --tag "$env:TAG" --expect-sha "$env:SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
