@@ -134,7 +134,7 @@ TypeScript declarations for `host.cjs` and `rules.cjs`. They are `.d.cts`, not
 never be read. So with the files side by side,
 
 ```ts
-import { VaultService, type VaultSnapshot } from "./host.cjs";
+import { VaultService, type Item, type VaultSnapshot } from "./host.cjs";
 import { boardColumns, classifyOpen, type Status } from "./rules.cjs";
 ```
 
@@ -146,18 +146,40 @@ written in, are inlined, so a consumer needs neither the `todo-vault` nor the
 `VaultService`'s base class, which `@types/node` provides. `rules.d.cts`
 imports nothing, so a webview's TypeScript can check it without Node types.
 
-Each file exports exactly what its `.cjs` exports at runtime, plus the types
-the same source exports: for `host.d.cts`, the types listed under `host.cjs`;
-for `rules.d.cts`, the leaf modules' types (`Status`, `Priority`, `ItemType`,
-`Cadence`, `AgendaScope`, `BacklogRow`, `BoardLane`, `RowGroup`, `LinkRow`,
-`RelabelLinkArgs`, `ItemFormValues`, `ItemFormSeed`, `OpenTarget`,
-`OpenDecision`). Core's other types, such as `Item` and `Project`, are declared
-in the files but not exported, so they are not part of this contract. Reach
-them through what is exported, e.g. `VaultSnapshot["items"][number]`.
+Each file exports exactly what its `.cjs` exports at runtime, plus types:
+
+- the types the same source exports: for `host.d.cts`, the types listed under
+  `host.cjs`; for `rules.d.cts`, the leaf modules' types (`Status`,
+  `Priority`, `ItemType`, `Cadence`, `LinkType`, `SyncState`, `AgendaScope`,
+  `BacklogRow`, `BoardLane`, `RowGroup`, `LinkRow`, `RelabelLinkArgs`,
+  `ItemFormValues`, `ItemFormSeed`, `OpenTarget`, `OpenDecision`);
+- in both files, core's plain data types, by name (TV-66):
+
+  | Type | What it is |
+  |---|---|
+  | `Item` | An item: its frontmatter plus `description`, the markdown body |
+  | `Project` | A project, likewise |
+  | `Comment` | One entry of `Item["comments"]` |
+  | `Link` | One entry of `Item["links"]` |
+  | `Attachment` | One entry of `Item["attachments"]` |
+  | `ScratchNote` | A scratch pad note: `id`, `created`, `text` |
+  | `Status`, `ItemType`, `Priority`, `Cadence` | The item enums' unions |
+  | `LinkType` | `Link["type"]` |
+  | `SyncState` | `Item["sync"]["state"]` |
+
+  These are types only: neither `.cjs` gained a runtime export, which is why
+  `manifestVersion` stayed 1. Each is the field list this build knows, with
+  no index signature for the unknown fields a vault file may carry.
+
+Core's other types are declared in the files but not exported, so they are
+not part of this contract. Reach them through what is exported, e.g.
+`Item["sync"]`.
 
 The files are built by `dts-bundle-generator` from `packages/host/src` and
-core's built declarations. The test type-checks a consumer that imports both
-from a folder with no `node_modules` above it, with `skipLibCheck` off.
+core's built declarations. The test pins both export lists, reading each file
+with the TypeScript compiler, and type-checks a consumer that imports both
+from a folder with no `node_modules` above it, with `skipLibCheck` off. The
+consumer fails if `Item`, `Project` or `Status` from either file is `any`.
 
 ### `THIRD-PARTY-NOTICES.txt`
 

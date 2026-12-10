@@ -1,7 +1,5 @@
-import type { Item, ItemFilter } from "./schema.js";
+import type { Comment, Item, ItemFilter } from "./schema.js";
 import type { Vault } from "./vault.js";
-
-type Comment = Item["comments"][number];
 
 /**
  * What an agent needs at the start of a session, collected in one read (TV-6).

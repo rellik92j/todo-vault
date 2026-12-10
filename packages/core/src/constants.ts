@@ -50,6 +50,8 @@ export type ItemType = (typeof ITEM_TYPES)[number];
 export type Status = (typeof STATUSES)[number];
 export type Priority = (typeof PRIORITIES)[number];
 export type Cadence = (typeof CADENCES)[number];
+export type LinkType = (typeof LINK_TYPES)[number];
+export type SyncState = (typeof SYNC_STATES)[number];
 export type AgendaScope = (typeof AGENDA_SCOPES)[number];
 
 /**

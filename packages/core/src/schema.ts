@@ -283,6 +283,15 @@ export type ItemFrontmatter = z.infer<typeof ItemFrontmatterShape>;
 /** An item is its frontmatter plus the markdown body, which is the description. */
 export type Item = ItemFrontmatter & { description: string };
 
+/**
+ * One entry of an item's `links`, `attachments` or `comments`, by name, so a
+ * consumer need not spell `Item["links"][number]`. The known field lists, as
+ * for `ItemFrontmatter`: no index signature for the fields passthrough keeps.
+ */
+export type Link = z.infer<typeof LinkShape>;
+export type Attachment = z.infer<typeof AttachmentShape>;
+export type Comment = z.infer<typeof CommentShape>;
+
 /** The fields this build knows a project to have. Split out for the same reason as items. */
 const ProjectShape = z
   .object({
