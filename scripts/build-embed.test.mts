@@ -1,0 +1,261 @@
+/**
+ * The embed build produces exactly the files EMBED.md promises, and each one
+ * works on its own from a folder with no node_modules or package.json above
+ * it: the server over stdio under plain node, host.cjs and rules.cjs under
+ * require. This is TV-51's "Done when", and the contract SessionsAI's sync
+ * (SA-429) and server injection (SA-430) read.
+ *
+ * Needs packages/core/dist, as CI's check job and `npm run build:embed` both
+ * build it first.
+ */
+import assert from "node:assert/strict";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { createRequire, isBuiltin } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { after, before, test } from "node:test";
+
+import {
+  buildEmbed,
+  DEFAULT_TARGET,
+  EMBED_FILES,
+  MANIFEST_NAME,
+  NOTICES_NAME,
+  parseTarget,
+  type EmbedResult,
+} from "./build-embed.mjs";
+import { REPO_ROOT } from "./shared.mjs";
+
+/**
+ * rules.cjs's runtime exports, pinned. A leaf module gaining or losing an
+ * export fails here, and EMBED.md's list has to change with this one.
+ */
+const RULES_EXPORTS = [
+  // todo-vault/ordering
+  "BOARD_ORDER", "backlogOrder", "visibleBoardStatuses", "boardLanes", "boardColumns", "compareByManualRank", "groupIntoBands",
+  // todo-vault/item-form
+  "legalParents", "CHILD_TYPES", "STICKY_FIELDS", "initialValues", "validParent", "reseed", "toInput", "canCreate",
+  // todo-vault/link-rows
+  "removeLinkArgs", "relabelLinkArgs", "labelChanged",
+  // todo-vault/open-target
+  "ALLOWED_EXTERNAL_SCHEMES", "EXECUTABLE_EXTENSIONS", "classifyOpen",
+  // todo-vault/constants
+  "isClosed", "DONE_STATUSES", "ITEM_TYPES", "STATUSES", "PRIORITIES", "CADENCES", "LINK_TYPES", "SYNC_STATES",
+  "AGENDA_SCOPES", "UMBRELLA_LABEL", "TRANSITIONS", "PROJECT_KEY_RE", "ITEM_KEY_RE", "FRONTMATTER_ORDER",
+  "SCRATCH_DIR", "SCRATCH_ID_RE", "SCRATCH_FRONTMATTER_ORDER", "PROJECT_FRONTMATTER_ORDER",
+];
+
+const coreVersion = (
+  JSON.parse(readFileSync(path.join(REPO_ROOT, "packages", "core", "package.json"), "utf8")) as { version: string }
+).version;
+
+interface HostModule {
+  VaultService: new () => {
+    init(root: string): Promise<unknown>;
+    createProject(input: { key: string; name: string }): Promise<unknown>;
+    createItem(input: { project: string; summary: string }): Promise<{ key: string }>;
+    snapshot(): Promise<{ items: { key: string; summary: string }[] }>;
+    stopWatching(): Promise<void>;
+  };
+}
+
+let outDir: string;
+let vaultDir: string;
+let result: EmbedResult;
+const children: ChildProcess[] = [];
+
+before(async () => {
+  // os.tmpdir(), not under the repo, so no node_modules or package.json is
+  // above the bundles for a stray require to find.
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "tv-embed-"));
+  outDir = path.join(scratch, "dist-embed");
+  vaultDir = mkdtempSync(path.join(os.tmpdir(), "tv-embed-vault-"));
+  result = await buildEmbed({ outDir });
+});
+
+after(async () => {
+  // A server still running holds its files open, and on Windows an open
+  // handle makes the rmSync below fail, so wait for each one to be gone.
+  await Promise.all(
+    children.map((child) =>
+      child.exitCode !== null || child.signalCode !== null
+        ? undefined
+        : new Promise<void>((resolve) => {
+            child.once("exit", () => resolve());
+            child.kill();
+          }),
+    ),
+  );
+  rmSync(path.dirname(outDir), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  rmSync(vaultDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+});
+
+test("the output folder holds exactly the five contract files", () => {
+  assert.deepEqual(readdirSync(outDir).sort(), [...EMBED_FILES].sort());
+});
+
+test("the build reports no warnings and leaves nothing external but Node builtins", () => {
+  assert.deepEqual(result.warnings, []);
+  assert.deepEqual(result.externals.filter((p) => !isBuiltin(p)), []);
+});
+
+test("the manifest has the contract's fields, and its hashes match the files", () => {
+  const manifest = JSON.parse(readFileSync(path.join(outDir, MANIFEST_NAME), "utf8")) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(manifest), ["manifestVersion", "version", "sha", "dirty", "builtAt", "node", "files"]);
+  assert.equal(manifest.manifestVersion, 1);
+  assert.equal(manifest.version, coreVersion);
+  assert.ok(manifest.sha === null || /^[0-9a-f]{40}$/.test(manifest.sha as string), `sha: ${String(manifest.sha)}`);
+  assert.equal(typeof manifest.dirty, "boolean");
+  assert.equal(new Date(manifest.builtAt as string).toISOString(), manifest.builtAt);
+  assert.equal(manifest.node, DEFAULT_TARGET);
+
+  const files = manifest.files as { name: string; bytes: number; sha256: string }[];
+  assert.deepEqual(
+    files.map((f) => f.name),
+    EMBED_FILES.filter((f) => f !== MANIFEST_NAME).sort(),
+    "every file but the manifest, sorted by name",
+  );
+  for (const f of files) {
+    const bytes = readFileSync(path.join(outDir, f.name));
+    assert.deepEqual(Object.keys(f), ["name", "bytes", "sha256"]);
+    assert.equal(f.bytes, bytes.length, f.name);
+    assert.equal(f.sha256, createHash("sha256").update(bytes).digest("hex"), f.name);
+  }
+});
+
+test("host.cjs exports VaultService, which opens a vault, writes an item and reads a snapshot", async () => {
+  const host = createRequire(outDir + path.sep)(path.join(outDir, "host.cjs")) as HostModule;
+  assert.deepEqual(Object.keys(host), ["VaultService"]);
+  const svc = new host.VaultService();
+  try {
+    await svc.init(vaultDir);
+    await svc.createProject({ key: "ACME", name: "Acme" });
+    const item = await svc.createItem({ project: "ACME", summary: "Written through host.cjs" });
+    const snap = await svc.snapshot();
+    assert.ok(snap.items.some((i) => i.key === item.key && i.summary === "Written through host.cjs"));
+  } finally {
+    await svc.stopWatching();
+  }
+});
+
+test("rules.cjs exports exactly the pinned names, and they work", () => {
+  const rules = createRequire(outDir + path.sep)(path.join(outDir, "rules.cjs")) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(rules).sort(), [...RULES_EXPORTS].sort());
+  const isClosed = rules.isClosed as (s: string) => boolean;
+  assert.equal(isClosed("disregard"), true);
+  assert.equal(isClosed("in_progress"), false);
+  const classifyOpen = rules.classifyOpen as (t: { kind: string; value: string }) => { allowed: boolean };
+  assert.equal(classifyOpen({ kind: "external", value: "https://example.com" }).allowed, true);
+  assert.equal(classifyOpen({ kind: "file", value: "C:/x/evil.exe" }).allowed, false);
+});
+
+test("rules.cjs has no Node builtin in it, so a webview can bundle it", () => {
+  const text = readFileSync(path.join(outDir, "rules.cjs"), "utf8");
+  assert.doesNotMatch(text, /require\(/);
+});
+
+test("the notices name every bundled package with its license text", () => {
+  const notices = readFileSync(path.join(outDir, NOTICES_NAME), "utf8");
+  const names = result.packages.map((p) => p.name);
+  for (const expected of ["@modelcontextprotocol/sdk", "zod", "yaml", "chokidar"]) {
+    assert.ok(names.includes(expected), `${expected} is bundled`);
+  }
+  assert.ok(!names.includes("todo-vault"), "todo-vault is first-party, not a third-party entry");
+  for (const p of result.packages) {
+    assert.ok(notices.includes(`${p.name}@${p.version} (${p.license}), in ${p.bundles.join(", ")}`), p.name);
+  }
+  assert.match(notices, /MIT License\n\nCopyright \(c\) 2026 rellik92j/);
+});
+
+test("a target below node22, or not written as node<major>, is refused", () => {
+  assert.equal(parseTarget("node22"), "node22");
+  assert.equal(parseTarget("node24"), "node24");
+  assert.throws(() => parseTarget("node20"), /node22 or later/);
+  assert.throws(() => parseTarget("es2022"), /node22 or later/);
+  assert.throws(() => parseTarget("node24.1"), /node22 or later/);
+});
+
+// ------------------------------------------------------------- the MCP server
+
+type Message = { id?: number; result?: Record<string, unknown>; error?: unknown };
+
+/** The tool names the server's source registers, read from the source itself. */
+function registeredToolNames(): string[] {
+  const source = readFileSync(path.join(REPO_ROOT, "packages", "core", "src", "mcp-server.ts"), "utf8");
+  return [...source.matchAll(/server\.registerTool\(\s*"([a-z_]+)"/g)].map((m) => m[1]!).sort();
+}
+
+test("mcp-server.cjs runs under plain node with VAULT_GIT=1 and answers initialize, tools/list and vault_ready", async () => {
+  // host.cjs's test above made the vault; git it so VAULT_GIT=1 has a repo.
+  execFileSync("git", ["init", "-q"], { cwd: vaultDir });
+  execFileSync("git", ["config", "user.name", "embed-test"], { cwd: vaultDir });
+  execFileSync("git", ["config", "user.email", "embed-test@example.invalid"], { cwd: vaultDir });
+
+  const env = { ...process.env, VAULT_DIR: vaultDir, VAULT_GIT: "1" };
+  const child = spawn(process.execPath, [path.join(outDir, "mcp-server.cjs")], {
+    cwd: os.tmpdir(),
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  children.push(child);
+
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => (stderr += chunk));
+
+  const waiting = new Map<number, (m: Message) => void>();
+  let buffer = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    buffer += chunk;
+    let newline: number;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (!line) continue;
+      const message = JSON.parse(line) as Message;
+      if (message.id !== undefined) waiting.get(message.id)?.(message);
+    }
+  });
+  const exited = new Promise<never>((_, reject) =>
+    child.on("exit", (code) => reject(new Error(`server exited with ${code}; stderr: ${stderr}`))),
+  );
+  exited.catch(() => {});
+
+  let nextId = 1;
+  const send = (method: string, params: Record<string, unknown>): Promise<Message> => {
+    const id = nextId++;
+    const reply = new Promise<Message>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no ${method} reply within 20s; stderr: ${stderr}`)), 20_000);
+      waiting.set(id, (m) => {
+        clearTimeout(timer);
+        resolve(m);
+      });
+    });
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    return Promise.race([reply, exited]);
+  };
+
+  const init = await send("initialize", {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "embed-test", version: "0" },
+  });
+  assert.equal((init.result?.serverInfo as { version?: string } | undefined)?.version, coreVersion);
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+
+  const list = await send("tools/list", {});
+  const names = ((list.result?.tools ?? []) as { name: string }[]).map((t) => t.name).sort();
+  const expected = registeredToolNames();
+  assert.ok(expected.length > 30, `scraped ${expected.length} tool names from the source`);
+  assert.deepEqual(names, expected);
+
+  const ready = await send("tools/call", { name: "vault_ready", arguments: {} });
+  assert.equal(ready.error, undefined);
+  assert.notEqual(ready.result?.isError, true, JSON.stringify(ready.result));
+  const text = (ready.result?.content as { text: string }[])[0]!.text;
+  assert.ok(text.includes("ACME-1"), `vault_ready lists the item host.cjs wrote: ${text}`);
+  // after() kills the server and waits for it to exit.
+});
