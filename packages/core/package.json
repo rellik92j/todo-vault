@@ -42,7 +42,10 @@
     "dist"
   ],
   "scripts": {
+    "//prebuild": "Copies the version from this file into src/version.generated.ts, which is checked in so tsx, typecheck and the tests need no build on a fresh clone. The `version` hook does the same during `npm version`, and test/version.test.ts fails if the two drift. A literal rather than a runtime read of package.json is what lets the server bundle into CommonJS: see scripts/write-version.mjs.",
+    "prebuild": "node scripts/write-version.mjs",
     "build": "tsc && node scripts/write-build-info.mjs",
+    "version": "node scripts/write-version.mjs && git add src/version.generated.ts",
     "dev": "tsx src/cli.ts",
     "mcp": "tsx src/mcp-server.ts",
     "seed": "tsx scripts/seed-vault.ts",
@@ -58,6 +61,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "esbuild": "~0.28.0",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0"
   },
