@@ -348,6 +348,23 @@ Items whose `dependsOn` names an item are listed in that item's backlinks, and
   `dependents` on `vault_get_item`. An older desktop app shows neither the field
   nor the dependents.
 
+### Labels core reads
+
+Labels are free text, but `sessionStart` (behind `vault_prime`) gives three of
+them a meaning. None changes the file format; each is an ordinary entry in
+`labels` that every build reads, writes back and filters on.
+
+- `umbrella`: never ready (above).
+- `needs-user`: the `needsUser` part of `vault_prime`, for the item's own
+  project.
+- `review-by:<KEY>` (TV-42): asks project `<KEY>` to review an item in another
+  project, e.g. `review-by:TV` on an SA item. `vault_prime(project: KEY)` lists
+  every open item in any **other** project carrying it, in `reviewRequests`.
+  Matched trimmed and case-insensitively, so `review-by:tv` counts. An item in
+  `<KEY>` itself carrying `<KEY>`'s label is not listed, since it already
+  reaches that project through held, ready and needsUser. An older build shows
+  the label as a plain chip and its `vault_prime` has no `reviewRequests` key.
+
 ## Deletion
 
 `deleteItem` moves the file to `.trash/<key>-<timestamp>.md`, taking any

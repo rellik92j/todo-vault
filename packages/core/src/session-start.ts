@@ -31,10 +31,27 @@ export interface HeldItem {
   commentsAfterHandoff: number;
 }
 
+/**
+ * An open item in another project that asks the primed project to review it
+ * (TV-42), by carrying the label `review-by:<PROJECT>`.
+ */
+export interface ReviewRequest {
+  item: Item;
+  /**
+   * The item's latest comment, from any author, or null when it has none.
+   * When its author is the reviewer's cross-project signature
+   * (`orchestrator@TV`, say), the request has been answered and waits on the
+   * requester to clear the label.
+   */
+  lastComment: Comment | null;
+}
+
 export interface SessionStart {
   held: HeldItem[];
   ready: { total: number; items: Item[] };
   needsUser: Item[];
+  /** Open items in other projects labelled `review-by:<project>`, in work order. */
+  reviewRequests: ReviewRequest[];
   friction: { open: number; unreadable: number };
 }
 
@@ -51,6 +68,26 @@ export interface SessionStartOptions {
 export const NEEDS_USER_LABEL = "needs-user";
 
 const fold = (s: string) => s.trim().toLowerCase();
+
+/**
+ * The prefix of the label that asks another project to review an item
+ * (TV-42): `review-by:TV` on an SA item asks TV's orchestrator to look at it.
+ */
+export const REVIEW_LABEL_PREFIX = "review-by:";
+
+/** The label that asks `project` to review an item, e.g. `review-by:TV`. */
+export function reviewLabel(project: string): string {
+  return `${REVIEW_LABEL_PREFIX}${project}`;
+}
+
+/**
+ * Whether a label asks `project` for a review. Trimmed and case-insensitive on
+ * both sides, so `review-by:tv` and ` Review-By:TV ` count: labels are free
+ * text, and an agent will sooner or later lowercase one.
+ */
+export function isReviewLabelFor(label: string, project: string): boolean {
+  return fold(label) === fold(reviewLabel(project.trim()));
+}
 
 /**
  * Whether an item's assignee belongs to the caller, and how.
@@ -139,11 +176,18 @@ export async function sessionStart(vault: Vault, opts: SessionStartOptions): Pro
 
   const needsUser = allItems(vault, { project, label: NEEDS_USER_LABEL, open: true });
 
+  // Every project but this one: an item here carrying its own review label
+  // already reaches this project through held, ready and needsUser.
+  const reviewRequests: ReviewRequest[] = allItems(vault, { open: true })
+    .filter((item) => item.project !== project && item.labels.some((l) => isReviewLabelFor(l, project)))
+    .map((item) => ({ item, lastComment: item.comments.at(-1) ?? null }));
+
   const { notes, errors } = await vault.listScratch();
   return {
     held,
     ready: { total: ready.length, items: ready.slice(0, opts.readyLimit ?? 10) },
     needsUser,
+    reviewRequests,
     friction: { open: notes.filter((n) => isFrictionNote(n.text)).length, unreadable: errors.length },
   };
 }

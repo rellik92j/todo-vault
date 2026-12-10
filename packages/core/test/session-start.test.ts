@@ -14,7 +14,9 @@ import {
   agentMatches,
   isFrictionNote,
   isHandoff,
+  isReviewLabelFor,
   latestHandoff,
+  reviewLabel,
   sessionStart,
 } from "../src/session-start.js";
 
@@ -169,6 +171,48 @@ test("friction counts every friction: note on the shared pad", async () => {
   await vault.addScratch("an idea");
   const start = await sessionStart(vault, { project: "TV", agent: "a" });
   assert.deepEqual(start.friction, { open: 2, unreadable: 0 });
+});
+
+test("isReviewLabelFor matches review-by:<project> trimmed and in any case", () => {
+  assert.equal(reviewLabel("TV"), "review-by:TV");
+  assert.equal(isReviewLabelFor("review-by:TV", "TV"), true);
+  assert.equal(isReviewLabelFor("review-by:tv", "TV"), true);
+  assert.equal(isReviewLabelFor("  Review-By:TV ", "TV"), true);
+  assert.equal(isReviewLabelFor("review-by:TVX", "TV"), false);
+  assert.equal(isReviewLabelFor("review-by:SA", "TV"), false);
+  assert.equal(isReviewLabelFor("review-by: TV", "TV"), false);
+  assert.equal(isReviewLabelFor("needs-user", "TV"), false);
+});
+
+test("reviewRequests is open items in other projects labelled for this one", async () => {
+  const vault = await tmpVault();
+  await vault.createProject({ key: "XX", name: "Third" });
+  const asked = await vault.createItem({ project: "SA", summary: "Review my findings", labels: ["review-by:TV"] });
+  await vault.addComment(asked.key, "Please look", "orchestrator");
+  await vault.addComment(asked.key, "Reviewed: fine", "orchestrator@TV");
+  const lower = await vault.createItem({ project: "XX", summary: "Lowercased", labels: ["review-by:tv"], status: "blocked" });
+  // Wrong project, closed items, and an item in TV itself are all left out.
+  await vault.createItem({ project: "SA", summary: "Asks XX", labels: ["review-by:XX"] });
+  await vault.createItem({ project: "SA", summary: "Reviewed and done", labels: ["review-by:TV"], status: "done" });
+  await vault.createItem({ project: "SA", summary: "Dropped", labels: ["review-by:TV"], status: "disregard" });
+  await vault.createItem({ project: "TV", summary: "Own project", labels: ["review-by:TV"] });
+
+  const start = await sessionStart(vault, { project: "TV", agent: "core-worker@a" });
+  assert.deepEqual(start.reviewRequests.map((r) => r.item.key).sort(), [asked.key, lower.key].sort());
+  const answered = start.reviewRequests.find((r) => r.item.key === asked.key)!;
+  assert.equal(answered.lastComment?.author, "orchestrator@TV");
+  assert.equal(answered.lastComment?.body, "Reviewed: fine");
+  assert.equal(start.reviewRequests.find((r) => r.item.key === lower.key)!.lastComment, null);
+
+  // The same rows whoever primes: the server cannot tell roles apart.
+  const orch = await sessionStart(vault, { project: "TV", agent: "orchestrator" });
+  assert.deepEqual(orch.reviewRequests.map((r) => r.item.key).sort(), [asked.key, lower.key].sort());
+
+  // XX sees SA's request for it; SA, asked by nobody, sees an empty list.
+  const xx = await sessionStart(vault, { project: "XX", agent: "orchestrator" });
+  assert.deepEqual(xx.reviewRequests.map((r) => r.item.summary), ["Asks XX"]);
+  const sa = await sessionStart(vault, { project: "SA", agent: "orchestrator" });
+  assert.deepEqual(sa.reviewRequests, []);
 });
 
 test("an unknown project is refused", async () => {

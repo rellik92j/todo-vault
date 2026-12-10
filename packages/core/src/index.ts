@@ -30,8 +30,11 @@ export {
   latestHandoff,
   isFrictionNote,
   NEEDS_USER_LABEL,
+  REVIEW_LABEL_PREFIX,
+  reviewLabel,
+  isReviewLabelFor,
 } from "./session-start.js";
-export type { AgentMatch, HeldItem, SessionStart, SessionStartOptions } from "./session-start.js";
+export type { AgentMatch, HeldItem, ReviewRequest, SessionStart, SessionStartOptions } from "./session-start.js";
 export { parseGitLog, diffFrontmatter, diffArray, keyFromPath } from "./history.js";
 export type {
   EntryChange,
