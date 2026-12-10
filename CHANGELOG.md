@@ -9,6 +9,58 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Until 1.0.0
 the version is pre-1.0 semver: 1.0.0 is reserved for freezing the vault file
 format (`SCHEMA.md`) and the MCP tool names and shapes.
 
+## [0.11.0] - 2026-12-10
+
+A host can now get `vault_prime`'s session-start view from `VaultService`, and
+core validates with zod 4, which clears the last `npm audit` finding. Embedders
+should read the zod 4 entry: the bundles are about twice as large.
+
+### Added
+
+- **`VaultService.prime` for embedders.** `prime({ project, agent, category?,
+  readyLimit? })` in `host.cjs` returns what `vault_prime` gives an agent: the
+  items it holds with their latest HANDOFF and the comments since, the ready
+  set, items waiting on the user, review requests from other projects and the
+  friction count. The rows and their order are `vault_prime`'s, but each row
+  carries the whole `Item` and `Comment` rather than the tool's trimmed JSON.
+  `readyLimit` defaults to 10 and has no cap of 100. It reloads the vault and
+  writes nothing. `host.d.cts` adds the `prime` member and the types
+  `AgentMatch`, `HeldItem`, `ReviewRequest`, `SessionStart` and
+  `SessionStartOptions`. The change is additive: an embedder built against
+  v0.10.0's types still compiles. An embedder that may load an older
+  `host.cjs` should check `typeof service.prime === "function"` before
+  calling it. (#165)
+
+### Changed
+
+- **Core validates with zod 4.** zod 3.25.76 is replaced by zod 4.6.7, which
+  clears GHSA-mrhx-c7xc-m3w5 (memory exhaustion while validating oversized
+  collections). Every file that loaded before still loads and is written back
+  unchanged, and every MCP tool's schema in `tools/list` is the same apart from
+  layout. MCP argument errors use zod 4's wording, e.g.
+  `Invalid input: expected string, received undefined at key` where it was
+  `Required at key`. They still name the field, and the unknown-argument
+  message is unchanged. For embedders: the zod types inlined in `host.d.cts`
+  and `rules.d.cts` are now zod 4's, so a consumer that writes its own zod
+  schemas against them should use zod 4. The bundles grow, mostly from zod 4's
+  locale files: `host.cjs` from about 617 KB to 1.26 MB, `mcp-server.cjs` from
+  1.28 MB to 1.90 MB, `host.d.cts` from 144 KB to 315 KB and `rules.d.cts`
+  from 99 KB to 274 KB. `rules.cjs` stays about 12 KB. (#164)
+- **Security updates.** Electron 43.9.2 in the app, and MCP SDK 1.32.2 in the
+  MCP server and `mcp-server.cjs`, with the fixed versions of their
+  dependencies. `npm audit` reports no vulnerabilities. (#159)
+
+### Fixed
+
+- **Executable attachments no longer run.** Clicking an attachment with an
+  executable extension (`.exe`, `.bat`, `.ps1`, `.lnk` and the rest of the
+  file-link list) in the detail panel is refused with the same message a file
+  link gets. Revealing it in its folder still works. (#157)
+- **NTFS stream names are refused as executables.** `classifyOpen` (in core
+  and `rules.cjs`) read `evil.exe::$DATA`, `evil.exe:$DATA` and
+  `evil.exe:stream` as harmless, though opening them runs `evil.exe`. File
+  links, folder links and attachments now refuse them. (#161)
+
 ## [0.10.0] - 2026-12-10
 
 The first release that carries the embed bundles: the pieces of this repo that
