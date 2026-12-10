@@ -215,6 +215,18 @@ test("reviewRequests is open items in other projects labelled for this one", asy
   assert.deepEqual(sa.reviewRequests, []);
 });
 
+test("reviewRequests come back in work order, not key order", async () => {
+  const vault = await tmpVault();
+  // Created lowest-priority first, so key order is the reverse of work order.
+  const low = await vault.createItem({ project: "SA", summary: "Low, no date", priority: "low", labels: ["review-by:TV"] });
+  const high = await vault.createItem({ project: "SA", summary: "High, no date", priority: "high", labels: ["review-by:TV"] });
+  const dated = await vault.createItem({ project: "SA", summary: "Due soon", priority: "lowest", dueDate: "2026-12-31", labels: ["review-by:TV"] });
+
+  const start = await sessionStart(vault, { project: "TV", agent: "orchestrator" });
+  // Dated items first, then by priority, highest first. Deliberately unsorted.
+  assert.deepEqual(start.reviewRequests.map((r) => r.item.key), [dated.key, high.key, low.key]);
+});
+
 test("an unknown project is refused", async () => {
   const vault = await tmpVault();
   await assert.rejects(sessionStart(vault, { project: "NOPE", agent: "a" }), /No project with key NOPE/);
