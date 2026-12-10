@@ -1,0 +1,9 @@
+{
+  "//": "Typechecks the tests too, which the build config leaves out because they are not emitted.",
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "."
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}
