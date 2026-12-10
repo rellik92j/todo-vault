@@ -81,7 +81,19 @@ test("vault_prime returns held, ready, needsUser and friction in one read", asyn
   assert.deepEqual(await snapshot(root), before, "vault_prime writes nothing");
 
   const body = result.structuredContent;
-  assert.deepEqual(Object.keys(body).sort(), ["agent", "friction", "held", "needsUser", "project", "ready", "today"]);
+  assert.deepEqual(Object.keys(body).sort(), [
+    "agent",
+    "friction",
+    "held",
+    "needsUser",
+    "project",
+    "ready",
+    "reviewRequests",
+    "today",
+  ]);
+  // Present and empty, not absent, when nothing asks TV for a review.
+  assert.deepEqual(body.reviewRequests, []);
+  assert.match(result.content[0].text, /No review requests from other projects\./);
   assert.equal(body.project, "TV");
   assert.match(body.today, /^\d{4}-\d{2}-\d{2}$/);
 
@@ -134,4 +146,75 @@ test("vault_prime returns held, ready, needsUser and friction in one read", asyn
   const missing = (await client.callTool({ name: "vault_prime", arguments: { project: "NOPE", agent: "a" } })) as ToolResult;
   assert.equal(missing.isError, true);
   assert.match(missing.content[0].text, /No project with key NOPE/);
+});
+
+test("vault_prime lists other projects' review requests, with who last commented and no bodies", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vault-mcp-prime-review-"));
+  const setup = await Vault.init(root);
+  await setup.createProject({ key: "TV", name: "Todo vault" });
+  await setup.createProject({ key: "SA", name: "Sessions" });
+  const asked = await setup.createItem({
+    project: "SA",
+    summary: "Review my findings",
+    description: "A long description that must not come back.",
+    labels: ["review-by:TV"],
+    assignee: "orchestrator",
+    status: "in_review",
+  });
+  await setup.addComment(asked.key, "Please look at the parser findings", "orchestrator");
+  await setup.addComment(asked.key, "Reviewed: the secret verdict", "orchestrator@TV");
+  const unanswered = await setup.createItem({ project: "SA", summary: "Fresh ask", labels: ["review-by:tv"] });
+  // Its own project's label: TV already sees it through held/ready.
+  await setup.createItem({ project: "TV", summary: "Own", labels: ["review-by:TV"] });
+
+  const client = await connect(root);
+  t.after(() => client.close());
+
+  const result = (await client.callTool({
+    name: "vault_prime",
+    arguments: { project: "TV", agent: "core-worker@a" },
+  })) as ToolResult;
+  assert.equal(result.isError, undefined, result.content[0]?.text);
+  const rows = result.structuredContent.reviewRequests;
+  assert.deepEqual(
+    rows.map((r: { key: string }) => r.key).sort(),
+    [asked.key, unanswered.key].sort(),
+  );
+  const row = rows.find((r: { key: string }) => r.key === asked.key);
+  assert.equal(row.summary, "Review my findings");
+  assert.equal(row.status, "in_review");
+  assert.equal(row.assignee, "orchestrator");
+  assert.deepEqual(Object.keys(row.lastComment).sort(), ["at", "author"]);
+  assert.equal(row.lastComment.author, "orchestrator@TV");
+  assert.match(row.lastComment.at, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(row.description, undefined);
+  assert.equal(row.comments, undefined);
+  const fresh = rows.find((r: { key: string }) => r.key === unanswered.key);
+  assert.equal(fresh.assignee, null);
+  assert.equal(fresh.lastComment, null);
+  assert.doesNotMatch(result.content[0].text, /long description|secret verdict|parser findings/);
+  assert.match(result.content[0].text, /2 review requests from other projects: SA-\d+, SA-\d+\./);
+
+  // SA primes see none: nothing asks SA.
+  const sa = (await client.callTool({ name: "vault_prime", arguments: { project: "SA", agent: "orchestrator" } })) as ToolResult;
+  assert.deepEqual(sa.structuredContent.reviewRequests, []);
+});
+
+test("vault_prime's summary line names at most five review requests, then +N more", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vault-mcp-prime-review-cap-"));
+  const setup = await Vault.init(root);
+  await setup.createProject({ key: "TV", name: "Todo vault" });
+  await setup.createProject({ key: "SA", name: "Sessions" });
+  const keys: string[] = [];
+  for (let i = 0; i < 7; i++) {
+    keys.push((await setup.createItem({ project: "SA", summary: `Ask ${i}`, labels: ["review-by:TV"] })).key);
+  }
+
+  const client = await connect(root);
+  t.after(() => client.close());
+
+  const result = (await client.callTool({ name: "vault_prime", arguments: { project: "TV", agent: "orchestrator" } })) as ToolResult;
+  assert.equal(result.isError, undefined, result.content[0]?.text);
+  assert.equal(result.structuredContent.reviewRequests.length, 7);
+  assert.match(result.content[0].text, new RegExp(`7 review requests from other projects: ${keys.slice(0, 5).join(", ")} \\+2 more\\.`));
 });

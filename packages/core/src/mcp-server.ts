@@ -472,7 +472,7 @@ server.registerTool(
   "vault_prime",
   {
     title: "Start a session",
-    description: `Everything a session needs before it picks work, in one read: the items you hold, each with its latest HANDOFF comment; the ready set; the items waiting on the user; and how many friction notes are on the scratch pad. It writes nothing and never claims.
+    description: `Everything a session needs before it picks work, in one read: the items you hold, each with its latest HANDOFF comment; the ready set; the items waiting on the user; the items other projects ask this project to review; and how many friction notes are on the scratch pad. It writes nothing and never claims.
 
 Args:
   - project (string, required): project key, e.g. "TV". Held, ready and needs-user items are all from this project.
@@ -480,12 +480,13 @@ Args:
   - category (string or string[], optional): filters the ready set only. A list matches any of its categories (vault_ready takes one).
   - readyLimit (number, 1-100, default 10): how many ready rows to return. ready.total counts them all.
 
-Returns: { project, agent, today, held: [...], ready: { total, items: [...] }, needsUser: [...], friction: { open, unreadable? } }
+Returns: { project, agent, today, held: [...], ready: { total, items: [...] }, needsUser: [...], reviewRequests: [...], friction: { open, unreadable? } }
   - held: open items (any status but done and disregard) whose assignee matches agent. Each is the vault_list_items row plus assignee, match, handoff ({ author, at, body } of the latest comment whose trimmed body has "HANDOFF" alone on its first line, trailing spaces allowed, from any author, or null when there is none; role rows get { author, at } with no body) and commentsAfterHandoff (comments written after it; all of them when there is no handoff). Only the handoff's body is returned, never the description or other comments.
   - match 'exact': the assignee is your name. Resume these. If commentsAfterHandoff is above 0, vault_get_item first: a review, an approval or a note from the user came after the handoff.
   - match 'role': only when agent has no "@". The assignee is <agent>@<branch>, another copy of your role. Listed for information only: never resume or edit an item you matched by role. Its handoff carries only author and at, no body.
   - ready: the vault_ready rows for the project (and category), in its work order.
   - needsUser: open items in the project labelled 'needs-user', with assignee.
+  - reviewRequests: open items in any OTHER project labelled 'review-by:<project>' (e.g. 'review-by:TV' on an SA item asks TV to review it; matched trimmed and case-insensitively), in work order. An item in this project carrying its own review label is not listed. Each row is the vault_list_items row plus assignee and lastComment ({ author, at } of the item's latest comment from anyone, or null when it has none; no bodies). If lastComment's author is your own cross-project signature, you have already answered and the requester has not yet cleared the label. Always present, [] when there are none, and returned to whoever primes the project, whatever the agent: they are information for the project's orchestrator. A worker never claims or edits them; workers pick only from ready. A server older than this returns no reviewRequests key at all: treat its absence as unknown, not as none.
   - friction.open: scratch notes starting "friction:" (any case, after leading whitespace). The scratch pad is shared by every project, so this counts the whole vault. unreadable appears when some notes could not be read and so were not counted.
 
 Use when: starting a session, before claiming anything.
@@ -520,6 +521,13 @@ Don't use when: you already know your item — vault_get_item it.`,
       })),
       ready: { total: start.ready.total, items: start.ready.items.map(summarize) },
       needsUser: start.needsUser.map(withAssignee),
+      // Who last commented and when, never the body: that is enough to tell
+      // an answered request from one still waiting, and the reviewer
+      // vault_get_items the one it takes up.
+      reviewRequests: start.reviewRequests.map(({ item, lastComment }) => ({
+        ...withAssignee(item),
+        lastComment: lastComment ? { author: lastComment.author, at: lastComment.at } : null,
+      })),
       friction: {
         open: start.friction.open,
         ...(start.friction.unreadable ? { unreadable: start.friction.unreadable } : {}),
@@ -547,9 +555,25 @@ function primeLine(start: Awaited<ReturnType<typeof sessionStart>>): string {
       ? `${start.ready.total} ready, first ${start.ready.items[0].key}.`
       : "Nothing ready.",
     `${start.needsUser.length} waiting on the user.`,
+    reviewRequestsLine(start.reviewRequests.map((r) => r.item.key)),
     `${start.friction.open} friction note${start.friction.open === 1 ? "" : "s"} on the scratch pad.`,
   ];
   return parts.join(" ");
+}
+
+/** How many review-request keys primeLine names before it says "+N more". */
+const PRIME_LINE_REVIEW_KEYS = 5;
+
+/**
+ * primeLine's sentence about review requests. It names the keys, so a
+ * truncated reply still says them, but at most five, so a backlog of
+ * requests cannot swallow the one-line summary.
+ */
+function reviewRequestsLine(keys: string[]): string {
+  if (!keys.length) return "No review requests from other projects.";
+  const named = keys.slice(0, PRIME_LINE_REVIEW_KEYS).join(", ");
+  const more = keys.length - PRIME_LINE_REVIEW_KEYS;
+  return `${keys.length} review request${keys.length === 1 ? "" : "s"} from other projects: ${named}${more > 0 ? ` +${more} more` : ""}.`;
 }
 
 server.registerTool(

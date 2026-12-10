@@ -5571,3 +5571,65 @@ with the wording of what was asked for; a pushed item drifts and keeps its
 baseline hash. `mcp-link-unlink.test.ts` drives the tool over stdio: the happy
 path with the date kept, the no-op reply, clearing the label, and the
 ambiguous refusal. Not verified: the desktop app, which does not call it.
+
+## A project's orchestrator sees what other projects ask it to review ✅ built
+
+The SA orchestrator, asked by the user to have TV's orchestrator review
+SA-419, could only leave a comment on SA-419. `vault_prime(project: "TV")`
+reads TV items alone, so nothing surfaced it and the user carried the request
+across by hand. Live sessions can message each other now, but a request has to
+outlast the session that would read it, so it belongs in the vault. TV-42.
+
+**A label, not a field.** The request is the label `review-by:<KEY>` on the
+item that wants reviewing. A label needs no schema change, every older build
+already reads, writes back and filters on it, and the desktop shows it as a
+chip without being taught anything. A new frontmatter field would have needed
+the whole unknown-field story (TV-3, TV-11) for no gain. The match is trimmed
+and case-insensitive (`review-by:tv` counts), because labels are typed by hand
+and one will be lowercased sooner or later; `isReviewLabelFor` holds that rule
+so nothing else re-implements it.
+
+**`sessionStart` gains `reviewRequests`.** Every open item in any project
+other than the primed one that carries the primed project's label, in work
+order. An item in the project itself carrying its own label is left out: it
+already reaches that project through held, ready and needsUser. Each row pairs
+the item with its latest comment from anyone. The MCP reply turns that into the
+usual list row plus `assignee` and `lastComment: { author, at }`, never a body,
+for the weight reason role rows carry no handoff body: the reviewer
+`vault_get_item`s the one it takes up. The section is always present, `[]` when
+empty, so an older server's reply, which has no key at all, reads as "unknown"
+rather than "none". The rows go to whoever primes the project; the server
+cannot tell an orchestrator from a worker, so the tool description says they
+are the orchestrator's and that workers pick only from `ready`.
+
+**Answered is read from `lastComment.author`.** A single-holder role that
+comments on an item outside its own project signs as `<role>@<its project>`
+(`orchestrator@TV` on SA-419), inside its own project it stays `orchestrator`.
+That makes the author alone enough to tell the two orchestrators apart, and
+`lastComment.author` enough to tell an answered request from a waiting one
+without returning bodies. The name is for comment authors only and never an
+assignee, since `agentMatches` would read an assignee `orchestrator@TV` as a
+role match for bare `orchestrator`. Nothing enforces it: it is a protocol rule,
+proposed in the PR, and `PROTOCOL.md` lives in the agent vault, not here.
+
+**The requester clears the label.** Settled at plan review. The protocol
+forbids editing an item assigned to another agent, and a reviewer from another
+project would usually be doing exactly that, with no safe way to tell an item
+held by that project's agent from an unassigned one. So the reviewer's part ends
+at its signed comment; the row stays in `reviewRequests` until the requester
+has read the review and removes the label.
+
+**The summary line names at most five.** `primeLine` adds "N review requests
+from other projects: SA-1, SA-2." so a truncated reply still names them, capped
+at five keys and then "+N more" so a backlog cannot swallow the line.
+
+**Tests.** `session-start.test.ts`: the label rule (case, whitespace, a longer
+key, another project), and one vault with a match, a lowercased match, a
+request for another project, done and disregard items, and an own-project
+item, primed as a worker, as the orchestrator, as the asked project and as a
+project nobody asks. `mcp-prime.test.ts`: the reply's key set now includes
+`reviewRequests` and is `[]` with no requests; over stdio a populated section
+with exactly `{ author, at }` in `lastComment`, null for an item with no
+comments, no description or comment text anywhere in the reply; and the
+five-key cap with "+2 more". Not verified: the desktop app, which does not call
+`vault_prime`.
