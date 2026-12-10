@@ -106,20 +106,123 @@ test("an empty path is allowed, as is a relative one that climbs past its start"
 });
 
 /**
- * The desktop's openTarget check, as apps/desktop/src/main/index.ts runs it on
- * Windows: path.resolve, then extname, lower-cased, against the list.
+ * The desktop's openTarget check, as apps/desktop/src/main/index.ts runs it:
+ * path.resolve, then extname, lower-cased, against the list. `flavour` picks
+ * the platform it runs on. Relative paths resolve against a fixed base rather
+ * than the test runner's working directory, which is not something a link
+ * target chooses; the base's own name is harmless, as a launch folder's is.
  */
-function desktopRefusal(value: string): string | null {
-  const resolved = path.win32.resolve(value);
-  const ext = path.win32.extname(resolved).toLowerCase();
+function desktopRefusal(value: string, flavour: "win32" | "posix" = "win32"): string | null {
+  const p = path[flavour];
+  const resolved = p.resolve(flavour === "win32" ? "C:\\base" : "/base", value);
+  const ext = p.extname(resolved).toLowerCase();
   return EXECUTABLE_EXTENSIONS.has(ext)
-    ? `Refusing to open ${path.win32.basename(resolved)} — a ${ext} file would run rather than open`
+    ? `Refusing to open ${p.basename(resolved)} — a ${ext} file would run rather than open`
     : null;
 }
 
-test("core refuses every path the desktop refuses, with the same message", () => {
-  // Absolute paths only: a relative one resolves against the test runner's
-  // working directory, which is not something a link target chooses.
+test("a backslash is a filename character on POSIX, so a path is refused if that reading names an executable", () => {
+  // TV-64: on macOS and Linux this is a file named `x\.jar`, which runs.
+  assert.deepEqual(
+    classifyOpen({ kind: "file", value: "/Users/u/Downloads/x\\.jar" }),
+    refusal("Refusing to open x\\.jar — a .jar file would run rather than open"),
+  );
+  // POSIX: `\` is a segment that `..` pops, leaving evil.exe. Windows: the
+  // `..` pops evil.exe itself.
+  assert.deepEqual(
+    classifyOpen({ kind: "file", value: "/home/u/evil.exe/\\/.." }),
+    refusal("Refusing to open evil.exe — a .exe file would run rather than open"),
+  );
+  // When both readings refuse, the message names the Windows one's segment.
+  assert.deepEqual(
+    classifyOpen({ kind: "file", value: "/home/u/a.jar\\b.exe" }),
+    refusal("Refusing to open b.exe — a .exe file would run rather than open"),
+  );
+  // The POSIX reading keeps trailing dots: `x\.jar.` is a `.` file there, and
+  // the Windows reading's `.jar.` is a dotfile.
+  assert.deepEqual(classifyOpen({ kind: "file", value: "/home/u/x\\.jar." }), ALLOWED);
+});
+
+/**
+ * Every combination of a few prefixes, up to three segments, either separator
+ * between them, and an optional trailing separator. The segments cover
+ * executable and harmless extensions, upper case, trailing dots and spaces,
+ * dotfiles, a backslash inside a name, and `.`, `..` and empty segments.
+ */
+function generatedPaths(): string[] {
+  const prefixes = ["/home/u/", "C:\\a\\", "C:/a/", "\\\\srv\\share\\", ""];
+  const segments = [
+    "evil.exe",
+    "Run.BAT",
+    "doc.md",
+    "notes",
+    "x.jar.",
+    "y.cmd ",
+    "z.ps1. ",
+    ".js",
+    "w\\.vbs",
+    ".",
+    "..",
+    "",
+  ];
+  const separators = ["/", "\\"];
+  const endings = ["", "/", "\\"];
+  const paths: string[] = [];
+  const build = (sofar: string, depth: number): void => {
+    for (const ending of endings) paths.push(sofar + ending);
+    if (depth === 3) return;
+    for (const separator of separators) {
+      for (const segment of segments) build(sofar + separator + segment, depth + 1);
+    }
+  };
+  for (const prefix of prefixes) {
+    for (const segment of segments) build(prefix + segment, 1);
+  }
+  return [...new Set(paths)];
+}
+
+test("core refuses every generated path the desktop refuses on Windows or on POSIX", () => {
+  const paths = generatedPaths();
+  assert.ok(paths.length > 50_000, `only ${paths.length} paths generated`);
+
+  const extras: string[] = [];
+  let refusedByDesktop = 0;
+  let refusedByPosixOnly = 0;
+  for (const value of paths) {
+    const windows = desktopRefusal(value, "win32");
+    const posix = desktopRefusal(value, "posix");
+    const core = classifyOpen({ kind: "file", value });
+    if (windows !== null || posix !== null) {
+      refusedByDesktop++;
+      if (windows === null) refusedByPosixOnly++;
+      assert.equal(core.allowed, false, `the desktop refuses ${JSON.stringify(value)}`);
+      // Windows first: the desktop's Windows message whenever it has one.
+      // Otherwise the POSIX one.
+      assert.deepEqual(core, refusal(windows ?? posix!), JSON.stringify(value));
+    } else if (!core.allowed) {
+      extras.push(value);
+    }
+  }
+  // The table has to exercise both readings, or it proves nothing.
+  assert.ok(refusedByDesktop > 1000, `the desktop refuses only ${refusedByDesktop}`);
+  assert.ok(refusedByPosixOnly > 100, `only ${refusedByPosixOnly} are refused by POSIX alone`);
+
+  // Every path core refuses beyond the desktop is the approved trailing-dot
+  // and trailing-space rule: the Windows reading's last segment hides an
+  // executable extension behind dots or spaces that Windows drops.
+  const unexplained = extras.filter((value) => {
+    const name = path.win32.basename(path.win32.resolve("C:\\base", value));
+    const stripped = name.replace(/[. ]+$/, "");
+    return stripped === name || !EXECUTABLE_EXTENSIONS.has(path.win32.extname(stripped).toLowerCase());
+  });
+  assert.deepEqual(unexplained, []);
+  assert.ok(extras.includes("C:\\a\\y.cmd "));
+  assert.ok(extras.includes("/home/u/w\\.vbs\\z.ps1. "));
+});
+
+test("core refuses every listed path the desktop refuses, with the same message", () => {
+  // `C:\a\.bat` is a dotfile to Windows but, on POSIX, a file named
+  // `C:\a\.bat` in the working directory: a `.bat` file, refused there.
   const table = [
     "C:\\a\\evil.exe",
     "C:\\a\\evil.exe\\",
@@ -148,7 +251,7 @@ test("core refuses every path the desktop refuses, with the same message", () =>
   ];
   const differences: string[] = [];
   for (const value of table) {
-    const desktop = desktopRefusal(value);
+    const desktop = desktopRefusal(value, "win32") ?? desktopRefusal(value, "posix");
     const core = classifyOpen({ kind: "file", value });
     if (desktop !== null) {
       assert.deepEqual(core, refusal(desktop), `the desktop refuses ${value}`);
