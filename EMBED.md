@@ -29,6 +29,35 @@ outside MIT, ISC, BSD-2-Clause, BSD-3-Clause and Apache-2.0.
 `scripts/build-embed.test.mts` runs the same build in every `npm test` and
 checks each file, as described under each heading below.
 
+## CI and releases
+
+`.github/workflows/embed.yml` runs on every PR and push to `main`, on Node 24
+and 26: `npm run build:embed`, then `scripts/smoke-embed.mts dist-embed`, which
+copies the built folder away from `node_modules`, checks it against its
+manifest, opens a temporary vault through `host.cjs`, and runs `mcp-server.cjs`
+through `initialize`, `tools/list` and `vault_ready` with `VAULT_GIT=1`. The
+Node 24 leg also runs the release step below with `--dry-run`, printing the
+`gh` commands a tag push would run. When the tag for the current version
+already exists at another commit, the dry run says so: that build cannot be
+released under it, and the next release needs a version bump first.
+
+When the user pushes a tag `v<version>` (e.g. `v0.9.0`), the workflow's
+`release` job takes the Node 24 leg's folder, the one that passed the smoke
+test, and attaches every file to that tag's GitHub release, creating the
+release entry if there is none. SessionsAI pins a tag and downloads the files
+from its release. `scripts/embed-release.mts` does the upload, and refuses when:
+
+- the folder does not match its manifest (a listed file missing or with a
+  different size or hash, or a file the manifest does not list);
+- the tag is not `v` followed by the manifest's `version`;
+- the manifest's `sha` is not the tagged commit, or `dirty` is `true`.
+
+The files uploaded are the ones the manifest lists, plus the manifest, so a
+file added to the embed is released with no workflow change. Re-running a tag's
+job replaces its assets (`--clobber`). The workflow never creates a tag, bumps
+a version, or builds anything other than the embed. The `release` job is the
+only one with `contents: write`.
+
 ## Files
 
 ### `mcp-server.cjs`
