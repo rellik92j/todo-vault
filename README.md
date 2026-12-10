@@ -450,7 +450,7 @@ a second.
   CI.
 
 [CI](.github/workflows/ci.yml) runs a core build, the typecheck and the unit
-tests on Node 22 and 24, plus a full build. It runs on Windows only, because
+tests on Node 24 and 26, plus a full build. It runs on Windows only, because
 that's the only platform the app is used on. `main` is protected: all three
 checks must pass before a pull request merges.
 

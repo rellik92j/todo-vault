@@ -23,7 +23,7 @@ The rest of this page is the same steps by hand.
 winget install OpenJS.NodeJS
 ```
 
-Node 22 is the floor and 24 is what this is developed against; CI runs both.
+Node 24 is the floor and what this is developed against; CI runs 24 and 26.
 Restart your terminal after installing so `node` and `npm` are on `PATH`.
 
 ## 2. Install Git (recommended)

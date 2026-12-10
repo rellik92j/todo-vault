@@ -8,15 +8,21 @@
 # path is even reachable on Linux, so a green Linux run would be evidence about
 # a program that no one runs.
 #
-# Node versions: 22 is the floor package.json claims in "engines", and a claim
-# nothing tests is a guess — this matrix is what makes it a fact. 24 is what the
-# machine this gets developed on actually runs.
+# Node versions: 24 is the floor package.json claims in "engines", and a claim
+# nothing tests is a guess — this matrix is what makes it a fact. 24 is also
+# what the machine this gets developed on runs, and what VS Code ^1.123.0 ships,
+# which is where SessionsAI runs its bundled copy of core. 26 is the current
+# LTS, so a break on the next Node shows up here before anyone upgrades into it.
 #
 # The floor was >=20 until this workflow first ran and disproved it. `npm test`
 # globs its test files, npm hands scripts to cmd.exe on Windows, cmd.exe does not
 # expand globs, and Node only learned to expand the pattern itself in 22. So the
 # suite could never have run on 20, in any workspace. Node 20 also left LTS on
 # 2026-04-30. Both facts pointed the same way.
+#
+# It went from 22 to 24 (TV-58) once SessionsAI's minimum VS Code moved to a
+# Node 24 one: that bundled copy was the last runtime holding it down, and
+# Node 22 leaves LTS in April 2027.
 
 name: CI
 
@@ -34,7 +40,7 @@ jobs:
       # finish rather than cancelling it.
       fail-fast: false
       matrix:
-        node: ['22', '24']
+        node: ['24', '26']
     steps:
       - uses: actions/checkout@v7
 

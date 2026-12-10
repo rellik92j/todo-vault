@@ -76,13 +76,13 @@
     "zod": "^3.23.8"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^24.0.0",
     "esbuild": "~0.28.0",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0"
   },
-  "//engines": "Matches the root, which moved to >=22 when the first CI run disproved >=20. Unlike the root and apps/desktop, this workspace's own `test` script names a single file rather than a glob, so 20 was never disproven *here* — it is corrected for agreement rather than because this suite was seen to fail. Two manifests disagreeing about the floor is a claim nobody can act on, and the root's is the one CI actually exercises.",
+  "//engines": "Matches the root, which moved to >=22 when the first CI run disproved >=20. Unlike the root and apps/desktop, this workspace's own `test` script names a single file rather than a glob, so 20 was never disproven *here* — it is corrected for agreement rather than because this suite was seen to fail. Two manifests disagreeing about the floor is a claim nobody can act on, and the root's is the one CI actually exercises. Raised to >=24 with the root (TV-58): SessionsAI bundles this package and now runs it on VS Code's Node 24, so core may use Node 24 APIs.",
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   }
 }
