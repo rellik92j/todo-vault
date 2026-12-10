@@ -766,7 +766,8 @@ only, so code that misspells a field still fails to compile.
 The same holds one level down. `LinkSchema`, `AttachmentSchema`,
 `CommentSchema` and `SyncSchema` are passthrough too, so a field a newer build
 adds inside one link, attachment, comment or the sync block is kept, and the
-types of those blocks are still their known field lists. The write paths that
+types of those blocks are still their known field lists (exported by name as
+`Link`, `Attachment` and `Comment`). The write paths that
 rebuild one of those blocks keep it as well:
 
 - `markPushed` spreads the stored `sync` block before setting its known

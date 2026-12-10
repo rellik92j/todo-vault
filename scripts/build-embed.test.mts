@@ -19,6 +19,7 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 
 import { build } from "esbuild";
+import ts from "typescript";
 
 import {
   buildEmbed,
@@ -196,13 +197,39 @@ function typecheckConsumer(name: string, source: string, types: string[]): { sta
   return { status: run.status, output: `${run.stdout}${run.stderr}` };
 }
 
+/**
+ * Consumer source that fails to type-check if any of `names`, imported by
+ * name from `from` under the prefix `prefix`, is missing or `any`.
+ */
+function notAnyChecks(prefix: string, from: string, names: readonly string[]): string {
+  const imports = names.map((n) => `${n} as ${prefix}${n}`).join(", ");
+  const checks = names.map((n) => `export const ${prefix}${n}IsNotAny: IsAny<${prefix}${n}> = false;`).join("\n");
+  return `import type { ${imports} } from "${from}";\n${checks}\n`;
+}
+
+const IS_ANY = "type IsAny<T> = 0 extends 1 & T ? true : false;\n";
+
+/** The core data types the TV-66 consumer checks by name, from each file. */
+const NAMED_CORE_TYPES = ["Item", "Project", "Status"] as const;
+
 test("host.d.cts and rules.d.cts type a consumer with no todo-vault or zod on the module path", () => {
   // The consumer's expect-error lines prove the types are real: were either
   // import `any`, the expectation would go unmet and tsc would fail on it.
+  // The IsAny lines do the same for core's types imported by name (TV-66).
   const { status, output } = typecheckConsumer(
     "consumer-host",
-    `import { VaultService, type VaultSnapshot } from "../dist-embed/host.cjs";
+    `import { VaultService, type VaultSnapshot, type Item, type Project } from "../dist-embed/host.cjs";
 import { boardColumns, classifyOpen, type Status } from "../dist-embed/rules.cjs";
+${IS_ANY}${notAnyChecks("Host", "../dist-embed/host.cjs", NAMED_CORE_TYPES)}${notAnyChecks("Rules", "../dist-embed/rules.cjs", NAMED_CORE_TYPES)}
+export function firstOpen(snap: VaultSnapshot): Item | undefined {
+  const projects: Project[] = snap.projects;
+  void projects;
+  const item: Item | undefined = snap.items.find((i) => i.status !== "done");
+  // @ts-expect-error an Item's status is a Status, which "finished" is not
+  const wrong: Status = "finished";
+  void wrong;
+  return item;
+}
 
 export async function columns(dir: string): Promise<Status[]> {
   const svc = new VaultService({ log: (message, err) => console.error(message, err) });
@@ -231,43 +258,100 @@ export const looksLikeVault: (root: string) => Promise<boolean> = VaultService.l
 test("rules.d.cts needs no Node types, so a webview bundle can type it", () => {
   const { status, output } = typecheckConsumer(
     "consumer-rules",
-    `import { isClosed, STATUSES, type OpenDecision } from "../dist-embed/rules.cjs";
+    `import { isClosed, STATUSES, type OpenDecision, type Comment, type Link } from "../dist-embed/rules.cjs";
+${IS_ANY}${notAnyChecks("Rules", "../dist-embed/rules.cjs", [...NAMED_CORE_TYPES, "Comment", "Link"])}
 export const open = STATUSES.filter((s) => !isClosed(s));
 export const allowed = (d: OpenDecision): boolean => d.allowed;
+export const byWhom = (c: Comment): string => c.author;
+export const where = (l: Link): string => l.target;
 `,
     [],
   );
   assert.equal(status, 0, output);
 });
 
-/** The names a declaration file exports: `export <kind> Name` declarations and `export { A as B }` lists. */
-function declaredExports(text: string): string[] {
-  const names = new Set<string>();
-  for (const m of text.matchAll(/^export (?:declare )?(?:interface|type|class|const|function|enum) (\w+)/gm)) names.add(m[1]!);
-  for (const m of text.matchAll(/^export \{([^}]*)\}/gm)) {
-    for (const part of m[1]!.split(",").map((p) => p.trim()).filter(Boolean)) names.add(part.split(/\s+as\s+/).pop()!);
-  }
-  return [...names].sort();
+/**
+ * The names a declaration file exports, as the TypeScript checker sees its
+ * module: every form of export, including `export default`, namespaces,
+ * `let`/`var`, `abstract class` and `export { A as B }` lists. Nothing it
+ * imports is resolved, since only its own export list is read.
+ */
+function declaredExports(file: string): string[] {
+  const program = ts.createProgram([file], { noResolve: true, noLib: true, types: [] });
+  const source = program.getSourceFile(file);
+  assert.ok(source, `${file} was read`);
+  const checker = program.getTypeChecker();
+  const moduleSymbol = checker.getSymbolAtLocation(source);
+  if (!moduleSymbol) return [];
+  return checker
+    .getExportsOfModule(moduleSymbol)
+    .map((s) => s.name)
+    .sort();
 }
 
-test("host.d.cts exports VaultService and the eight types EMBED.md lists, and no more", () => {
+test("declaredExports lists every export form, not only the ones dts-bundle-generator writes today", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tv-embed-exports-"));
+  try {
+    const file = path.join(dir, "fixture.d.cts");
+    writeFileSync(
+      file,
+      [
+        `import { EventEmitter } from "node:events";`,
+        `export interface I {}`,
+        `export type T = string;`,
+        `export declare class C extends EventEmitter {}`,
+        `export declare abstract class A {}`,
+        `export declare const K: 1;`,
+        `export declare let L: 2;`,
+        `export declare var V: 3;`,
+        `export declare function f(): void;`,
+        `export declare enum E { X }`,
+        `export declare namespace N { const inner: 1; }`,
+        `interface Hidden {}`,
+        `interface Renamed$1 {}`,
+        `export { Hidden as Shown, Renamed$1 as Renamed };`,
+        `declare const d: 4;`,
+        `export default d;`,
+        `export {};`,
+      ].join("\n"),
+    );
+    assert.deepEqual(declaredExports(file), ["A", "C", "E", "I", "K", "L", "N", "Renamed", "Shown", "T", "V", "default", "f"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+/**
+ * Core's plain data types, which both files export by name (TV-66). SessionsAI
+ * asked for Item, Project, Comment, Link, Status, ItemType and Priority; the
+ * rest are the other plain data types a view would name. EMBED.md lists them.
+ */
+const CORE_TYPES = [
+  "Item", "Project", "Comment", "Link", "Attachment", "ScratchNote", "Status", "ItemType", "Priority", "Cadence",
+  "LinkType", "SyncState",
+];
+
+/** host.d.cts's types from host's source, which EMBED.md lists under host.cjs. */
+const HOST_SOURCE_TYPES = [
+  "AgendaScope", "AgendaView", "AttachPathsResult", "LinkRow", "ProjectSummary", "RelatedItems", "VaultServiceOptions",
+  "VaultSnapshot",
+];
+
+test("host.d.cts exports VaultService, host's types and core's data types, and no more", () => {
   assert.deepEqual(
-    declaredExports(readFileSync(path.join(outDir, "host.d.cts"), "utf8")),
-    [
-      "AgendaScope", "AgendaView", "AttachPathsResult", "LinkRow", "ProjectSummary", "RelatedItems", "VaultService",
-      "VaultServiceOptions", "VaultSnapshot",
-    ],
+    declaredExports(path.join(outDir, "host.d.cts")),
+    ["VaultService", ...HOST_SOURCE_TYPES, ...CORE_TYPES].sort(),
   );
 });
 
-test("rules.d.cts exports rules.cjs's runtime names and the types EMBED.md lists, and no more", () => {
-  const types = [
-    "Status", "Priority", "ItemType", "Cadence", "AgendaScope", "BacklogRow", "BoardLane", "RowGroup", "LinkRow",
-    "RelabelLinkArgs", "ItemFormValues", "ItemFormSeed", "OpenTarget", "OpenDecision",
+test("rules.d.cts exports rules.cjs's runtime names, the leaf modules' types and core's data types, and no more", () => {
+  const leafTypes = [
+    "AgendaScope", "BacklogRow", "BoardLane", "RowGroup", "LinkRow", "RelabelLinkArgs", "ItemFormValues", "ItemFormSeed",
+    "OpenTarget", "OpenDecision",
   ];
   assert.deepEqual(
-    declaredExports(readFileSync(path.join(outDir, "rules.d.cts"), "utf8")),
-    [...RULES_EXPORTS, ...types].sort(),
+    declaredExports(path.join(outDir, "rules.d.cts")),
+    [...new Set([...RULES_EXPORTS, ...leafTypes, ...CORE_TYPES])].sort(),
   );
 });
 

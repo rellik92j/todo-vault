@@ -73,9 +73,40 @@ export const RULES_SUBPATHS = ["ordering", "item-form", "link-rows", "open-targe
 /** The packages whose types the declaration files carry inlined, rather than importing them. */
 export const INLINED_TYPE_PACKAGES = ["todo-vault", "zod"] as const;
 
-/** rules.cjs's entry: one `export *` line per subpath. The declarations are built from the same text. */
+/**
+ * Core's plain data types, which both declaration files export by name
+ * though host's source exports none of them and rules' only some (TV-66), so a consumer can write `Item` rather than
+ * `VaultSnapshot["items"][number]`. Types only: host.cjs and rules.cjs are
+ * unchanged at runtime.
+ */
+export const CORE_DATA_TYPES = [
+  "Item", "Project", "Comment", "Link", "Attachment", "ScratchNote",
+  "Status", "ItemType", "Priority", "Cadence", "LinkType", "SyncState",
+] as const;
+
+/**
+ * The ones rules.d.cts adds to what its subpaths export. The rest are in
+ * `todo-vault/constants`, which rules already re-exports whole.
+ */
+const RULES_ADDED_TYPES = ["Item", "Project", "Comment", "Link", "Attachment", "ScratchNote"] as const;
+
+/** rules.cjs's entry: one `export *` line per subpath. */
 function rulesEntrySource(): string {
   return RULES_SUBPATHS.map((sub) => `export * from "todo-vault/${sub}";`).join("\n") + "\n";
+}
+
+/**
+ * The entries the declarations are built from: each bundle's entry plus an
+ * `export type` of core's data types. `todo-vault/schema` and `#host` resolve
+ * through the build's `paths`; schema is not a public subpath, and is only
+ * read for its types.
+ */
+function declarationEntrySources(): { host: string; rules: string } {
+  const typeLine = (names: readonly string[]) => `export type { ${names.join(", ")} } from "todo-vault/schema";\n`;
+  return {
+    host: `export * from "#host";\n${typeLine(CORE_DATA_TYPES)}`,
+    rules: rulesEntrySource() + typeLine(RULES_ADDED_TYPES),
+  };
 }
 
 /** Licenses whose notice travelling with the code is all they ask. */
@@ -273,8 +304,11 @@ export function thirdPartyNotices(
 function buildDeclarations(root: string, outDir: string): void {
   const scratch = mkdtempSync(path.join(os.tmpdir(), "tv-embed-dts-"));
   try {
+    const sources = declarationEntrySources();
+    const hostEntry = path.join(scratch, "host-entry.ts");
+    writeFileSync(hostEntry, sources.host);
     const rulesEntry = path.join(scratch, "rules-entry.ts");
-    writeFileSync(rulesEntry, rulesEntrySource());
+    writeFileSync(rulesEntry, sources.rules);
     const tsconfig = path.join(scratch, "tsconfig.json");
     writeFileSync(
       tsconfig,
@@ -289,18 +323,22 @@ function buildDeclarations(root: string, outDir: string): void {
           declaration: true,
           types: ["node"],
           typeRoots: [path.join(root, "node_modules", "@types")],
-          paths: { "todo-vault/*": [path.join(root, "packages", "core", "dist", "*.d.ts")] },
+          paths: {
+            "todo-vault/*": [path.join(root, "packages", "core", "dist", "*.d.ts")],
+            "#host": [path.join(root, "packages", "host", "src", "index.ts")],
+          },
         },
       }),
     );
     const libraries = { inlinedLibraries: [...INLINED_TYPE_PACKAGES] };
-    // exportReferencedTypes off: each file exports what its .cjs's source
-    // exports and nothing more. The inlined core and zod types are declared
-    // in the file but not exported, so they are not part of the contract.
+    // exportReferencedTypes off: each file exports what its entry exports
+    // (its .cjs's source plus CORE_DATA_TYPES) and nothing more. The other
+    // inlined core and zod types are declared in the file but not exported,
+    // so they are not part of the contract.
     const output = { noBanner: true, exportReferencedTypes: false };
     const [host, rules] = generateDtsBundle(
       [
-        { filePath: path.join(root, "packages", "host", "src", "index.ts"), libraries, output },
+        { filePath: hostEntry, libraries, output },
         { filePath: rulesEntry, libraries, output },
       ],
       { preferredConfigPath: tsconfig },

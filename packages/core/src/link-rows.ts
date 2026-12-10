@@ -6,9 +6,7 @@
  * which need `node:path`. A leaf, exposed as `todo-vault/link-rows`: its one
  * import is a type, erased at emit.
  */
-import type { Item } from "./schema.js";
-
-type Link = Item["links"][number];
+import type { Link } from "./schema.js";
 
 /** What names one link row: the three fields a link is identified by. */
 export type LinkRow = Pick<Link, "type" | "target" | "label">;
