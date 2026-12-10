@@ -27,7 +27,19 @@ const isoDate = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/, "Use a plain calendar date, e.g. 2026-08-14");
 
-const isoDateTime = z.string().datetime({ offset: true });
+/**
+ * zod 3's `datetime({ offset: true })` pattern, copied rather than replaced by
+ * zod 4's. zod 4 refuses forms zod 3 accepted (`+0530` offsets, `+24:00`,
+ * minutes without seconds before an offset), and these are dates already on
+ * disk: an item an older build wrote must not stop loading in a newer one
+ * (TV-70). Valid leap days only, any fraction length, `Z` or `±HH[:]MM`.
+ */
+const ISO_DATE_TIME_V3 = new RegExp(
+  "^((\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-((0[13578]|1[02])-(0[1-9]|[12]\\d|3[01])|(0[469]|11)-(0[1-9]|[12]\\d|30)|(02)-(0[1-9]|1\\d|2[0-8])))" +
+    "T([01]\\d|2[0-3]):[0-5]\\d(:[0-5]\\d(\\.\\d+)?)?(Z|([+-]\\d{2}:?\\d{2}))$",
+);
+
+const isoDateTime = z.string().regex(ISO_DATE_TIME_V3, "Invalid datetime");
 
 export const projectKey = z
   .string()
@@ -159,7 +171,9 @@ function rejectDescriptionKey(v: Record<string, unknown>, ctx: z.RefinementCtx):
  */
 const ItemFrontmatterShape = z
   .object({
-    id: z.string().uuid().describe("Stable identity, survives renames and key changes"),
+    // guid, not uuid: zod 4's uuid() checks the RFC 9562 version and variant
+    // bits, which zod 3's did not, and an id already on disk must still load.
+    id: z.guid().describe("Stable identity, survives renames and key changes"),
     key: itemKey,
     project: projectKey,
     type: z.enum(ITEM_TYPES),

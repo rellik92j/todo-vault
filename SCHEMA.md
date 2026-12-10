@@ -83,7 +83,7 @@ Legal needs to review sections 4 and 7 before this goes out.
 
 | Field | Type | Notes |
 |---|---|---|
-| `id` | uuid | Stable identity. Survives everything. |
+| `id` | uuid | Stable identity. Survives everything. Read as any 8-4-4-4-12 hex string; its version and variant bits are not checked (TV-70). |
 | `key` | `PROJ-42` | Human-facing. Issued once, never reused. |
 | `project` | `PROJ` | Must match the key prefix. |
 | `type` | enum | `epic` `story` `task` `bug` `subtask` |
@@ -106,7 +106,7 @@ Legal needs to review sections 4 and 7 before this goes out.
 | `attachments` | Attachment[] | Paths relative to the vault root, always with forward slashes. |
 | `comments` | Comment[] | Append-only running log. |
 | `sync` | Sync | Jira relationship. See below. |
-| `created` / `updated` | ISO 8601 | UTC with offset. |
+| `created` / `updated` | ISO 8601 | UTC with offset. Written as `2026-07-20T14:02:11.000Z`; read in any form zod 3's `datetime({ offset: true })` took: seconds and fraction optional, `Z` or `±HH:MM` / `±HHMM`. The same holds for every other timestamp below (TV-70). |
 
 Empty optional fields are omitted from the file entirely rather than written as
 `null`, which keeps the files readable and the diffs small.

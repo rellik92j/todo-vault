@@ -156,7 +156,7 @@ const MyselfResponse = z.object({
 const ErrorBody = z
   .object({
     errorMessages: z.array(z.string()).optional(),
-    errors: z.record(z.string()).optional(),
+    errors: z.record(z.string(), z.string()).optional(),
   })
   .passthrough();
 

@@ -256,10 +256,11 @@ function guard<A extends unknown[], R>(
  *
  * Only the `unrecognized_keys` issue is rewritten; every other issue (a missing
  * or ill-typed known argument) keeps zod's default text, so those errors read
- * exactly as they did before tools became strict.
+ * exactly as they did before tools became strict. Returning undefined is how a
+ * zod 4 error map hands an issue on to zod's own message.
  */
-const unknownArgumentError: z.ZodErrorMap = (issue, ctx) => {
-  if (issue.code !== z.ZodIssueCode.unrecognized_keys) return { message: ctx.defaultError };
+const unknownArgumentError = (issue: z.core.$ZodRawIssue) => {
+  if (issue.code !== "unrecognized_keys") return undefined;
   const names = issue.keys.map((k) => JSON.stringify(k)).join(", ");
   const noun = issue.keys.length === 1 ? "argument" : "arguments";
   const pronoun = issue.keys.length === 1 ? "it" : "them";
@@ -292,7 +293,7 @@ const unknownArgumentError: z.ZodErrorMap = (issue, ctx) => {
  * so a tool registered without this fails CI.
  */
 function strictArgs<S extends z.ZodRawShape>(shape: S) {
-  return z.object(shape, { errorMap: unknownArgumentError }).strict();
+  return z.strictObject(shape, { error: unknownArgumentError });
 }
 
 /**
