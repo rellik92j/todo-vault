@@ -25,6 +25,10 @@
       "types": "./dist/history.d.ts",
       "default": "./dist/history.js"
     },
+    "./item-form": {
+      "types": "./dist/item-form.d.ts",
+      "default": "./dist/item-form.js"
+    },
     "./jira-meta": {
       "types": "./dist/jira-meta.d.ts",
       "default": "./dist/jira-meta.js"
@@ -32,6 +36,18 @@
     "./link-target": {
       "types": "./dist/link-target.d.ts",
       "default": "./dist/link-target.js"
+    },
+    "./link-rows": {
+      "types": "./dist/link-rows.d.ts",
+      "default": "./dist/link-rows.js"
+    },
+    "./open-target": {
+      "types": "./dist/open-target.d.ts",
+      "default": "./dist/open-target.js"
+    },
+    "./ordering": {
+      "types": "./dist/ordering.d.ts",
+      "default": "./dist/ordering.js"
     },
     "./recurrence": {
       "types": "./dist/recurrence.d.ts",
