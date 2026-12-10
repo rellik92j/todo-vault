@@ -97,10 +97,10 @@ Legal needs to review sections 4 and 7 before this goes out.
 | `assignee` | string | Who is doing it. Pushed to Jira's `assignee` as the account id `jira-map.yaml`'s `people` maps the name to; a name with no entry is pushed unassigned, with a warning, since Jira Cloud does not accept names. Filtered case-insensitively — spellings of one person fold together, so the app's assignee menu and `listItems` agree. |
 | `reporter` | string | Who asked for it. Filtered case-insensitively, same rule as `assignee`. **Not pushed** — `buildPushPlan` maps `assignee` only, and `pushableFields` ignores this, so editing it does not count as drift. |
 | `startDate` / `dueDate` | `YYYY-MM-DD` | `dueDate` is standard in Jira; `startDate` is a custom field. **`startDate` is written by the app** when an item enters `in_progress` — see below. |
-| `estimate` | number | Story points or hours — `jira-map.yaml` decides which. |
+| `estimate` | number | Story points or hours — `jira-map.yaml` decides which. Non-negative; `.inf` is read and kept, as it always was (TV-70). |
 | `cadence` | enum | `daily` `weekly` `monthly` `quarterly` `none`. **Local only.** |
 | `completions` | `YYYY-MM-DD`[] | Dates this recurring item was ticked off, sorted. **Local only.** See below. |
-| `rank` | int | Manual sort position within the project. **Local only.** See below. |
+| `rank` | int | Manual sort position within the project. **Local only.** See below. Any non-negative integer, including ones above 2^53; the same holds for a project's `rank` and an attachment's `bytes` (TV-70). |
 | `dependsOn` | key[] | Items that must be `done` or `disregard` before this one is ready to start. **Local only.** See "Dependencies and the ready set". |
 | `links` | Link[] | See below. |
 | `attachments` | Attachment[] | Paths relative to the vault root, always with forward slashes. |

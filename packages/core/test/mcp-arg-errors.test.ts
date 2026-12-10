@@ -44,8 +44,32 @@ async function setUp(t: test.TestContext) {
     assert.equal(result.isError, true, `${name} should have refused ${JSON.stringify(args)}`);
     return result.content[0]?.text ?? "";
   };
-  return { item, call };
+  return { item, call, client };
 }
+
+test("offset above 2^53 returns an empty page, as it did before zod 4, and is published without a maximum", async (t) => {
+  // zod 4's .int() caps at Number.MAX_SAFE_INTEGER; zod 3's did not, so
+  // these calls succeeded on main and must still (TV-70 review).
+  const { client } = await setUp(t);
+  for (const name of ["vault_list_items", "vault_ready"]) {
+    const result = (await client.callTool({ name, arguments: { offset: 2 ** 60 } })) as ToolResult & {
+      structuredContent?: { items: unknown[] };
+    };
+    assert.equal(result.isError, undefined, `${name}: ${result.content[0]?.text}`);
+    assert.deepEqual(result.structuredContent?.items, [], name);
+  }
+  const { tools } = await client.listTools();
+  for (const name of ["vault_list_items", "vault_ready"]) {
+    const offset = (tools.find((tool) => tool.name === name)!.inputSchema.properties as Record<string, unknown>).offset;
+    assert.deepEqual(offset, { default: 0, type: "integer", minimum: 0 }, name);
+  }
+});
+
+test("offset still refuses a fraction and a negative", async (t) => {
+  const { call } = await setUp(t);
+  assert.match(await call("vault_list_items", { offset: 1.5 }), /Invalid input: expected int, received number at offset$/);
+  assert.match(await call("vault_ready", { offset: -1 }), /Too small: expected number to be >=0 at offset$/);
+});
 
 test("the unknown-argument message is unchanged, word for word", async (t) => {
   const { item, call } = await setUp(t);

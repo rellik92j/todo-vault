@@ -73,13 +73,14 @@ export async function dumpTools(): Promise<ToolDump[]> {
 
 const isObject = (v: Json | undefined): v is JsonObject => typeof v === "object" && v !== null && !Array.isArray(v);
 
-const MAX_SAFE = Number.MAX_SAFE_INTEGER;
-
 /**
  * The only differences `diff` hides. Each is a change of notation for the same
  * set of accepted values; none can hide a field changing between required and
- * optional, a lost default or description, an enum, a length limit or a change
- * to additionalProperties, since none of them touches those keys.
+ * optional, a lost default or description, an enum, a length or numeric limit
+ * or a change to additionalProperties, since none of them touches those keys.
+ * (There was a fourth rule here, which hid zod 4's safe-integer `maximum`. It
+ * was wrong: that bound is a real change in what a tool accepts, not notation,
+ * so it is printed like any other difference. TV-70 review.)
  */
 export const NORMALIZATIONS = {
   /**
@@ -94,12 +95,6 @@ export const NORMALIZATIONS = {
    * rewritten to the anyOf form, with the non-null branch first.
    */
   "nullable-anyof": "type: [x, \"null\"] is rewritten as anyOf: [{type: x, ...}, {type: \"null\"}]",
-  /**
-   * zod 4's `.int()` means a safe integer, and says so with these bounds; zod
-   * 3's `.int()` rejected unsafe integers too, it just did not write the bounds.
-   * Removed only when they are exactly +/-MAX_SAFE_INTEGER on an integer.
-   */
-  "int-safe-bounds": "minimum/maximum of exactly -/+Number.MAX_SAFE_INTEGER on type integer are removed",
   /**
    * zod 4 annotates formats (date-time, email, ...) with both `format` and the
    * `pattern` it checks. Hidden only where the before side has no `format` or
@@ -143,16 +138,6 @@ export function normalizeSchema(schema: Json, counts: Map<RuleName, number>): Js
       bump("nullable-anyof");
       const { type, ...rest } = out;
       out = { anyOf: [{ type: (type as Json[])[0], ...rest }, { type: "null" }] };
-    }
-    if (out.type === "integer") {
-      if (out.minimum === -MAX_SAFE) {
-        delete out.minimum;
-        bump("int-safe-bounds");
-      }
-      if (out.maximum === MAX_SAFE) {
-        delete out.maximum;
-        bump("int-safe-bounds");
-      }
     }
     return out;
   };

@@ -1,10 +1,11 @@
 /**
  * What moving core from zod 3 to zod 4 (TV-70) must not change on disk.
  *
- * zod 4 tightened two checks that item files depend on: `uuid()` now insists
- * on RFC 9562 version and variant bits, and `datetime({ offset: true })` now
+ * zod 4 tightened four checks that item files depend on: `uuid()` now insists
+ * on RFC 9562 version and variant bits, `datetime({ offset: true })` now
  * refuses offsets zod 3 accepted (`+0530`, `+24:00`) and minutes without
- * seconds before an offset. An item a zod 3 build wrote, or a person typed,
+ * seconds before an offset, `.int()` now refuses integers of 2^53 and up, and
+ * `z.number()` now refuses Infinity. An item a zod 3 build wrote, or a person typed,
  * must still load in a zod 4 build, or it vanishes from every view and every
  * write to it is refused. So the schema keeps zod 3's acceptance, and these
  * tests pin it: the datetime vectors below are the answers zod 3.25.76 gave.
@@ -151,5 +152,79 @@ test("a bad nested link from a caller is named by its path", async () => {
       );
       return true;
     },
+  );
+});
+
+/** A rejection whose zod issues are exactly one, at `field`, with `message`. */
+function refusal(field: string, message: string) {
+  return (err: Error & { issues?: Array<{ path: unknown[]; message: string }> }) => {
+    assert.deepEqual(
+      err.issues?.map((i) => ({ path: i.path, message: i.message })),
+      [{ path: [field], message }],
+    );
+    return true;
+  };
+}
+
+/** Above Number.MAX_SAFE_INTEGER, and printed by JS exactly as typed, so a save can be compared byte for byte. */
+const BIG_RANK = "10000000000000000";
+const BIG_BYTES = "18014398509481984";
+
+test("an item and project rank, and attachment bytes, of 2^53 and up load and round-trip", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Ranked by hand" });
+  const file = vault.itemPath(item.key);
+  let raw = await fs.readFile(file, "utf8");
+  raw = raw.replace(/^sync:$/m, `rank: ${BIG_RANK}\nattachments:\n  - path: attachments/a.bin\n    bytes: ${BIG_BYTES}\nsync:`);
+  await fs.writeFile(file, raw, "utf8");
+  const projectFile = vault.projectPath("ACME");
+  const projectRaw = (await fs.readFile(projectFile, "utf8")).replace(/^key: ACME$/m, `key: ACME\nrank: ${BIG_RANK}`);
+  await fs.writeFile(projectFile, projectRaw, "utf8");
+
+  const { errors } = await vault.load();
+  assert.deepEqual(errors, []);
+  const loaded = vault.getItem(item.key);
+  assert.equal(loaded.rank, Number(BIG_RANK));
+  assert.equal(loaded.attachments[0]?.bytes, Number(BIG_BYTES));
+  assert.equal(vault.getProject("ACME").rank, Number(BIG_RANK));
+
+  const { data, body } = parseFrontmatter(raw);
+  assert.equal(serializeFrontmatter(ItemFrontmatterSchema.parse(data), body, FRONTMATTER_ORDER), raw);
+
+  await vault.updateItem(item.key, { summary: "Saved by a zod 4 build" });
+  const saved = await fs.readFile(file, "utf8");
+  assert.match(saved, new RegExp(`^rank: ${BIG_RANK}$`, "m"));
+  assert.match(saved, new RegExp(`^    bytes: ${BIG_BYTES}$`, "m"));
+
+  // And through the write path's own input schema, as main accepted it.
+  await vault.updateItem(item.key, { rank: 2 ** 60 });
+  assert.equal(vault.getItem(item.key).rank, 2 ** 60);
+  // Still integers: a fraction is refused, as zod 3's .int() refused it.
+  await assert.rejects(vault.updateItem(item.key, { rank: 1.5 }), refusal("rank", "Invalid input: expected int, received number"));
+});
+
+test("estimate: .inf loads and round-trips, and the write path accepts Infinity", async () => {
+  const vault = await tmpVault();
+  const item = await vault.createItem({ project: "ACME", summary: "Unbounded" });
+  const file = vault.itemPath(item.key);
+  const raw = (await fs.readFile(file, "utf8")).replace(/^priority: medium$/m, "priority: medium\nestimate: .inf");
+  await fs.writeFile(file, raw, "utf8");
+
+  const { errors } = await vault.load();
+  assert.deepEqual(errors, []);
+  assert.equal(vault.getItem(item.key).estimate, Infinity);
+  const { data, body } = parseFrontmatter(raw);
+  assert.equal(serializeFrontmatter(ItemFrontmatterSchema.parse(data), body, FRONTMATTER_ORDER), raw);
+
+  await vault.updateItem(item.key, { summary: "Saved" });
+  assert.match(await fs.readFile(file, "utf8"), /^estimate: \.inf$/m);
+
+  const created = await vault.createItem({ project: "ACME", summary: "Also unbounded", estimate: Infinity });
+  assert.equal(created.estimate, Infinity);
+  // What zod 3 refused is still refused, with zod 4's wording for it.
+  await assert.rejects(vault.updateItem(item.key, { estimate: -1 }), refusal("estimate", "Too small: expected number to be >=0"));
+  await assert.rejects(
+    vault.updateItem(item.key, { estimate: Number.NaN }),
+    refusal("estimate", "Invalid input: expected number, received NaN"),
   );
 });

@@ -18,6 +18,7 @@ import {
   type Item,
 } from "./schema.js";
 import { formatZodError, isTickedFor, todayIso } from "./util.js";
+import { anyInteger } from "./zod3-numbers.js";
 import { VERSION } from "./version.js";
 import path from "node:path";
 
@@ -367,7 +368,7 @@ Don't use when: you want today's or this week's priorities — vault_get_agenda 
       linkMatch: z.enum(["substring", "exact"]).optional(),
       sort: z.enum(["work", "rank"]).default("work"),
       limit: z.number().int().min(1).max(500).default(100),
-      offset: z.number().int().min(0).default(0),
+      offset: anyInteger().min(0).default(0),
     }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -452,7 +453,7 @@ Don't use when: you want everything open, including what is blocked or taken —
       label: z.string().optional(),
       type: z.enum(ITEM_TYPES).optional(),
       limit: z.number().int().min(1).max(500).default(100),
-      offset: z.number().int().min(0).default(0),
+      offset: anyInteger().min(0).default(0),
     }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
