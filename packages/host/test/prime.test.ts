@@ -113,7 +113,8 @@ function fromTool(body: any): View {
  * A git-tracked vault with something in every section: an exact and two role
  * holds (one with a handoff and a later comment, one with none), ready items
  * in three categories and one waiting on a dependency, a needs-user item, a
- * review request from another project, and a friction note.
+ * review request from another project, a TV item asking TV for a review
+ * (which is not a review request), a friction note and an unreadable note.
  */
 async function busyVault(): Promise<{ root: string; keys: Record<string, string> }> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "tv-host-prime-"));
@@ -144,13 +145,22 @@ async function busyVault(): Promise<{ root: string; keys: Record<string, string>
   const ask = await v.createItem({ project: "TV", summary: "Ask", labels: ["needs-user"], status: "blocked", assignee: "orchestrator" });
   const review = await v.createItem({ project: "SA", summary: "Review me", labels: ["review-by:TV"] });
   await v.addComment(review.key, "Please look at the plan", "orchestrator@SA");
+  // A TV item asking TV to review it: both sides leave it out of
+  // reviewRequests, since it reaches TV through its own sections (TV-75).
+  // Blocked and unassigned, so it shows in no other section either.
+  const selfReview = await v.createItem({ project: "TV", summary: "Review myself", labels: ["review-by:TV"], status: "blocked" });
   await v.addScratch("friction: something was awkward");
   await v.addScratch("not friction");
+  // A note with broken YAML, so friction.unreadable is 1 and is compared (TV-75).
+  await fs.writeFile(path.join(root, "scratch", "11111111-1111-4111-8111-111111111111.md"), "---\nid: [\n---\n\nfriction: unreadable\n");
 
   git(root, "init", "-q");
   git(root, "add", "-A");
   git(root, "commit", "-q", "-m", "Seed");
-  return { root, keys: { mine: mine.key, theirs: theirs.key, quiet: quiet.key, ask: ask.key, review: review.key } };
+  return {
+    root,
+    keys: { mine: mine.key, theirs: theirs.key, quiet: quiet.key, ask: ask.key, review: review.key, selfReview: selfReview.key },
+  };
 }
 
 test("prime gives the same rows, order, matches, handoffs and counts as vault_prime", async (t) => {
@@ -195,7 +205,11 @@ test("prime gives the same rows, order, matches, handoffs and counts as vault_pr
   assert.equal(bare.ready.items.length, 3);
   assert.deepEqual(bare.needsUser.map((i) => i.key), [keys.ask]);
   assert.deepEqual(bare.reviewRequests.map((r) => r.item.key), [keys.review]);
-  assert.deepEqual(bare.friction, { open: 1, unreadable: 0 });
+  assert.ok(
+    svc.listItems({ project: "TV", label: "review-by:TV" }).items.some((i) => i.key === keys.selfReview && i.labels.includes("review-by:TV")),
+    "the self-review item exists, so leaving it out of reviewRequests is a real check",
+  );
+  assert.deepEqual(bare.friction, { open: 1, unreadable: 1 });
   assert.equal((await svc.prime({ project: "TV", agent: "core-worker@b" })).ready.items.length, 10);
 
   // Unlike the tool's reply, the rows are whole: a role row keeps its

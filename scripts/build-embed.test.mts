@@ -234,6 +234,16 @@ export async function resumable(svc: VaultService): Promise<Item[]> {
   return mine.map((h) => h.item);
 }
 
+export async function sign(svc: VaultService, key: string): Promise<Item[]> {
+  // TV-75: the author is an optional third argument, so a call written
+  // against v0.11.0's two-argument addComment still compiles.
+  const signed: Item = await svc.addComment(key, "Picked this up", "core-worker@x");
+  const unsigned: Item = await svc.addComment(key, "From the app");
+  // @ts-expect-error the author is a string
+  await svc.addComment(key, "Body", 42);
+  return [signed, unsigned];
+}
+
 export function firstOpen(snap: VaultSnapshot): Item | undefined {
   const projects: Project[] = snap.projects;
   void projects;
@@ -354,6 +364,15 @@ test("host.d.cts exports VaultService, host's types and core's data types, and n
   assert.deepEqual(
     declaredExports(path.join(outDir, "host.d.cts")),
     ["VaultService", ...HOST_SOURCE_TYPES, ...CORE_TYPES].sort(),
+  );
+});
+
+test("host.d.cts declares addComment's author as an optional third parameter", () => {
+  // TV-75. The consumer check above proves it types; this pins the shape an
+  // embedder reads in the file.
+  assert.match(
+    readFileSync(path.join(outDir, "host.d.cts"), "utf8"),
+    /\baddComment\(key: string, body: string, author\?: string\): Promise<Item>;/,
   );
 });
 
