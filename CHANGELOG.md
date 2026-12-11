@@ -9,6 +9,53 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Until 1.0.0
 the version is pre-1.0 semver: 1.0.0 is reserved for freezing the vault file
 format (`SCHEMA.md`) and the MCP tool names and shapes.
 
+## [0.12.0] - 2026-12-10
+
+Writes from separate processes on one vault no longer revert each other: every
+write to an existing item now takes a lock and re-reads the item from disk
+first. The lock only protects processes running 0.12.0 or later; a 0.11.0 or
+older build writing the same vault takes no lock. Embedders can also sign
+comments written through `VaultService`, and `rules.cjs` carries the HANDOFF
+rule.
+
+### Added
+
+- **`VaultService.addComment` takes an author.** `addComment(key, body,
+  author?)` in `host.cjs` signs the comment with the given name instead of
+  `"me"`. The name is trimmed; a blank one or one over 120 characters is
+  refused and nothing is written. Leaving it out keeps `"me"`, so two-argument
+  calls are unchanged. A `host.cjs` from 0.11.0 or earlier silently ignores
+  the third argument, and `typeof` cannot tell, so an embedder should check
+  the manifest's `version` first (`EMBED.md`, "Signing writes"). (#167)
+- **`isHandoff` in `rules.cjs`.** The rule `vault_prime` uses to recognise a
+  HANDOFF comment is now a core leaf, `todo-vault/handoff`, and is exported
+  from `rules.cjs` and `rules.d.cts`. It takes any `{ body: string }`. An
+  embedder that may load an older `rules.cjs` should check
+  `typeof rules.isHandoff === "function"`. (#168)
+
+### Changed
+
+- **Cross-process write lock.** Every write to an existing item (edits,
+  transitions, claims, ticks, comments, links, attachments and the manual
+  ordering) now takes `.write-lock/` at the vault root, re-reads the items it
+  changes from their files, writes, commits and releases. Before this, an MCP
+  server, the desktop app or an embedded `VaultService` could write back a
+  copy of an item read moments before another process changed it, undoing
+  that change: a comment once put a just-claimed item back to `todo`. Now a
+  write to one field never reverts another process's write to a different
+  field, and `vault_claim` is a real check-and-set between processes. Two
+  writes to the *same* field are still last-write-wins. The lock is an empty
+  directory, which git never tracks, so no build commits it. A lock whose
+  holder has died is broken after 15 seconds, and a writer that cannot get
+  the lock in 30 seconds fails with an error naming it rather than writing
+  unguarded. Creating, deleting, restoring and re-keying items, project files
+  and scratch notes are not covered. This replaces `SCHEMA.md`'s "no
+  lockfiles" rule; the item file format is unchanged. **Compatibility:** the
+  lock only protects processes on 0.12.0 or later. A 0.11.0 or older app, MCP
+  server or embed bundle takes no lock and does not re-read, so while one
+  writes the same vault it can still revert fields; update every writer, and
+  vendor a 0.12.0 bundle before relying on the lock. (#169)
+
 ## [0.11.0] - 2026-12-10
 
 A host can now get `vault_prime`'s session-start view from `VaultService`, and
