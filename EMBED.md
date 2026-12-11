@@ -172,7 +172,7 @@ characters (an assignee's limit), rejects and writes nothing.
 `createItem`, `updateItem` and `updateItems` already take `assignee` and
 `reporter` as ordinary fields.
 
-The `author` parameter first ships in the release after v0.11.0. A
+The `author` parameter first ships in v0.12.0. A
 `host.cjs` from v0.11.0 or earlier has a two-argument `addComment`, and
 JavaScript drops the extra argument without an error, so the comment is
 silently signed `"me"`. `typeof` cannot tell the two apart. An embedder that
@@ -314,8 +314,8 @@ mixed-build case, and the manifest's `version` and `sha` are what let
 SessionsAI show which build it is running.
 
 Concurrent writes from separate processes (an embedded `VaultService`, MCP
-servers, the desktop app) are guarded by the vault's write lock from the
-release after 0.11.0 (TV-79, SCHEMA.md "Concurrency"): each write to an
+servers, the desktop app) are guarded by the vault's write lock from
+v0.12.0 on (TV-79, SCHEMA.md "Concurrency"): each write to an
 existing item re-reads it from disk under `.write-lock/`, so a write to one
 field never reverts another process's write to a different field. Two writes
 to the *same* field stay last-write-wins: both land, the later one stays. A
