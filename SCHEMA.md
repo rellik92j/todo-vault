@@ -27,7 +27,8 @@ vault/
 │   └── scratch/
 │       └── 7c1f…e2-2026-10-01T14-02-11-123Z.md
 ├── jira-map.yaml            how this vault maps onto a Jira instance
-└── .counters.json           highest key issued per project
+├── .counters.json           highest key issued per project
+└── .write-lock/             empty; exists only while a write holds it (see Concurrency)
 ```
 
 `load()` reads `items/` and `projects/` and nothing else, so anything in
@@ -716,21 +717,46 @@ the ready set".
 
 ## Concurrency
 
-Three things may write to this vault: the app, the in-app assistant, and an
-external Claude. The defences are deliberately simple:
+Several processes may write to this vault at once: the app, any number of MCP
+servers (one per agent session), an embedding host such as SessionsAI's
+extension, and the CLI. The defences:
 
 - **Atomic writes.** Every write goes to a temp file in the same directory and
   is then renamed. A reader sees the old file or the new one, never a partial.
 - **Reload before write.** The MCP server reloads the vault before every
   mutation, so it never writes back stale state it read minutes ago.
+- **A write lock, and a fresh read under it.** Every write to an existing
+  item rewrites the whole file, so it must start from the file as it is now.
+  A reload is not enough for that: it reads every file in the vault, and on a
+  vault of a few hundred items another process can write one of them after
+  it was read and before the write lands, which the write then reverts (TV-79:
+  a comment on SA-436 undid a claim made 0.3 s before it). So each write to
+  existing items takes `.write-lock/` at the vault root, re-reads the items it
+  is about to change from their files, changes them, writes them, commits,
+  and releases the lock. The lock is an empty directory made with `mkdir`,
+  which fails atomically when it already exists; git does not track an empty
+  directory and `load()` ignores it, so no build of core ever reads or commits
+  it. A write waits for the lock, and breaks one older than 15 seconds as left
+  by a process that died holding it. After 30 seconds of waiting it gives up
+  with an error naming the lock rather than writing unguarded.
+  Covered: every edit, transition, claim, tick, comment, link and attachment
+  on existing items, and the manual ordering. Not covered: creating an item
+  (its key is claimed by an exclusive create instead), deletes and restores,
+  re-keys, project files and scratch notes.
+- **What is still last-write-wins.** Two writes to the *same field* of one
+  item both land, one after the other, and the later value is what stays: a
+  `summary` set by one process and then by another keeps the second. That is
+  the only loss between processes running a build with the lock. A build
+  older than the lock (0.11.0 and before) neither takes it nor re-reads, so a
+  write from one of those can still revert a field written moments before by
+  any process.
 - **Edits, not replacements, for labels.** `labels` on an update replaces the
   whole list, so adding one that way means reading the list first and writing
   it back, and a label another writer added since that read is lost.
   `updateItem` (and so `vault_update_item` and `vault set`) also takes
-  `addLabels` and `removeLabels`, resolved against the item as last loaded
-  (the MCP server reloads just before the call). That closes the gap between
-  a caller's read and its call, not a concurrent write during the call:
-  `updateItem` does not reload, so that is still last-write-wins. Adding a label already there, or removing one that is not, is a silent
+  `addLabels` and `removeLabels`, resolved against the item as re-read under
+  the write lock, so they keep a label another writer added at any time
+  before this write, during the call included. Adding a label already there, or removing one that is not, is a silent
   no-op, and the existing order is kept, so an edit that changes nothing does
   not mark a pushed item drifted. `labels` together with either of them is
   refused, as is a label named in both. These are input only: what is written
@@ -741,8 +767,11 @@ external Claude. The defences are deliberately simple:
 - **Git.** With `--git`, every write is committed. Last-write-wins is fine when
   every previous version is one `git revert` away.
 
-Deliberately absent: lockfiles. For a single-user tracker they cost more in
-stale-lock recovery than they save.
+The lock used to be deliberately absent, on the grounds that for a
+single-user tracker stale-lock recovery would cost more than it saved. Several
+agents writing one vault at once changed that: a lost claim lets two workers
+take one item. The recovery cost is kept small by holding the lock only for
+one write and its commit, and by breaking it on age rather than asking anyone.
 
 ## Extending it
 

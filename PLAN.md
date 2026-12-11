@@ -5307,7 +5307,8 @@ exclusive-create marker. The user rescoped it after the trial: across about
 each worker's key. So the claim is a reload-then-check inside one process.
 The MCP server reloads just before the call, but two processes claiming one
 item in the same instant can both pass, and the later write wins. The tool
-description says so, and so does the doc comment. Readiness is not checked
+description says so, and so does the doc comment. (Superseded by TV-79, at the
+end of this file: a claim now runs under the vault's write lock.) Readiness is not checked
 either: whether every `blocked-by` link is closed is TV-4's question, and a
 claim stays an ownership operation.
 
@@ -5682,3 +5683,91 @@ a mixed ranked and unranked project matching `boardColumns`.
 description's new wording. `ordering.test.ts`: the comparator alone, and a
 one-project column equal to the items sorted by it. Not verified: the desktop
 app, which still carries its own copy of the board's comparator until TV-56.
+
+## A write starts from the item on disk, under a write lock ✅ built
+
+Two MCP servers on the agent vault lost an update (TV-79). A subagent's server
+claimed SA-436 at 00:35:51.881Z (vault commit `deb92df3`). The SA
+orchestrator's server commented on it at 00:35:52.208Z (`ca211f9d`), and that
+commit's diff put `status` back to `todo` and dropped `assignee` and
+`startDate`. Only the comment should have changed.
+
+**The cause.** Every item write builds the whole item from the copy in the
+Vault's in-memory index and writes all of it back. The MCP server reloads
+that index before each call, but the reload reads every file in the vault, one
+after another, and on a vault of a few hundred items that takes long enough
+for another process to write a file after it was read. The comment was merged
+into a copy of SA-436 read before the claim landed and written back whole, so
+it carried the old status and assignee with it. Nothing in core went back to
+the file between the reload and the write, and nothing stopped two processes
+from interleaving their read-modify-write. There is no other cache, and the
+file watcher plays no part (it is the desktop's, and only triggers reloads).
+
+**The fix, in two parts.** Either alone leaves a hole.
+
+- *A fresh read just before the change.* `freshWrite(keys, fn)` re-reads the
+  named items from their files into the index, then runs the write. That
+  shrinks the window from a whole-vault load to a few milliseconds, but does
+  not close it.
+- *A cross-process lock around the read, write and commit.* `.write-lock/` at
+  the vault root, made with `mkdir`, which fails with `EEXIST` atomically. An
+  empty directory because git does not track one: a build without the lock
+  that runs `git add -A` while it is held commits nothing of it. Held for one
+  write and its commit; waiters retry with jitter. One older than 15 s is
+  taken as left by a dead process and broken, renamed aside first so two
+  waiters cannot both break it, and with an inode check so a breaker that
+  raced a fresh lock puts it back, and a slow holder's release cannot remove
+  its successor's lock. After 30 s a waiter gives up with an error naming the
+  lock rather than writing unguarded. No new dependency.
+
+An mtime compare-and-retry without a lock was the alternative. It needs no
+stale-lock recovery, but leaves a window between the compare and the rename,
+and every write method would need restructuring into a retryable closure. The
+lock needs only the wrapper.
+
+**Re-entrancy.** `transition` calls `updateItem`, `addComment` calls
+`addComments`, `addLink` reaches `addLinks`. A nested write would wait on its
+own lock forever, so `freshWrite` marks its call chain with an
+`AsyncLocalStorage` and a nested write runs inside the outer one. Two
+unrelated calls in one process are separate chains and take turns like two
+processes, which also covers two Vault instances in one process (how most of
+the tests stand in for two servers).
+
+**Covered.** `updateItem` (and so `transition`), `updateItems`,
+`addDependencies`, `claim`, `tickItem`, `untickItem`, `addComments`
+(`addComment`), `addLinks` (`addLink`, `addLinkIfNew`; the `item` targets it
+validates are re-read too), `removeLink`, `relabelLink`, `addAttachment` (the
+item write only, not the copy, which can be slow), `markPushed`, and
+`moveItem`, which re-reads the whole vault because `renumber` may rewrite
+every item in a project. A claim is now a real check-and-set among builds that
+have the lock, which supersedes "Claiming is one call, and still not a lock".
+
+**Not covered, filed separately.** Creating an item needs none (its key is
+claimed by an exclusive create). Deletes, restores, re-keys, project files and
+scratch notes are still unguarded read-modify-writes.
+
+**What stays last-write-wins.** Two writes to the same field both land in
+turn, and the later value stays. SA-436's conflict handling relies on that
+being the only loss. A build older than the lock (0.11.0 and before) neither
+takes it nor re-reads, so while one of those writes the vault, a write from it
+can still revert a field another process wrote moments before. SCHEMA.md's
+Concurrency section says the same.
+
+**What an older build does with what this writes.** Nothing new is written to
+any item. The lock directory is ignored by `load()`, by the desktop watcher
+(which watches `items/`, `projects/` and `scratch/`), and by git while empty.
+
+**Tests.** `concurrent-writes.test.ts`, whose write tests failed before the
+fix: two Vault instances on one folder, both loaded before either writes,
+reproduce SA-436 (a claim, then a comment from the other) and the same for
+priority, labels, links and a transition; a claim refused when the other
+instance claimed since it loaded; a comment refused on an item the other
+deleted; eight comments and eight label adds from the two instances
+interleaved with `Promise.all`; and six CLI processes started at once on one
+item (a claim, three comments, two label adds). The lock alone: a stale lock
+is broken and the write goes ahead; a live one makes a writer wait and then
+time out naming the lock; a release after being broken leaves the new
+holder's lock alone. Not verified: the desktop app, and a real pair of MCP
+servers on the agent vault; the lock on a network share, or on a filesystem
+that reports every `ino` as 0, where the inode checks fall back to trusting
+the rename.

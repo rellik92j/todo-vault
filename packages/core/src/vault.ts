@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -58,6 +59,7 @@ import {
   toPosixPath,
   writeFileAtomic,
 } from "./util.js";
+import { acquireWriteLock, WRITE_LOCK_DIR, WriteLockTimeoutError } from "./write-lock.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -273,6 +275,8 @@ export class Vault {
   private projects = new Map<string, Project>();
   private loaded = false;
   private lastCommitError?: string;
+  /** Set inside freshWrite, so a nested write knows the lock is already held. */
+  private readonly writing = new AsyncLocalStorage<true>();
 
   constructor(root: string, options: VaultOptions = {}) {
     this.root = path.resolve(root);
@@ -389,6 +393,24 @@ export class Vault {
     errors: string[];
     notices: string[];
   }> {
+    const read = await this.readIndex();
+    this.swapIndex(read);
+    return { items: this.items.size, projects: this.projects.size, errors: read.errors, notices: read.notices };
+  }
+
+  /** Swapped in synchronously, so no `await` falls between it and a caller's next step. */
+  private swapIndex(read: { items: Map<string, Item>; projects: Map<string, Project> }): void {
+    this.items = read.items;
+    this.projects = read.projects;
+    this.loaded = true;
+  }
+
+  private async readIndex(): Promise<{
+    items: Map<string, Item>;
+    projects: Map<string, Project>;
+    errors: string[];
+    notices: string[];
+  }> {
     const errors: string[] = [];
     // Loaded, but carrying frontmatter keys this build does not know. Kept and
     // written back (see ItemFrontmatterSchema), so not errors. `vault doctor`
@@ -432,10 +454,91 @@ export class Vault {
       }
     }
 
-    this.items = items;
-    this.projects = projects;
-    this.loaded = true;
-    return { items: this.items.size, projects: this.projects.size, errors, notices };
+    return { items, projects, errors, notices };
+  }
+
+  /**
+   * Run one read-modify-write of existing items under the vault's write lock,
+   * on copies of them read from disk just now (TV-79).
+   *
+   * Every item write builds the whole item from the copy in `this.items` and
+   * writes all of it back. That copy is as old as this process's last
+   * `load()`: the MCP server reloads before each call, but a full load reads
+   * every file in the vault, and on a vault of a few hundred items that takes
+   * long enough for another process to write one of them after it was read.
+   * The write then put back the old values of every field it did not mean to
+   * touch. That is how a comment on SA-436 undid a claim made 0.3s earlier.
+   *
+   * So the items a write is about to change are re-read from their files after
+   * the lock is taken, and the lock is held until the write and its commit are
+   * done. Another process running this build cannot write in between, so a
+   * change to one field never reverts a change to another. Two writes to the
+   * same field still both land, in turn, and the later one is what stays.
+   *
+   * `"all"` re-reads the whole vault, for a write that touches items beyond
+   * the ones it names (`moveItem` may respace a project's ranks).
+   *
+   * Re-entrant within one call chain (transition calls updateItem, addComment
+   * calls addComments), so an inner write runs inside the outer one's lock
+   * rather than waiting on it forever. Two unrelated calls in one process are
+   * separate chains and take turns like two processes.
+   */
+  private async freshWrite<T>(keys: readonly string[] | "all", fn: () => Promise<T>): Promise<T> {
+    if (this.writing.getStore()) return fn();
+    return this.writing.run(true, async () => {
+      let release: () => Promise<void>;
+      try {
+        release = await acquireWriteLock(path.join(this.root, WRITE_LOCK_DIR));
+      } catch (err) {
+        if (err instanceof WriteLockTimeoutError) throw new VaultError(err.message);
+        throw err;
+      }
+      try {
+        if (keys === "all") {
+          // Re-read only a vault that was loaded: an unloaded one still refuses.
+          if (this.loaded) this.swapIndex(await this.readIndex());
+        } else {
+          const fresh = await this.readItemFiles(keys);
+          // Applied and then fn started with no await between, so a load()
+          // finishing elsewhere in this process cannot swap an older index in.
+          for (const [key, item] of fresh) {
+            if (item) this.items.set(key, item);
+            else this.items.delete(key);
+          }
+        }
+        return await fn();
+      } finally {
+        await release();
+      }
+    });
+  }
+
+  /**
+   * The current file of each key, or `null` for one that is no longer on disk
+   * (deleted or re-keyed by another process). A file that will not parse is
+   * left out, so the index keeps whatever it had, as `load()` would have.
+   */
+  private async readItemFiles(keys: readonly string[]): Promise<Map<string, Item | null>> {
+    const fresh = new Map<string, Item | null>();
+    await Promise.all(
+      [...new Set(keys)].filter((key) => ITEM_KEY_RE.test(key)).map(async (key) => {
+        let raw: string;
+        try {
+          raw = await fs.readFile(this.itemPath(key), "utf8");
+        } catch (err) {
+          if (hasErrorCode(err, "ENOENT")) fresh.set(key, null);
+          return;
+        }
+        try {
+          const { data, body } = parseFrontmatter(raw);
+          const parsed = ItemFrontmatterSchema.parse(data);
+          if (parsed.key === key) fresh.set(key, { ...parsed, description: body });
+        } catch {
+          // As in load(): reported there, not here.
+        }
+      }),
+    );
+    return fresh;
   }
 
   private assertLoaded(): void {
@@ -1000,24 +1103,26 @@ export class Vault {
   /**
    * `rawPatch` is an UpdateItemInput, optionally with `addLabels` and
    * `removeLabels` (see LabelEdits). Those two are resolved against the item
-   * as last loaded (the MCP server reloads just before the call), so a caller
-   * adding one label never has to read the list first and cannot clobber a
-   * label another writer added since the caller's own read. This does not
-   * reload, so a write landing during the call is still last-write-wins.
+   * as it is on disk at the moment of the write (freshWrite re-reads it under
+   * the write lock), so a caller adding one label never has to read the list
+   * first and cannot clobber a label another writer added, even one added
+   * during this call by another process on this build.
    * Passing them together with `labels` is refused: a replace and an
    * edit of the same list in one call has no single obvious meaning.
    */
   async updateItem(key: string, rawPatch: unknown): Promise<Item> {
-    // Drift is recomputed in persist(), not here: addLink and removeLink never
-    // come through this method, and a rule at this level silently skipped them.
-    const { patch, dependsOn } = this.applyDependsOnEdits(key, this.applyLabelEdits(key, rawPatch));
-    return this.persist(this.mergeUpdate(key, patch, dependsOn), `Update ${key}`);
+    return this.freshWrite([key], async () => {
+      // Drift is recomputed in persist(), not here: addLink and removeLink never
+      // come through this method, and a rule at this level silently skipped them.
+      const { patch, dependsOn } = this.applyDependsOnEdits(key, this.applyLabelEdits(key, rawPatch));
+      return this.persist(this.mergeUpdate(key, patch, dependsOn), `Update ${key}`);
+    });
   }
 
   /**
    * Turns `addDependsOn`/`removeDependsOn` (see DependsOnEdits) into the
    * edited `dependsOn` list, by the same rules as applyLabelEdits: resolved
-   * against the item as last loaded, a no-op add or remove is silent, and a
+   * against the item as re-read under the write lock, a no-op add or remove is silent, and a
    * key in both lists, or either list beside `dependsOn`, is refused.
    *
    * The list comes back beside the patch rather than inside it, because the
@@ -1105,47 +1210,49 @@ export class Vault {
    * be acceptable.
    */
   async updateItems(keys: string[], rawPatch: unknown): Promise<BulkUpdateResult> {
-    this.assertLoaded();
-    const patch = BulkUpdateInput.parse(rawPatch);
+    return this.freshWrite(keys, async () => {
+      this.assertLoaded();
+      const patch = BulkUpdateInput.parse(rawPatch);
 
-    const candidates: Item[] = [];
-    const skipped: Array<{ key: string; reason: string }> = [];
+      const candidates: Item[] = [];
+      const skipped: Array<{ key: string; reason: string }> = [];
 
-    for (const key of keys) {
-      try {
-        const resolved: Record<string, unknown> = { ...patch };
-        if (patch.labels) {
-          const existing = this.getItem(key);
-          resolved.labels = resolveLabels(existing.labels, patch.labels);
+      for (const key of keys) {
+        try {
+          const resolved: Record<string, unknown> = { ...patch };
+          if (patch.labels) {
+            const existing = this.getItem(key);
+            resolved.labels = resolveLabels(existing.labels, patch.labels);
+          }
+          candidates.push(this.mergeUpdate(key, resolved));
+        } catch (err) {
+          skipped.push({
+            key,
+            reason: err instanceof VaultError ? err.message : formatZodError(err),
+          });
         }
-        candidates.push(this.mergeUpdate(key, resolved));
-      } catch (err) {
-        skipped.push({
-          key,
-          reason: err instanceof VaultError ? err.message : formatZodError(err),
-        });
       }
-    }
 
-    const updated: Item[] = [];
-    try {
-      for (const next of candidates) {
-        updated.push(await this.writeAndIndex(markDriftIfChanged(next)));
+      const updated: Item[] = [];
+      try {
+        for (const next of candidates) {
+          updated.push(await this.writeAndIndex(markDriftIfChanged(next)));
+        }
+      } finally {
+        // A genuine I/O failure partway through still commits whatever reached
+        // disk before rethrowing — leaving written-but-uncommitted files would
+        // put a hole in the audit trail --git exists to provide, and the
+        // validation pass above means a failure here is a disk problem rather
+        // than a rejected edit.
+        if (updated.length) {
+          const message =
+            updated.length === 1 ? `Update ${updated[0].key}` : `Update ${updated.length} items`;
+          await this.commit(message);
+        }
       }
-    } finally {
-      // A genuine I/O failure partway through still commits whatever reached
-      // disk before rethrowing — leaving written-but-uncommitted files would
-      // put a hole in the audit trail --git exists to provide, and the
-      // validation pass above means a failure here is a disk problem rather
-      // than a rejected edit.
-      if (updated.length) {
-        const message =
-          updated.length === 1 ? `Update ${updated[0].key}` : `Update ${updated.length} items`;
-        await this.commit(message);
-      }
-    }
 
-    return { updated, skipped };
+      return { updated, skipped };
+    });
   }
 
   /**
@@ -1168,49 +1275,51 @@ export class Vault {
     additions: ReadonlyArray<{ key: string; add: readonly string[] }>,
     message: string,
   ): Promise<BulkUpdateResult> {
-    this.assertLoaded();
-    const originals = new Map<string, Item>();
-    const candidates: Item[] = [];
-    const skipped: Array<{ key: string; reason: string }> = [];
+    return this.freshWrite(additions.map((a) => a.key), async () => {
+      this.assertLoaded();
+      const originals = new Map<string, Item>();
+      const candidates: Item[] = [];
+      const skipped: Array<{ key: string; reason: string }> = [];
 
-    for (const { key, add } of additions) {
+      for (const { key, add } of additions) {
+        try {
+          const existing = this.getItem(key);
+          const fresh = add.filter((dep) => !existing.dependsOn.includes(dep));
+          if (!fresh.length) continue;
+          // Passed as the edited list, not a { dependsOn } replacement: a
+          // replacement shape-checks every key, and would skip an item that
+          // already holds a hand-malformed entry.
+          const next = this.mergeUpdate(key, {}, [...existing.dependsOn, ...fresh]);
+          if (!originals.has(key)) originals.set(key, existing);
+          this.items.set(key, next);
+          candidates.push(next);
+        } catch (err) {
+          skipped.push({
+            key,
+            reason: err instanceof VaultError ? err.message : formatZodError(err),
+          });
+        }
+      }
+
+      // The last candidate for a key holds every addition made to it.
+      const finals = [...new Map(candidates.map((c) => [c.key, c])).values()];
+      const updated: Item[] = [];
       try {
-        const existing = this.getItem(key);
-        const fresh = add.filter((dep) => !existing.dependsOn.includes(dep));
-        if (!fresh.length) continue;
-        // Passed as the edited list, not a { dependsOn } replacement: a
-        // replacement shape-checks every key, and would skip an item that
-        // already holds a hand-malformed entry.
-        const next = this.mergeUpdate(key, {}, [...existing.dependsOn, ...fresh]);
-        if (!originals.has(key)) originals.set(key, existing);
-        this.items.set(key, next);
-        candidates.push(next);
-      } catch (err) {
-        skipped.push({
-          key,
-          reason: err instanceof VaultError ? err.message : formatZodError(err),
-        });
+        for (const next of finals) {
+          updated.push(await this.writeAndIndex(markDriftIfChanged(next)));
+        }
+      } finally {
+        // Anything not written goes back to what is on disk, so the index never
+        // holds a dependency the files do not.
+        const written = new Set(updated.map((i) => i.key));
+        for (const [key, original] of originals) {
+          if (!written.has(key)) this.items.set(key, original);
+        }
+        if (updated.length) await this.commit(message);
       }
-    }
 
-    // The last candidate for a key holds every addition made to it.
-    const finals = [...new Map(candidates.map((c) => [c.key, c])).values()];
-    const updated: Item[] = [];
-    try {
-      for (const next of finals) {
-        updated.push(await this.writeAndIndex(markDriftIfChanged(next)));
-      }
-    } finally {
-      // Anything not written goes back to what is on disk, so the index never
-      // holds a dependency the files do not.
-      const written = new Set(updated.map((i) => i.key));
-      for (const [key, original] of originals) {
-        if (!written.has(key)) this.items.set(key, original);
-      }
-      if (updated.length) await this.commit(message);
-    }
-
-    return { updated, skipped };
+      return { updated, skipped };
+    });
   }
 
   async transition(key: string, status: Status): Promise<Item> {
@@ -1229,34 +1338,37 @@ export class Vault {
    * a success that writes nothing and reports `alreadyHeld`, so a worker that
    * crashed between its claim and its own check can simply claim again.
    *
-   * This is a check against the vault as last loaded, not a lock. The MCP
-   * server reloads just before calling it, but two processes claiming the same
-   * item in the same instant can both pass the check, and the later write
-   * wins. Readiness (open blocked-by links) is not checked here either.
+   * The check runs on the item as re-read from disk under the vault's write
+   * lock (freshWrite), so of two processes on this build claiming the same
+   * item at once, the second is refused. A process on an older build takes
+   * no lock, and against one of those the later write still wins. Readiness
+   * (open blocked-by links) is not checked here.
    */
   async claim(key: string, agent: string): Promise<{ item: Item; alreadyHeld: boolean }> {
-    const name = agent.trim();
-    if (!name) throw new VaultError("An agent name is required to claim an item.");
-    if (name.length > 120) {
-      throw new VaultError("An agent name can be at most 120 characters, the same as an assignee.");
-    }
-    const existing = this.getItem(key);
-    const holder = existing.assignee?.trim() || undefined;
+    return this.freshWrite([key], async () => {
+      const name = agent.trim();
+      if (!name) throw new VaultError("An agent name is required to claim an item.");
+      if (name.length > 120) {
+        throw new VaultError("An agent name can be at most 120 characters, the same as an assignee.");
+      }
+      const existing = this.getItem(key);
+      const holder = existing.assignee?.trim() || undefined;
 
-    if (holder && holder !== name) {
-      throw new VaultError(`${key} is already claimed by ${holder} (status ${existing.status}).`);
-    }
-    if (holder === name && existing.status === "in_progress") {
-      return { item: existing, alreadyHeld: true };
-    }
-    if (existing.status !== "todo") {
-      throw new VaultError(`${key} is ${existing.status}, not todo, so it cannot be claimed.`);
-    }
-    const item = await this.persist(
-      this.mergeUpdate(key, { assignee: name, status: "in_progress" }),
-      `Claim ${key} for ${name}`,
-    );
-    return { item, alreadyHeld: false };
+      if (holder && holder !== name) {
+        throw new VaultError(`${key} is already claimed by ${holder} (status ${existing.status}).`);
+      }
+      if (holder === name && existing.status === "in_progress") {
+        return { item: existing, alreadyHeld: true };
+      }
+      if (existing.status !== "todo") {
+        throw new VaultError(`${key} is ${existing.status}, not todo, so it cannot be claimed.`);
+      }
+      const item = await this.persist(
+        this.mergeUpdate(key, { assignee: name, status: "in_progress" }),
+        `Claim ${key} for ${name}`,
+      );
+      return { item, alreadyHeld: false };
+    });
   }
 
   /**
@@ -1276,22 +1388,24 @@ export class Vault {
    * frontmatter is already the authoritative record.
    */
   async tickItem(key: string, on: string = todayIso()): Promise<Item> {
-    const existing = this.getItem(key);
-    if (existing.cadence === "none") {
-      throw new VaultError(
-        `${key} has no cadence, so a tick has no period to apply to. Give it one ` +
-          `(${CADENCES.filter((c) => c !== "none").join("|")}), or transition it to done instead.`,
-      );
-    }
-    if (existing.completions.includes(on)) return existing;
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      if (existing.cadence === "none") {
+        throw new VaultError(
+          `${key} has no cadence, so a tick has no period to apply to. Give it one ` +
+            `(${CADENCES.filter((c) => c !== "none").join("|")}), or transition it to done instead.`,
+        );
+      }
+      if (existing.completions.includes(on)) return existing;
 
-    // Sorted so the file stays stable regardless of the order ticks arrive in —
-    // backfilling a missed day should not reshuffle the whole list in the diff.
-    const completions = [...existing.completions, on].sort();
-    return this.persist(
-      { ...existing, completions, updated: nowIso() },
-      `Complete ${key} (${existing.cadence} ${on})`,
-    );
+      // Sorted so the file stays stable regardless of the order ticks arrive in —
+      // backfilling a missed day should not reshuffle the whole list in the diff.
+      const completions = [...existing.completions, on].sort();
+      return this.persist(
+        { ...existing, completions, updated: nowIso() },
+        `Complete ${key} (${existing.cadence} ${on})`,
+      );
+    });
   }
 
   /**
@@ -1302,17 +1416,19 @@ export class Vault {
    * cadence should not strand the completions it already accumulated.
    */
   async untickItem(key: string, on: string = todayIso()): Promise<Item> {
-    const existing = this.getItem(key);
-    if (!existing.completions.includes(on)) return existing;
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      if (!existing.completions.includes(on)) return existing;
 
-    return this.persist(
-      {
-        ...existing,
-        completions: existing.completions.filter((done) => done !== on),
-        updated: nowIso(),
-      },
-      `Undo completion of ${key} (${on})`,
-    );
+      return this.persist(
+        {
+          ...existing,
+          completions: existing.completions.filter((done) => done !== on),
+          updated: nowIso(),
+        },
+        `Undo completion of ${key} (${on})`,
+      );
+    });
   }
 
   async addComment(key: string, body: string, author = "me"): Promise<Item> {
@@ -1332,49 +1448,51 @@ export class Vault {
    * named twice gets one comment.
    */
   async addComments(keys: string[], body: string, author = "me"): Promise<Item[]> {
-    this.assertLoaded();
-    if (keys.length === 0) {
-      throw new VaultError("Name at least one item to comment on");
-    }
-    const unique = [...new Set(keys)];
-    // One key keeps getItem's own message, with its "did you mean" hint.
-    if (unique.length === 1) this.getItem(unique[0]);
-    const unknown = unique.filter((k) => !this.items.has(k));
-    if (unknown.length) {
-      throw new VaultError(
-        `No comment was added. ${unknown.length === 1 ? "This item does" : "These items do"} not exist: ${unknown.join(", ")}`,
-      );
-    }
-    const text = body.trim();
-    if (!text) {
-      throw new VaultError("A comment needs a body");
-    }
-
-    const at = nowIso();
-    const candidates = unique.map((k) => {
-      const existing = this.getItem(k);
-      return {
-        ...existing,
-        comments: [...existing.comments, { author, at, body: text }],
-        updated: at,
-      };
-    });
-
-    const written: Item[] = [];
-    try {
-      for (const next of candidates) {
-        written.push(await this.writeAndIndex(markDriftIfChanged(next)));
+    return this.freshWrite(keys, async () => {
+      this.assertLoaded();
+      if (keys.length === 0) {
+        throw new VaultError("Name at least one item to comment on");
       }
-    } finally {
-      // As in updateItems: an I/O failure partway still commits what reached
-      // disk, so the history has no written-but-uncommitted hole.
-      if (written.length) {
-        await this.commit(
-          written.length === 1 ? `Comment on ${written[0].key}` : `Comment on ${written.length} items`,
+      const unique = [...new Set(keys)];
+      // One key keeps getItem's own message, with its "did you mean" hint.
+      if (unique.length === 1) this.getItem(unique[0]);
+      const unknown = unique.filter((k) => !this.items.has(k));
+      if (unknown.length) {
+        throw new VaultError(
+          `No comment was added. ${unknown.length === 1 ? "This item does" : "These items do"} not exist: ${unknown.join(", ")}`,
         );
       }
-    }
-    return written;
+      const text = body.trim();
+      if (!text) {
+        throw new VaultError("A comment needs a body");
+      }
+
+      const at = nowIso();
+      const candidates = unique.map((k) => {
+        const existing = this.getItem(k);
+        return {
+          ...existing,
+          comments: [...existing.comments, { author, at, body: text }],
+          updated: at,
+        };
+      });
+
+      const written: Item[] = [];
+      try {
+        for (const next of candidates) {
+          written.push(await this.writeAndIndex(markDriftIfChanged(next)));
+        }
+      } finally {
+        // As in updateItems: an I/O failure partway still commits what reached
+        // disk, so the history has no written-but-uncommitted hole.
+        if (written.length) {
+          await this.commit(
+            written.length === 1 ? `Comment on ${written[0].key}` : `Comment on ${written.length} items`,
+          );
+        }
+      }
+      return written;
+    });
   }
 
   async addLink(
@@ -1416,63 +1534,65 @@ export class Vault {
     key: string,
     links: Array<{ type: string; target: string; label?: string }>,
   ): Promise<{ item: Item; results: Array<{ type: string; target: string; label?: string; added: boolean }> }> {
-    const existing = this.getItem(key);
-    if (links.length === 0) {
-      throw new VaultError("Name at least one link to add");
-    }
-    const missing = [
-      ...new Set(links.filter((l) => l.type === "item" && !this.items.has(l.target)).map((l) => l.target)),
-    ];
-    if (missing.length === 1 && links.length === 1) {
-      throw new VaultError(`Cannot link to ${missing[0]} — no such item in this vault`);
-    }
-    if (missing.length) {
-      throw new VaultError(
-        `No link was added. ${missing.length === 1 ? "This item does" : "These items do"} not exist in this vault: ${missing.join(", ")}`,
-      );
-    }
+    return this.freshWrite([key, ...links.filter((l) => l.type === "item").map((l) => l.target)], async () => {
+      const existing = this.getItem(key);
+      if (links.length === 0) {
+        throw new VaultError("Name at least one link to add");
+      }
+      const missing = [
+        ...new Set(links.filter((l) => l.type === "item" && !this.items.has(l.target)).map((l) => l.target)),
+      ];
+      if (missing.length === 1 && links.length === 1) {
+        throw new VaultError(`Cannot link to ${missing[0]} — no such item in this vault`);
+      }
+      if (missing.length) {
+        throw new VaultError(
+          `No link was added. ${missing.length === 1 ? "This item does" : "These items do"} not exist in this vault: ${missing.join(", ")}`,
+        );
+      }
 
-    const identity = (l: { type: string; target: string; label?: string }) =>
-      JSON.stringify([l.type, l.target, l.label ?? ""]);
-    const seen = new Set(existing.links.map(identity));
-    const at = nowIso();
-    const stored: Array<Record<string, unknown>> = [];
-    const results = links.map((link) => {
-      const id = identity(link);
-      const added = !seen.has(id);
-      if (added) {
-        seen.add(id);
-        // Built from the known input fields rather than by spreading `link`.
-        // Stored links keep fields from a newer build (TV-11), so the link
-        // schema no longer rejects an extra key, and a spread would write
-        // whatever else the caller's object carried (the desktop IPC handler
-        // passes the renderer's through unchecked). Keeping unknown fields is
-        // for what is already on disk, not for keys a caller hands in.
-        stored.push({
+      const identity = (l: { type: string; target: string; label?: string }) =>
+        JSON.stringify([l.type, l.target, l.label ?? ""]);
+      const seen = new Set(existing.links.map(identity));
+      const at = nowIso();
+      const stored: Array<Record<string, unknown>> = [];
+      const results = links.map((link) => {
+        const id = identity(link);
+        const added = !seen.has(id);
+        if (added) {
+          seen.add(id);
+          // Built from the known input fields rather than by spreading `link`.
+          // Stored links keep fields from a newer build (TV-11), so the link
+          // schema no longer rejects an extra key, and a spread would write
+          // whatever else the caller's object carried (the desktop IPC handler
+          // passes the renderer's through unchecked). Keeping unknown fields is
+          // for what is already on disk, not for keys a caller hands in.
+          stored.push({
+            type: link.type,
+            target: link.target,
+            ...(link.label !== undefined ? { label: link.label } : {}),
+            addedAt: at,
+          });
+        }
+        return {
           type: link.type,
           target: link.target,
           ...(link.label !== undefined ? { label: link.label } : {}),
-          addedAt: at,
-        });
-      }
-      return {
-        type: link.type,
-        target: link.target,
-        ...(link.label !== undefined ? { label: link.label } : {}),
-        added,
-      };
-    });
-    if (stored.length === 0) return { item: existing, results };
+          added,
+        };
+      });
+      if (stored.length === 0) return { item: existing, results };
 
-    const item = await this.persist(
-      {
-        ...existing,
-        links: [...existing.links, ...stored] as Item["links"],
-        updated: at,
-      },
-      stored.length === 1 ? `Link ${key} -> ${stored[0].target}` : `Link ${key} -> ${stored.length} targets`,
-    );
-    return { item, results };
+      const item = await this.persist(
+        {
+          ...existing,
+          links: [...existing.links, ...stored] as Item["links"],
+          updated: at,
+        },
+        stored.length === 1 ? `Link ${key} -> ${stored[0].target}` : `Link ${key} -> ${stored.length} targets`,
+      );
+      return { item, results };
+    });
   }
 
   /**
@@ -1498,18 +1618,20 @@ export class Vault {
     type?: Item["links"][number]["type"],
     label?: string,
   ): Promise<Item> {
-    const existing = this.getItem(key);
-    const matches = (l: Item["links"][number]) =>
-      l.target === target &&
-      (type === undefined || l.type === type) &&
-      (label === undefined || (l.label ?? "") === label);
-    const matched = existing.links.filter(matches);
-    if (matched.length === 0) throw noSuchLink(key, target, type, label);
-    if (matched.length > 1 && (type === undefined || label === undefined)) {
-      throw ambiguousLinks(key, target, type, matched, "remove");
-    }
-    const links = existing.links.filter((l) => !matches(l));
-    return this.persist({ ...existing, links, updated: nowIso() }, `Unlink ${key} -> ${target}`);
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      const matches = (l: Item["links"][number]) =>
+        l.target === target &&
+        (type === undefined || l.type === type) &&
+        (label === undefined || (l.label ?? "") === label);
+      const matched = existing.links.filter(matches);
+      if (matched.length === 0) throw noSuchLink(key, target, type, label);
+      if (matched.length > 1 && (type === undefined || label === undefined)) {
+        throw ambiguousLinks(key, target, type, matched, "remove");
+      }
+      const links = existing.links.filter((l) => !matches(l));
+      return this.persist({ ...existing, links, updated: nowIso() }, `Unlink ${key} -> ${target}`);
+    });
   }
 
   /**
@@ -1535,39 +1657,41 @@ export class Vault {
     key: string,
     link: { type: Item["links"][number]["type"]; target: string; label?: string; newLabel: string },
   ): Promise<{ item: Item; changed: boolean }> {
-    const existing = this.getItem(key);
-    const { type, target, label, newLabel } = link;
-    const candidates = existing.links
-      .map((l, index) => ({ l, index }))
-      .filter(({ l }) => l.type === type && l.target === target);
-    const matched = candidates.filter(({ l }) => label === undefined || (l.label ?? "") === label);
-    if (matched.length === 0) throw noSuchLink(key, target, type, label);
-    if (matched.length > 1) {
-      throw ambiguousLinks(
-        key,
-        target,
-        type,
-        matched.map(({ l }) => l),
-        "relabel",
-      );
-    }
-    const { l: old, index } = matched[0];
-    if ((old.label ?? "") === newLabel) return { item: existing, changed: false };
-    if (candidates.some(({ l }) => (l.label ?? "") === newLabel)) {
-      const taken = newLabel === "" ? "an unlabelled" : `a "${newLabel}"`;
-      throw new VaultError(`${key} already has ${taken} ${type} link to ${target}`);
-    }
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      const { type, target, label, newLabel } = link;
+      const candidates = existing.links
+        .map((l, index) => ({ l, index }))
+        .filter(({ l }) => l.type === type && l.target === target);
+      const matched = candidates.filter(({ l }) => label === undefined || (l.label ?? "") === label);
+      if (matched.length === 0) throw noSuchLink(key, target, type, label);
+      if (matched.length > 1) {
+        throw ambiguousLinks(
+          key,
+          target,
+          type,
+          matched.map(({ l }) => l),
+          "relabel",
+        );
+      }
+      const { l: old, index } = matched[0];
+      if ((old.label ?? "") === newLabel) return { item: existing, changed: false };
+      if (candidates.some(({ l }) => (l.label ?? "") === newLabel)) {
+        const taken = newLabel === "" ? "an unlabelled" : `a "${newLabel}"`;
+        throw new VaultError(`${key} already has ${taken} ${type} link to ${target}`);
+      }
 
-    // A copy of the stored entry at the same index keeps addedAt, the link's
-    // position and any unknown fields. Key order inside the entry is not ours to
-    // keep: the schema parse in persist writes known keys in schema order and
-    // unknown ones after.
-    const next: Item["links"][number] = { ...old, label: newLabel };
-    if (newLabel === "") delete next.label;
-    const links = existing.links.slice();
-    links[index] = next;
-    const item = await this.persist({ ...existing, links, updated: nowIso() }, `Relabel ${key} -> ${target}`);
-    return { item, changed: true };
+      // A copy of the stored entry at the same index keeps addedAt, the link's
+      // position and any unknown fields. Key order inside the entry is not ours to
+      // keep: the schema parse in persist writes known keys in schema order and
+      // unknown ones after.
+      const next: Item["links"][number] = { ...old, label: newLabel };
+      if (newLabel === "") delete next.label;
+      const links = existing.links.slice();
+      links[index] = next;
+      const item = await this.persist({ ...existing, links, updated: nowIso() }, `Relabel ${key} -> ${target}`);
+      return { item, changed: true };
+    });
   }
 
   /**
@@ -1584,7 +1708,7 @@ export class Vault {
     sourcePath: string,
     opts: { copy?: boolean; title?: string } = {},
   ): Promise<Item> {
-    const existing = this.getItem(key);
+    this.getItem(key);
     const copy = opts.copy ?? true;
     const absSource = path.resolve(sourcePath);
 
@@ -1632,28 +1756,34 @@ export class Vault {
     await fs.copyFile(absSource, destPath);
     // Stored POSIX-style so the vault survives being opened on another OS.
     const relative = toPosixPath(path.relative(this.root, destPath));
-    // Re-attaching a file of the same name replaces its entry. Spread the old
-    // one first so a field a newer build put on it survives (TV-11); every
-    // known field is set below, so none of the old values leak through.
-    const replaced = existing.attachments.find((a) => a.path === relative);
 
-    return this.persist(
-      {
-        ...existing,
-        attachments: [
-          ...existing.attachments.filter((a) => a.path !== relative),
-          {
-            ...replaced,
-            path: relative,
-            title: opts.title ?? path.basename(absSource),
-            bytes: stat.size,
-            addedAt: nowIso(),
-          },
-        ],
-        updated: nowIso(),
-      },
-      `Attach ${path.basename(absSource)} to ${key}`,
-    );
+    // Only the item write takes the lock, not the copy above: a large file
+    // can take longer to copy than a lock is allowed to look alive for.
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      // Re-attaching a file of the same name replaces its entry. Spread the old
+      // one first so a field a newer build put on it survives (TV-11); every
+      // known field is set below, so none of the old values leak through.
+      const replaced = existing.attachments.find((a) => a.path === relative);
+
+      return this.persist(
+        {
+          ...existing,
+          attachments: [
+            ...existing.attachments.filter((a) => a.path !== relative),
+            {
+              ...replaced,
+              path: relative,
+              title: opts.title ?? path.basename(absSource),
+              bytes: stat.size,
+              addedAt: nowIso(),
+            },
+          ],
+          updated: nowIso(),
+        },
+        `Attach ${path.basename(absSource)} to ${key}`,
+      );
+    });
   }
 
   /**
@@ -1664,22 +1794,24 @@ export class Vault {
    * added to it survives an older build's push (TV-11).
    */
   async markPushed(key: string, jiraKey: string, jiraId?: string): Promise<Item> {
-    const existing = this.getItem(key);
-    return this.persist(
-      {
-        ...existing,
-        sync: {
-          ...existing.sync,
-          jiraKey,
-          jiraId,
-          lastPushedAt: nowIso(),
-          contentHash: contentHash(pushableFields(existing)),
-          state: "pushed",
+    return this.freshWrite([key], async () => {
+      const existing = this.getItem(key);
+      return this.persist(
+        {
+          ...existing,
+          sync: {
+            ...existing.sync,
+            jiraKey,
+            jiraId,
+            lastPushedAt: nowIso(),
+            contentHash: contentHash(pushableFields(existing)),
+            state: "pushed",
+          },
+          updated: nowIso(),
         },
-        updated: nowIso(),
-      },
-      `Mark ${key} pushed as ${jiraKey}`,
-    );
+        `Mark ${key} pushed as ${jiraKey}`,
+      );
+    });
   }
 
   // ------------------------------------------------------- manual ordering
@@ -1696,72 +1828,74 @@ export class Vault {
     key: string,
     position: { after?: string; before?: string } = {},
   ): Promise<Item> {
-    const item = this.getItem(key);
-    if (position.after === key || position.before === key) {
-      throw new VaultError(`Cannot position ${key} relative to itself`);
-    }
-
-    for (const k of [position.after, position.before]) {
-      const neighbour = k ? this.getItem(k) : undefined;
-      if (neighbour && neighbour.project !== item.project) {
-        throw new VaultError(
-          `${neighbour.key} is in ${neighbour.project}, not ${item.project} — ranks are per project`,
-        );
-      }
-    }
-
-    // Any unranked item in the project means it has never been ordered by hand.
-    // Rank the lot first, so every position has real numbers on both sides.
-    if ([...this.items.values()].some((i) => i.project === item.project && i.rank === undefined)) {
-      await this.renumber(item.project);
-    }
-
-    /**
-     * Resolve the pair of ranks the new one has to land between.
-     *
-     * The caller may name only one side. "before X" means *immediately* before
-     * X, so the other bound is X's current predecessor — not an open end. An
-     * open end would return X's rank halved, which collides with whatever
-     * already sits there.
-     */
-    const bounds = (): { lower?: number; upper?: number } => {
-      const column = [...this.items.values()]
-        .filter((i) => i.project === item.project && i.key !== key)
-        .sort(compareByRank);
-
-      let above = position.after ? column.find((i) => i.key === position.after) : undefined;
-      let below = position.before ? column.find((i) => i.key === position.before) : undefined;
-
-      if (below && !above) {
-        const at = column.indexOf(below);
-        above = at > 0 ? column[at - 1] : undefined;
-      } else if (above && !below) {
-        const at = column.indexOf(above);
-        below = at >= 0 && at + 1 < column.length ? column[at + 1] : undefined;
-      } else if (!above && !below) {
-        above = column[column.length - 1]; // no position given: send it to the end
+    return this.freshWrite("all", async () => {
+      const item = this.getItem(key);
+      if (position.after === key || position.before === key) {
+        throw new VaultError(`Cannot position ${key} relative to itself`);
       }
 
-      return { lower: above?.rank, upper: below?.rank };
-    };
+      for (const k of [position.after, position.before]) {
+        const neighbour = k ? this.getItem(k) : undefined;
+        if (neighbour && neighbour.project !== item.project) {
+          throw new VaultError(
+            `${neighbour.key} is in ${neighbour.project}, not ${item.project} — ranks are per project`,
+          );
+        }
+      }
 
-    let { lower, upper } = bounds();
-    let rank = rankBetween(lower, upper);
+      // Any unranked item in the project means it has never been ordered by hand.
+      // Rank the lot first, so every position has real numbers on both sides.
+      if ([...this.items.values()].some((i) => i.project === item.project && i.rank === undefined)) {
+        await this.renumber(item.project);
+      }
 
-    if (rank === undefined) {
-      // The gap closed. Respace and try once more, which always succeeds
-      // because every gap is RANK_GAP wide again.
-      await this.renumber(item.project);
-      ({ lower, upper } = bounds());
-      rank = rankBetween(lower, upper);
+      /**
+       * Resolve the pair of ranks the new one has to land between.
+       *
+       * The caller may name only one side. "before X" means *immediately* before
+       * X, so the other bound is X's current predecessor — not an open end. An
+       * open end would return X's rank halved, which collides with whatever
+       * already sits there.
+       */
+      const bounds = (): { lower?: number; upper?: number } => {
+        const column = [...this.items.values()]
+          .filter((i) => i.project === item.project && i.key !== key)
+          .sort(compareByRank);
+
+        let above = position.after ? column.find((i) => i.key === position.after) : undefined;
+        let below = position.before ? column.find((i) => i.key === position.before) : undefined;
+
+        if (below && !above) {
+          const at = column.indexOf(below);
+          above = at > 0 ? column[at - 1] : undefined;
+        } else if (above && !below) {
+          const at = column.indexOf(above);
+          below = at >= 0 && at + 1 < column.length ? column[at + 1] : undefined;
+        } else if (!above && !below) {
+          above = column[column.length - 1]; // no position given: send it to the end
+        }
+
+        return { lower: above?.rank, upper: below?.rank };
+      };
+
+      let { lower, upper } = bounds();
+      let rank = rankBetween(lower, upper);
+
       if (rank === undefined) {
-        throw new VaultError(
-          `Could not find a rank between ${lower ?? "start"} and ${upper ?? "end"} even after renumbering`,
-        );
+        // The gap closed. Respace and try once more, which always succeeds
+        // because every gap is RANK_GAP wide again.
+        await this.renumber(item.project);
+        ({ lower, upper } = bounds());
+        rank = rankBetween(lower, upper);
+        if (rank === undefined) {
+          throw new VaultError(
+            `Could not find a rank between ${lower ?? "start"} and ${upper ?? "end"} even after renumbering`,
+          );
+        }
       }
-    }
 
-    return this.persist({ ...this.getItem(key), rank, updated: nowIso() }, `Reorder ${key}`);
+      return this.persist({ ...this.getItem(key), rank, updated: nowIso() }, `Reorder ${key}`);
+    });
   }
 
   /**
