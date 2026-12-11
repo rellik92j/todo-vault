@@ -475,15 +475,20 @@ export class Vault {
    * change to one field never reverts a change to another. Two writes to the
    * same field still both land, in turn, and the later one is what stays.
    *
-   * `"all"` re-reads the whole vault, for a write that touches items beyond
-   * the ones it names (`moveItem` may respace a project's ranks).
+   * `keys` may instead be a function that lists them once the lock is held,
+   * for a write whose set of items is itself something another process can
+   * change (`moveItem` may respace every item in a project, including one
+   * created a moment ago).
    *
    * Re-entrant within one call chain (transition calls updateItem, addComment
    * calls addComments), so an inner write runs inside the outer one's lock
    * rather than waiting on it forever. Two unrelated calls in one process are
    * separate chains and take turns like two processes.
    */
-  private async freshWrite<T>(keys: readonly string[] | "all", fn: () => Promise<T>): Promise<T> {
+  private async freshWrite<T>(
+    keys: readonly string[] | (() => Promise<readonly string[]>),
+    fn: () => Promise<T>,
+  ): Promise<T> {
     if (this.writing.getStore()) return fn();
     return this.writing.run(true, async () => {
       let release: () => Promise<void>;
@@ -494,23 +499,56 @@ export class Vault {
         throw err;
       }
       try {
-        if (keys === "all") {
-          // Re-read only a vault that was loaded: an unloaded one still refuses.
-          if (this.loaded) this.swapIndex(await this.readIndex());
-        } else {
-          const fresh = await this.readItemFiles(keys);
-          // Applied and then fn started with no await between, so a load()
-          // finishing elsewhere in this process cannot swap an older index in.
-          for (const [key, item] of fresh) {
-            if (item) this.items.set(key, item);
-            else this.items.delete(key);
-          }
+        const fresh = await this.readItemFiles(typeof keys === "function" ? await keys() : keys);
+        // Applied and then fn started with no await between, so a load()
+        // finishing elsewhere in this process cannot swap an older index in.
+        for (const [key, item] of fresh) {
+          if (item) this.items.set(key, item);
+          else this.items.delete(key);
         }
         return await fn();
       } finally {
         await release();
       }
     });
+  }
+
+  /**
+   * Every item `moveItem` can read or write for `key`: the item, the named
+   * neighbours (checked to be in its project), and every item of its project,
+   * since `renumber` may respace them all and `bounds` reads all their ranks.
+   * Listed under the lock, so an item another process created there a moment
+   * ago is included.
+   *
+   * A project's items are its `<PROJECT>-<n>.md` files, because a key is
+   * issued from its project and re-keyed when the item moves (`rekeyItems`).
+   * The items the index already places in the project are added too, so a
+   * hand edit that broke that rule leaves nothing out that the index would
+   * have used. Reading only these, not the whole vault, keeps the lock held
+   * for a project's worth of files rather than every file in the vault.
+   */
+  private async projectItemKeys(key: string, neighbours: Array<string | undefined>): Promise<string[]> {
+    const projects = new Set([key.slice(0, key.lastIndexOf("-"))]);
+    const known = this.items.get(key)?.project;
+    if (known) projects.add(known);
+
+    const keys = new Set<string>([key]);
+    for (const n of neighbours) if (n) keys.add(n);
+    let files: string[] = [];
+    try {
+      files = await fs.readdir(this.itemsDir);
+    } catch {
+      // No items folder: nothing to add, and getItem will say so.
+    }
+    for (const file of files) {
+      if (!file.endsWith(".md")) continue;
+      const fileKey = file.slice(0, -3);
+      if ([...projects].some((p) => fileKey.startsWith(`${p}-`))) keys.add(fileKey);
+    }
+    for (const item of this.items.values()) {
+      if (projects.has(item.project)) keys.add(item.key);
+    }
+    return [...keys];
   }
 
   /**
@@ -1828,7 +1866,7 @@ export class Vault {
     key: string,
     position: { after?: string; before?: string } = {},
   ): Promise<Item> {
-    return this.freshWrite("all", async () => {
+    return this.freshWrite(() => this.projectItemKeys(key, [position.after, position.before]), async () => {
       const item = this.getItem(key);
       if (position.after === key || position.before === key) {
         throw new VaultError(`Cannot position ${key} relative to itself`);

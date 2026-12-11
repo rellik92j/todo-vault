@@ -322,5 +322,5 @@ to the *same* field stay last-write-wins: both land, the later one stays. A
 process running 0.11.0 or older takes no lock, so while one writes the same
 vault, its writes can still revert fields; vendor a bundle with the lock
 before relying on it. No new export or file: the guard is inside core, and a
-write that cannot get the lock in 30 seconds rejects with an `Error` whose
+write that cannot get the lock in 30 seconds rejects with a `VaultError` whose
 message names the lock.

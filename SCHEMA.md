@@ -736,9 +736,15 @@ extension, and the CLI. The defences:
   and releases the lock. The lock is an empty directory made with `mkdir`,
   which fails atomically when it already exists; git does not track an empty
   directory and `load()` ignores it, so no build of core ever reads or commits
-  it. A write waits for the lock, and breaks one older than 15 seconds as left
-  by a process that died holding it. After 30 seconds of waiting it gives up
-  with an error naming the lock rather than writing unguarded.
+  it. While it holds the lock, a writer touches the directory's mtime every 5
+  seconds (a heartbeat), so a lock whose mtime is older than 15 seconds can
+  only be one whose holder died, and a waiter breaks it. After 30 seconds of
+  waiting a writer gives up with an error naming the lock rather than writing
+  unguarded. Most writes hold the lock for one item's read, write and commit,
+  well under a second. The manual ordering holds it longest: it re-reads every
+  item in the project and may rewrite them all and commit twice, which on a
+  project of a few hundred items can take seconds, and every other writer
+  waits behind it.
   Covered: every edit, transition, claim, tick, comment, link and attachment
   on existing items, and the manual ordering. Not covered: creating an item
   (its key is claimed by an exclusive create instead), deletes and restores,
@@ -771,7 +777,8 @@ The lock used to be deliberately absent, on the grounds that for a
 single-user tracker stale-lock recovery would cost more than it saved. Several
 agents writing one vault at once changed that: a lost claim lets two workers
 take one item. The recovery cost is kept small by holding the lock only for
-one write and its commit, and by breaking it on age rather than asking anyone.
+one operation, and by breaking a lock with no heartbeat on age rather than
+asking anyone.
 
 ## Extending it
 

@@ -64,16 +64,18 @@ let mainWindow: BrowserWindow | undefined;
  *
  * Refused outright rather than allowed-and-focused, because two copies over one
  * vault do real damage rather than cosmetic damage. Each keeps its own write
- * queue (see VaultService.serialize), and nothing serializes across processes.
- * Two creates are not handed the same key: a new item claims its key by
- * creating its file with `createFileExclusive` (packages/core/src/util.ts, used
- * by `createItem` in vault.ts), and the create that loses that race takes the
- * next key. What the queues still do not cover is every other write: two copies
- * each read, change and write an item (or the counters) with last write wins,
- * so one window's edit can silently replace the other's while both report
- * success. Concurrent `git add -A`s fight over `index.lock`, which turns one
- * window's history banner red over a failure the other window's next commit
- * quietly absorbs. Being out of date is not a problem: each window's watcher
+ * queue (see VaultService.serialize). Across processes, core now serializes
+ * writes to existing items with the vault's write lock (`.write-lock/`, see
+ * packages/core/src/write-lock.ts and SCHEMA.md "Concurrency"), re-reading
+ * each item under it, so two copies no longer revert each other's edits to
+ * different fields, and their commits under it no longer fight over
+ * `index.lock`. Two creates are not handed the same key either: a new item
+ * claims its key with `createFileExclusive` (packages/core/src/util.ts). What
+ * the lock still does not cover is project files, scratch notes, deletes,
+ * restores and re-keys, which two copies can still race on with last write
+ * wins (TV-80), and a write made outside the lock (a create, or a build of
+ * core from 0.11.0 or before) can still collide with a commit over
+ * `index.lock`. Being out of date is not a problem: each window's watcher
  * does catch up with the other's edits.
  *
  * The lock is keyed on `userData`, so each e2e run's throwaway

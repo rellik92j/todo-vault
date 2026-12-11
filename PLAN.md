@@ -5713,12 +5713,25 @@ file watcher plays no part (it is the desktop's, and only triggers reloads).
   the vault root, made with `mkdir`, which fails with `EEXIST` atomically. An
   empty directory because git does not track one: a build without the lock
   that runs `git add -A` while it is held commits nothing of it. Held for one
-  write and its commit; waiters retry with jitter. One older than 15 s is
-  taken as left by a dead process and broken, renamed aside first so two
-  waiters cannot both break it, and with an inode check so a breaker that
-  raced a fresh lock puts it back, and a slow holder's release cannot remove
-  its successor's lock. After 30 s a waiter gives up with an error naming the
-  lock rather than writing unguarded. No new dependency.
+  operation and its commit; waiters retry with a jittered backoff. The holder
+  touches the directory's mtime every 5 s (a heartbeat), so one older than
+  15 s can only be left by a dead process, and is broken: renamed aside first
+  so two waiters cannot both break it, and with an inode check so a breaker
+  that raced a fresh lock puts it back, and a slow holder's release cannot
+  remove its successor's lock. After 30 s a waiter gives up with an error
+  naming the lock rather than writing unguarded. `mkdir` failing with
+  anything but `EEXIST` is thrown after at most three quick retries (Windows
+  reports EPERM for a directory mid-removal), so a read-only root fails at
+  once. A release retries a failed `rmdir` three times, since an antivirus or
+  indexer handle would otherwise leave a lock that stalls every writer until
+  it goes stale. No new dependency.
+
+  The first version had no heartbeat. Review measured a full load of a copy
+  of the agent vault (538 items, Windows) at 6-9 s idle and up to 66 s under
+  load, so a `moveItem` that re-read the whole vault could outlive the stale
+  age; a waiter would break a live lock, and the respace would then write back
+  an item the waiter had just changed. The heartbeat makes "stale" mean "dead",
+  and `moveItem` now re-reads only its project.
 
 An mtime compare-and-retry without a lock was the alternative. It needs no
 stale-lock recovery, but leaves a window between the compare and the rename,
@@ -5738,8 +5751,13 @@ the tests stand in for two servers).
 (`addComment`), `addLinks` (`addLink`, `addLinkIfNew`; the `item` targets it
 validates are re-read too), `removeLink`, `relabelLink`, `addAttachment` (the
 item write only, not the copy, which can be slow), `markPushed`, and
-`moveItem`, which re-reads the whole vault because `renumber` may rewrite
-every item in a project. A claim is now a real check-and-set among builds that
+`moveItem`. `moveItem` re-reads its item, the named neighbours and every item
+of its project, listed under the lock (`projectItemKeys`): `renumber` may
+rewrite every item in the project and `bounds` reads all their ranks, and it
+touches nothing outside the project. A project's items are its
+`<PROJECT>-<n>.md` files, since a key comes from its project and is re-keyed
+when the item moves; the items the index places in the project are added in
+case a hand edit broke that. A claim is now a real check-and-set among builds that
 have the lock, which supersedes "Claiming is one call, and still not a lock".
 
 **Not covered, filed separately.** Creating an item needs none (its key is
@@ -5767,7 +5785,11 @@ interleaved with `Promise.all`; and six CLI processes started at once on one
 item (a claim, three comments, two label adds). The lock alone: a stale lock
 is broken and the write goes ahead; a live one makes a writer wait and then
 time out naming the lock; a release after being broken leaves the new
-holder's lock alone. Not verified: the desktop app, and a real pair of MCP
+holder's lock alone; a holder with its heartbeat running keeps the lock past
+three stale ages (thresholds scaled down to 300 ms stale and an 80 ms beat);
+a lock that cannot be made fails at once. And `moveItem` keeps a comment and
+a priority the other instance wrote to items it respaces, and ranks an item
+created after it loaded. Not verified: the desktop app, and a real pair of MCP
 servers on the agent vault; the lock on a network share, or on a filesystem
 that reports every `ino` as 0, where the inode checks fall back to trusting
 the rename.

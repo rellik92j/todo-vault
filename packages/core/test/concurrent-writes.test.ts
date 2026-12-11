@@ -142,6 +142,49 @@ test("a live lock makes a writer wait, and gives up with a message naming the lo
   await assert.rejects(fs.access(lock));
 });
 
+test("a live holder's heartbeat keeps its lock from being broken, however long it holds it", async () => {
+  // The real thresholds are 15 s stale and a 5 s beat. Scaled down here so the
+  // test holds for over three stale ages in about a second.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vault-lock-test-"));
+  const lock = path.join(dir, WRITE_LOCK_DIR);
+  const staleMs = 300;
+  const release = await acquireWriteLock(lock, { staleMs, heartbeatMs: 80 });
+
+  await assert.rejects(
+    acquireWriteLock(lock, { staleMs, waitMs: 1000 }),
+    WriteLockTimeoutError,
+    "the waiter gives up rather than breaking a lock whose holder is alive",
+  );
+  await fs.access(lock); // still there, still the holder's
+  await release();
+  await assert.rejects(fs.access(lock), "the release stops the beat and removes the lock");
+});
+
+test("a lock that cannot be made at all fails at once instead of waiting", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vault-lock-test-"));
+  const lock = path.join(dir, "no-such-folder", WRITE_LOCK_DIR);
+  const started = Date.now();
+  await assert.rejects(acquireWriteLock(lock), (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT");
+  assert.ok(Date.now() - started < 2000, "thrown, not retried until the 30 s timeout");
+});
+
+test("moveItem's respace keeps another process's write to an item it re-ranks, and ranks one created since", async () => {
+  const { dir, a, b, key } = await twoWriters();
+  // A second unranked item, so A's move must respace the whole project.
+  const other = await b.createItem({ project: "SA", summary: "Created after A loaded" });
+  await b.addComment(key, "written after A loaded", "b");
+  await b.updateItem(other.key, { priority: "high" });
+
+  await a.moveItem(key, { after: other.key });
+
+  const moved = await onDisk(dir, key);
+  assert.deepEqual(moved.comments.map((c) => c.body), ["written after A loaded"]);
+  const neighbour = await onDisk(dir, other.key);
+  assert.equal(neighbour.priority, "high");
+  assert.ok(neighbour.rank !== undefined && moved.rank !== undefined);
+  assert.ok(moved.rank > neighbour.rank, "placed after the item A never loaded");
+});
+
 test("releasing a lock that was broken and retaken leaves the new holder's lock alone", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vault-lock-test-"));
   const lock = path.join(dir, WRITE_LOCK_DIR);
