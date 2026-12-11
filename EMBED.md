@@ -312,3 +312,15 @@ format in [`SCHEMA.md`](SCHEMA.md), like any other build of core. An embedded
 server and the desktop app at different versions on one vault is the usual
 mixed-build case, and the manifest's `version` and `sha` are what let
 SessionsAI show which build it is running.
+
+Concurrent writes from separate processes (an embedded `VaultService`, MCP
+servers, the desktop app) are guarded by the vault's write lock from the
+release after 0.11.0 (TV-79, SCHEMA.md "Concurrency"): each write to an
+existing item re-reads it from disk under `.write-lock/`, so a write to one
+field never reverts another process's write to a different field. Two writes
+to the *same* field stay last-write-wins: both land, the later one stays. A
+process running 0.11.0 or older takes no lock, so while one writes the same
+vault, its writes can still revert fields; vendor a bundle with the lock
+before relying on it. No new export or file: the guard is inside core, and a
+write that cannot get the lock in 30 seconds rejects with a `VaultError` whose
+message names the lock.

@@ -772,7 +772,7 @@ Args:
 
 Returns: { updated: { key, status, assignee, labels, dependsOn?, changed: [field names] } } — assignee is null when unset. dependsOn is the item's list after the call, present whenever you passed dependsOn, addDependsOn or removeDependsOn: if it is absent, the server predates the field and dropped them. changed names the fields that differ from before the call, so it is [] for a patch that changed nothing, and it includes startDate when moving to in_progress stamped one. Other values are not echoed; for the full item, call vault_get_item.
 
-To add or remove a label, use addLabels/removeLabels rather than reading the list and passing labels back: they apply to the item as the server last loaded it (it reloads just before the call), so a label someone else added since your read survives. A write landing during the call is still last-write-wins. Passing labels together with addLabels or removeLabels is refused, and so is a label named in both addLabels and removeLabels. The same rules hold for dependsOn and addDependsOn/removeDependsOn.
+To add or remove a label, use addLabels/removeLabels rather than reading the list and passing labels back: they apply to the item as it is on disk at the moment of the write, so a label someone else added since your read survives, even one added during the call. A process on an older build (0.11.0 or before) takes no write lock, and a write from one of those landing during the call is still last-write-wins. Passing labels together with addLabels or removeLabels is refused, and so is a label named in both addLabels and removeLabels. The same rules hold for dependsOn and addDependsOn/removeDependsOn.
 
 Status moves are validated against the workflow. If a move is rejected the error names the statuses reachable from the current one. An item already pushed to Jira is flagged as drifted when its pushable content changes.
 
@@ -878,7 +878,7 @@ A 'todo' item already assigned to the same agent is claimed normally. Claiming a
 
 Moving to 'in_progress' stamps startDate to today if the item has none, as vault_transition_item does.
 
-This is a check-then-write against the vault reloaded just before the call, not a lock: two processes claiming the same item in the same instant can both succeed, and the later write wins. It does not check blocked-by links; whether an item is ready is a separate question.
+The check and the write run under the vault's write lock, on the item as it is on disk, so of two servers claiming one item at once the second is refused. A process on an older build (0.11.0 or before) takes no lock, and against one of those the later write still wins. It does not check blocked-by links; whether an item is ready is a separate question.
 
 Args:
   - key (string, required)
