@@ -94,9 +94,10 @@ typed list of its members; by name, they are:
   core `Vault`).
 - agent sessions: `prime(opts)`, below.
 - items: `listItems`, `getAgenda`, `getRelated`, `getHistory`, `createItem`,
-  `updateItem`, `updateItems`, `transition`, `tick`, `moveItem`, `addComment`,
-  `addLink`, `removeLink`, `relabelLink`, `attachPaths`, `deleteItem`,
-  `restoreItem`, `listTrash`, `itemPath`, `resolveAttachment`.
+  `updateItem`, `updateItems`, `transition`, `tick`, `moveItem`,
+  `addComment` (see [Signing writes](#signing-writes)), `addLink`,
+  `removeLink`, `relabelLink`, `attachPaths`, `deleteItem`, `restoreItem`,
+  `listTrash`, `itemPath`, `resolveAttachment`.
 - the scratch pad: `listScratch`, `addScratch`, `updateScratch`,
   `removeScratch`, `listTrashedScratch`, `promoteScratch`, `restoreScratch`.
 - projects: `createProject`, `updateProject`, `moveProject`, `hideProject`,
@@ -143,15 +144,41 @@ It reloads the vault from disk and reads inside the service's queue, so it
 sees what an MCP server wrote a moment ago and never reads part-way through a
 write. It writes nothing and emits no `changed` event.
 
-`prime` first ships in the release after v0.10.0. A `host.cjs` from v0.10.0
-or earlier has no `prime`, and calling it there throws "not a function", so
-an embedder that may load an older `host.cjs` checks first:
+`prime` first ships in v0.11.0. A `host.cjs` from v0.10.0 or earlier has no
+`prime`, and calling it there throws "not a function", so an embedder that
+may load an older `host.cjs` checks first:
 
 ```ts
 if (typeof service.prime === "function") {
   const start = await service.prime({ project: "TV", agent: "core-worker" });
 }
 ```
+
+#### Signing writes
+
+`addComment(key, body, author?)` records who wrote the comment. **Always pass
+your agent name** as `author`. Left out, the comment is signed `"me"`, core's
+default and what the desktop app writes for the person at the keyboard. The
+agent vault's protocol requires every write to carry an agent name, never
+`"me"`.
+
+```ts
+await service.addComment("TV-75", "HANDOFF\nState: …", "orchestrator");
+```
+
+The author is trimmed. A blank or whitespace-only author, or one over 120
+characters (an assignee's limit), rejects and writes nothing.
+`addComment` is the only `VaultService` write that records an author;
+`createItem`, `updateItem` and `updateItems` already take `assignee` and
+`reporter` as ordinary fields.
+
+The `author` parameter first ships in the release after v0.11.0. A
+`host.cjs` from v0.11.0 or earlier has a two-argument `addComment`, and
+JavaScript drops the extra argument without an error, so the comment is
+silently signed `"me"`. `typeof` cannot tell the two apart. An embedder that
+may load an older `host.cjs` reads the `version` in
+[`embed-manifest.json`](#embed-manifestjson) instead, and does not call
+`addComment` on behalf of an agent when it is v0.11.0 or earlier.
 
 ### `rules.cjs`
 

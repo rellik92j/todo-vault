@@ -10,6 +10,7 @@ import {
   sessionStart,
   syncedRootFor,
   Vault,
+  VaultError,
   writeJiraMap,
   type JiraMap,
   type JiraMapEdit,
@@ -481,8 +482,27 @@ export class VaultService extends EventEmitter {
     return this.write((v) => v.moveItem(key, position));
   }
 
-  addComment(key: string, body: string): Promise<Item> {
-    return this.write((v) => v.addComment(key, body));
+  /**
+   * Append a comment, signed by `author` (TV-75). An agent embedding the host
+   * passes its own name, since PROTOCOL.md has every write carry one; omitted,
+   * the comment is signed core's default `"me"`, which is what the desktop
+   * app does. The author is trimmed, and a blank one or one over 120
+   * characters (an assignee's limit, as core's claim uses) rejects with
+   * nothing written. Core alone would refuse only the empty string, and with
+   * a raw schema error; it would store a whitespace-only or overlong name.
+   */
+  addComment(key: string, body: string, author?: string): Promise<Item> {
+    let signer: string | undefined;
+    if (author !== undefined) {
+      signer = author.trim();
+      if (!signer) {
+        return Promise.reject(new VaultError("A comment's author cannot be blank. Pass a name, or leave it out to sign \"me\"."));
+      }
+      if (signer.length > 120) {
+        return Promise.reject(new VaultError("A comment's author can be at most 120 characters, the same as an assignee."));
+      }
+    }
+    return this.write((v) => v.addComment(key, body, signer));
   }
 
   addLink(key: string, link: { type: string; target: string; label?: string }): Promise<Item> {
