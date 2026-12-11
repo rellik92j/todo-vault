@@ -20,6 +20,7 @@ const LEAVES = [
   "item-form",
   "link-rows",
   "open-target",
+  "handoff",
 ];
 
 /** Every import/export-from statement in a source file, with its specifier. */

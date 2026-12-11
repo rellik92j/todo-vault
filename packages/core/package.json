@@ -21,6 +21,10 @@
       "types": "./dist/description.d.ts",
       "default": "./dist/description.js"
     },
+    "./handoff": {
+      "types": "./dist/handoff.d.ts",
+      "default": "./dist/handoff.js"
+    },
     "./history": {
       "types": "./dist/history.d.ts",
       "default": "./dist/history.js"

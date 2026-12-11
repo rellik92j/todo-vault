@@ -1,3 +1,4 @@
+import { isHandoff } from "./handoff.js";
 import type { Comment, Item, ItemFilter } from "./schema.js";
 import type { Vault } from "./vault.js";
 
@@ -110,17 +111,10 @@ export function agentMatches(assignee: string | undefined, agent: string): Agent
   return null;
 }
 
-/**
- * Whether a comment is a protocol HANDOFF: the first line of its trimmed body
- * is the word HANDOFF, alone or followed by a newline. Spaces or tabs after
- * the word on that line are allowed ("HANDOFF  \nState: ..."). Prose that
- * merely starts with the word ("HANDOFF notes are...") is not one, and the
- * match is case-sensitive.
- */
-export function isHandoff(comment: Comment): boolean {
-  const firstLine = comment.body.trim().split(/\r?\n/, 1)[0];
-  return firstLine.trim() === "HANDOFF";
-}
+// The HANDOFF rule lives in the leaf `todo-vault/handoff` (TV-77), so the
+// embed's rules.cjs can carry it. Re-exported here so this module's importers
+// keep one spelling, and the two are the same function.
+export { isHandoff };
 
 /** The item's latest HANDOFF, from any author, and how many comments followed it. */
 export function latestHandoff(item: Item): { handoff: Comment | null; commentsAfterHandoff: number } {
