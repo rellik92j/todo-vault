@@ -68,7 +68,7 @@ export const EMBED_FILES = [
 ] as const;
 
 /** The core subpaths rules.cjs re-exports, flat, under their own names. */
-export const RULES_SUBPATHS = ["ordering", "item-form", "link-rows", "open-target", "constants"] as const;
+export const RULES_SUBPATHS = ["ordering", "item-form", "link-rows", "open-target", "handoff", "constants"] as const;
 
 /** The packages whose types the declaration files carry inlined, rather than importing them. */
 export const INLINED_TYPE_PACKAGES = ["todo-vault", "zod"] as const;

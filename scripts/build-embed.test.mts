@@ -47,6 +47,8 @@ const RULES_EXPORTS = [
   "removeLinkArgs", "relabelLinkArgs", "labelChanged",
   // todo-vault/open-target
   "ALLOWED_EXTERNAL_SCHEMES", "EXECUTABLE_EXTENSIONS", "classifyOpen",
+  // todo-vault/handoff (TV-77)
+  "isHandoff",
   // todo-vault/constants
   "isClosed", "DONE_STATUSES", "ITEM_TYPES", "STATUSES", "PRIORITIES", "CADENCES", "LINK_TYPES", "SYNC_STATES",
   "AGENDA_SCOPES", "UMBRELLA_LABEL", "TRANSITIONS", "PROJECT_KEY_RE", "ITEM_KEY_RE", "FRONTMATTER_ORDER",
@@ -159,6 +161,9 @@ test("rules.cjs exports exactly the pinned names, and they work", () => {
   const classifyOpen = rules.classifyOpen as (t: { kind: string; value: string }) => { allowed: boolean };
   assert.equal(classifyOpen({ kind: "external", value: "https://example.com" }).allowed, true);
   assert.equal(classifyOpen({ kind: "file", value: "C:/x/evil.exe" }).allowed, false);
+  const isHandoff = rules.isHandoff as (c: { body: string }) => boolean;
+  assert.equal(isHandoff({ body: "HANDOFF  \r\nState: x" }), true);
+  assert.equal(isHandoff({ body: "HANDOFF notes" }), false);
 });
 
 test("rules.cjs has no Node builtin in it, so a webview can bundle it", () => {
@@ -281,11 +286,13 @@ export const looksLikeVault: (root: string) => Promise<boolean> = VaultService.l
 test("rules.d.cts needs no Node types, so a webview bundle can type it", () => {
   const { status, output } = typecheckConsumer(
     "consumer-rules",
-    `import { isClosed, STATUSES, type OpenDecision, type Comment, type Link } from "../dist-embed/rules.cjs";
+    `import { isClosed, isHandoff, STATUSES, type OpenDecision, type Comment, type Link } from "../dist-embed/rules.cjs";
 ${IS_ANY}${notAnyChecks("Rules", "../dist-embed/rules.cjs", [...NAMED_CORE_TYPES, "Comment", "Link"])}
 export const open = STATUSES.filter((s) => !isClosed(s));
 export const allowed = (d: OpenDecision): boolean => d.allowed;
 export const byWhom = (c: Comment): string => c.author;
+export const handedOff = (c: Comment): boolean => isHandoff(c);
+export const draftIsHandoff: boolean = isHandoff({ body: "HANDOFF\\nState: x" });
 export const where = (l: Link): string => l.target;
 `,
     [],

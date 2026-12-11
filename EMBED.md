@@ -195,7 +195,17 @@ Its exports are these core subpaths, flattened, under the names the
 | `todo-vault/item-form` | `legalParents`, `CHILD_TYPES`, `STICKY_FIELDS`, `initialValues`, `validParent`, `reseed`, `toInput`, `canCreate` |
 | `todo-vault/link-rows` | `removeLinkArgs`, `relabelLinkArgs`, `labelChanged` |
 | `todo-vault/open-target` | `ALLOWED_EXTERNAL_SCHEMES`, `EXECUTABLE_EXTENSIONS`, `classifyOpen` |
+| `todo-vault/handoff` | `isHandoff` |
 | `todo-vault/constants` | `isClosed`, `DONE_STATUSES`, `ITEM_TYPES`, `STATUSES`, `PRIORITIES`, `CADENCES`, `LINK_TYPES`, `SYNC_STATES`, `AGENDA_SCOPES`, `UMBRELLA_LABEL`, `TRANSITIONS`, `PROJECT_KEY_RE`, `ITEM_KEY_RE`, `FRONTMATTER_ORDER`, `SCRATCH_DIR`, `SCRATCH_ID_RE`, `SCRATCH_FRONTMATTER_ORDER`, `PROJECT_FRONTMATTER_ORDER` |
+
+`isHandoff(comment)` (TV-77) is the rule `vault_prime` and
+`VaultService.prime` use to recognise a protocol HANDOFF: the first line of
+the trimmed body, itself trimmed, is exactly `HANDOFF`. The match is
+case-sensitive. Spaces or tabs after the word are allowed, and lines end at LF
+or CRLF (a lone CR does not end one). It takes any `{ body: string }`, so a
+`Comment` fits. A `rules.cjs` from 0.11.0 or earlier has no `isHandoff`, so
+check `typeof rules.isHandoff === "function"` and keep a fallback until your
+oldest supported build has it.
 
 If `host.cjs` and `rules.cjs` are both loaded, the extension host holds two
 copies of this code. It is about 12 KB.

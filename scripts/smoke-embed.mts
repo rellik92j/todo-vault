@@ -130,7 +130,13 @@ function smokeRules(dir: string): void {
   const isClosed = rules.isClosed as ((s: string) => boolean) | undefined;
   check(typeof isClosed === "function", "rules.cjs does not export isClosed");
   check(isClosed("disregard") && !isClosed("in_progress"), "rules.cjs's isClosed answers wrongly");
-  console.log(`  rules.cjs: ${Object.keys(rules).length} exports, isClosed answers`);
+  const isHandoff = rules.isHandoff as ((c: { body: string }) => boolean) | undefined;
+  check(typeof isHandoff === "function", "rules.cjs does not export isHandoff");
+  check(
+    isHandoff({ body: "HANDOFF  \r\nState: x" }) && !isHandoff({ body: "HANDOFF notes" }),
+    "rules.cjs's isHandoff answers wrongly",
+  );
+  console.log(`  rules.cjs: ${Object.keys(rules).length} exports, isClosed and isHandoff answer`);
 }
 
 async function smokeServer(dir: string, vaultDir: string, version: string, itemKey: string): Promise<void> {
