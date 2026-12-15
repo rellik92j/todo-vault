@@ -18,17 +18,20 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
 
-import { build } from "esbuild";
+import { build, type Metafile } from "esbuild";
 import ts from "typescript";
+import { z } from "zod";
 
 import {
   buildEmbed,
   declarationImports,
   DEFAULT_TARGET,
   EMBED_FILES,
+  englishOnlyZodLocales,
   MANIFEST_NAME,
   NOTICES_NAME,
   parseTarget,
+  strayZodLocales,
   thirdPartyNotices,
   type EmbedResult,
 } from "./build-embed.mjs";
@@ -429,6 +432,63 @@ test("the notices name every bundled package with its license text", () => {
   assert.ok(zod.bundles.includes("host.d.cts") && zod.bundles.includes("rules.d.cts"), "zod's types are inlined in both");
 });
 
+// ------------------------------------------------------------- zod's locales
+
+/** The zod 4 locale files a bundle names in esbuild's `// node_modules/...` path comments. */
+function zodLocalesIn(file: string): string[] {
+  const text = readFileSync(path.join(outDir, file), "utf8");
+  return [...new Set([...text.matchAll(/^\/\/ node_modules\/zod\/v4\/locales\/(\S+)$/gm)].map((m) => m[1]!))].sort();
+}
+
+test("host.cjs and mcp-server.cjs carry zod's English locale and no other", () => {
+  for (const file of ["host.cjs", "mcp-server.cjs"]) {
+    assert.deepEqual(zodLocalesIn(file), ["en.js", "index.js"], file);
+  }
+  assert.deepEqual(zodLocalesIn("rules.cjs"), [], "rules.cjs reaches no zod at all");
+});
+
+test("strayZodLocales names every zod 4 locale but English and the index", () => {
+  const inputs = (paths: string[]) =>
+    ({ inputs: Object.fromEntries(paths.map((p) => [p, { bytes: 0, imports: [] }])), outputs: {} }) as Metafile;
+  assert.deepEqual(
+    strayZodLocales(
+      inputs([
+        "node_modules/zod/v4/locales/en.js",
+        "node_modules/zod/v4/locales/index.js",
+        "node_modules/zod/v4/locales/fr.js",
+        "node_modules\\zod\\v4\\locales\\ar.cjs",
+        "node_modules/zod/v3/locales/en.js",
+        "node_modules/zod/v4/classic/schemas.js",
+        "packages/core/src/locales/de.js",
+      ]),
+    ),
+    ["node_modules/zod/v4/locales/ar.cjs", "node_modules/zod/v4/locales/fr.js"],
+  );
+});
+
+test("englishOnlyZodLocales leaves z.locales as { en } and English messages in a bundle", async () => {
+  const out = await build({
+    stdin: {
+      contents:
+        'import { z } from "zod";\n' +
+        "module.exports = { locales: Object.keys(z.locales), message: z.string().safeParse(5).error.issues[0].message };\n",
+      resolveDir: REPO_ROOT,
+      sourcefile: "entry.js",
+    },
+    bundle: true,
+    write: false,
+    format: "cjs",
+    platform: "node",
+    absWorkingDir: REPO_ROOT,
+    logLevel: "silent",
+    plugins: [englishOnlyZodLocales],
+  });
+  const mod = { exports: {} as { locales: string[]; message: string } };
+  new Function("module", "exports", "require", out.outputFiles[0]!.text)(mod, mod.exports, createRequire(import.meta.url));
+  assert.deepEqual(mod.exports.locales, ["en"]);
+  assert.equal(mod.exports.message, z.string().safeParse(5).error!.issues[0]!.message);
+});
+
 // ------------------------------------------------------------ license checks
 
 /**
@@ -578,6 +638,16 @@ test("mcp-server.cjs runs under plain node with VAULT_GIT=1 and answers initiali
   const expected = registeredToolNames();
   assert.ok(expected.length > 30, `scraped ${expected.length} tool names from the source`);
   assert.deepEqual(names, expected);
+
+  // A zod message from the bundled server reads as unbundled zod writes it,
+  // so cutting the locales to English (TV-73) left the default in place.
+  const expectedMessage = z.string().safeParse(5).error!.issues[0]!.message;
+  assert.match(expectedMessage, /expected string, received number/);
+  const bad = await send("tools/call", { name: "vault_get_item", arguments: { key: 5 } });
+  const badText = bad.error
+    ? JSON.stringify(bad.error)
+    : (bad.result?.content as { text: string }[]).map((c) => c.text).join("\n");
+  assert.ok(badText.includes(expectedMessage), `the bundled server's validation error: ${badText}`);
 
   const ready = await send("tools/call", { name: "vault_ready", arguments: {} });
   assert.equal(ready.error, undefined);

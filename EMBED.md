@@ -233,6 +233,10 @@ The inlined zod types, and the zod bundled into the `.cjs` files, are zod 4
 (since TV-70; zod 3 before). A consumer that writes its own zod schemas
 against these types, or passes them to a zod-aware library, should use zod 4
 too; one that only reads `Item` and the other plain data types is unaffected.
+The zod in `host.cjs` and `mcp-server.cjs` carries its English messages
+only (TV-73): its other locales are left out of the build, which keeps about
+360 KB out of each bundle. Neither bundle exports zod, so this changes no
+message a consumer sees.
 
 Each file exports exactly what its `.cjs` exports at runtime, plus types:
 

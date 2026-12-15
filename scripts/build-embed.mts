@@ -22,6 +22,8 @@
  * - Nothing is external but Node builtins. Any other external, or any esbuild
  *   warning, fails the build, so a dependency that cannot bundle is caught
  *   here.
+ * - zod 4's locales are cut to English (TV-73), the only one core uses, by
+ *   `englishOnlyZodLocales`. Any other locale file in a bundle fails the build.
  *
  * The declarations (TV-63) are `host.d.cts` and `rules.d.cts`, not `.d.ts`:
  * TypeScript pairs `./host.cjs` only with `./host.d.cts`, under every module
@@ -40,7 +42,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { generateDtsBundle } from "dts-bundle-generator";
-import { build, type Metafile } from "esbuild";
+import { build, type Metafile, type Plugin } from "esbuild";
 
 import { isMain, REPO_ROOT } from "./shared.mjs";
 
@@ -157,6 +159,51 @@ export function parseTarget(target: string): string {
     );
   }
   return target;
+}
+
+/**
+ * zod 4's locale index, as esbuild's input paths name it. zod's classic and
+ * core entries re-export it whole as `z.locales`, and esbuild cannot drop the
+ * 63 locales nobody calls, which put about 340 KB of message tables into each
+ * of host.cjs and mcp-server.cjs (TV-73).
+ */
+const ZOD_LOCALE_INDEX_RE = /[\\/]node_modules[\\/]zod[\\/]v4[\\/]locales[\\/]index\.js$/;
+
+/** The zod 4 locale files a bundle may carry: English, the default, and the index that names it. */
+const ZOD_LOCALES_KEPT = ["en.js", "index.js"] as const;
+
+/**
+ * Loads zod 4's locale index as a stub that exports `en` alone, so
+ * `z.locales` is `{ en }` in the bundles. Error messages do not change: zod
+ * sets English as its default through `locales/en.js` directly, not through
+ * the index. Nothing bundled calls `z.config(z.locales.<other>())`;
+ * `assertOnlyEnglishLocales` fails the build if a locale file arrives some
+ * other way.
+ */
+export const englishOnlyZodLocales: Plugin = {
+  name: "english-only-zod-locales",
+  setup(b) {
+    b.onLoad({ filter: ZOD_LOCALE_INDEX_RE }, (args) => ({
+      contents: 'export { default as en } from "./en.js";\n',
+      loader: "js",
+      resolveDir: path.dirname(args.path),
+    }));
+  },
+};
+
+/**
+ * The zod 4 locale files (`node_modules/zod/v4/locales/*`) a metafile's
+ * inputs name other than those in ZOD_LOCALES_KEPT, sorted. Exported for the
+ * test.
+ */
+export function strayZodLocales(meta: Metafile): string[] {
+  return Object.keys(meta.inputs)
+    .map((input) => input.replaceAll("\\", "/"))
+    .filter((input) => {
+      const m = /node_modules\/zod\/v4\/locales\/([^/]+)$/.exec(input);
+      return m !== null && !(ZOD_LOCALES_KEPT as readonly string[]).includes(m[1]!);
+    })
+    .sort();
 }
 
 interface BundleSpec {
@@ -417,11 +464,16 @@ export async function buildEmbed(options: { outDir: string; target?: string; roo
       outfile: path.join(outDir, spec.file),
       metafile: true,
       logLevel: "silent",
+      plugins: [englishOnlyZodLocales],
     });
     warnings.push(...result.warnings.map((w) => `${spec.file}: ${w.text}`));
     metafiles.set(spec.file, result.metafile);
   }
   if (warnings.length > 0) throw new Error(`esbuild warned:\n${warnings.join("\n")}`);
+  for (const [file, meta] of metafiles) {
+    const stray = strayZodLocales(meta);
+    if (stray.length > 0) throw new Error(`${file} carries zod locales other than English: ${stray.join(", ")}`);
+  }
 
   const externals = [
     ...new Set(
