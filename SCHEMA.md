@@ -746,9 +746,18 @@ extension, and the CLI. The defences:
   project of a few hundred items can take seconds, and every other writer
   waits behind it.
   Covered: every edit, transition, claim, tick, comment, link and attachment
-  on existing items, and the manual ordering. Not covered: creating an item
-  (its key is claimed by an exclusive create instead), deletes and restores,
-  re-keys, project files and scratch notes.
+  on existing items, and the manual ordering. Also covered (TV-80): deleting
+  and restoring items and projects, moving items to another project and
+  renaming a project (re-keys), hiding a project, all of which re-read the
+  whole vault under the lock, since they read a subtree, backlinks or a
+  project's open work; editing, unhiding and reordering projects, which
+  re-read every project file; and editing, removing, restoring and promoting
+  scratch notes, which already read their note from disk and take the lock so
+  that a removal cannot fall between an edit's read and its write. A re-read
+  of the whole vault can hold the lock for seconds on a large one; these are
+  rare writes. Not covered: creating an item (its key is claimed by an
+  exclusive create instead), creating a project, and adding a scratch note
+  (an exclusive create of a new file).
 - **What is still last-write-wins.** Two writes to the *same field* of one
   item both land, one after the other, and the later value is what stays: a
   `summary` set by one process and then by another keeps the second. That is
