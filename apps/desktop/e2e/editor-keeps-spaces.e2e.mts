@@ -123,16 +123,10 @@ describe("the rich editor keeps runs of spaces under the strict CSP", { concurre
   test("nothing in those scenarios broke the policy, and an inline style would have", async () => {
     const seen = await harness.page.evaluate(() => window.__cspViolations ?? null);
     assert.ok(seen, "expected the init script's listener to be installed");
-    // The one known exception, and not a style: zod's `allowsEval` probes with
-    // `new Function("")` in a try/catch, and Chromium reports the refusal even
-    // though zod swallows it. TV-88 removes it; drop this filter with it.
-    const KNOWN = "script-src: eval";
-    assert.deepEqual(seen.filter((v) => v !== KNOWN), [], `CSP violations: ${JSON.stringify(seen)}`);
-    assert.deepEqual(
-      consoleViolations.filter((m) => !/unsafe-eval/.test(m)),
-      [],
-      `CSP console messages: ${JSON.stringify(consoleViolations)}`,
-    );
+    // No exceptions. zod's `allowsEval` probe used to raise `script-src: eval`
+    // here; the renderer now sets zod jitless before anything parses (TV-88).
+    assert.deepEqual(seen, [], `CSP violations: ${JSON.stringify(seen)}`);
+    assert.deepEqual(consoleViolations, [], `CSP console messages: ${JSON.stringify(consoleViolations)}`);
 
     // The positive control for the two empty lists above: the listener hears a
     // violation, and the policy really does refuse an inline <style>.

@@ -28,7 +28,8 @@
     "@tiptap/starter-kit": "^3.31.3",
     "@todo-vault/host": "*",
     "chokidar": "^4.0.3",
-    "todo-vault": "*"
+    "todo-vault": "*",
+    "zod": "^4.6.7"
   },
   "//engines": "Declared here rather than left to the root, because this is the workspace that genuinely needs 22: its `test` script globs (test/*.test.ts), npm hands scripts to cmd.exe on Windows, cmd.exe does not expand globs, and Node only learned to expand the pattern itself in 22. The workspace with the hard requirement was the one saying nothing. Raised to >=24 with the root (TV-58), which has the reason.",
   "engines": {
