@@ -948,10 +948,10 @@ export class Vault {
     return item;
   }
 
-  private async writeAndIndexProject(next: Project): Promise<Project> {
+  private async writeAndIndexProject(next: Project, exclusive = false): Promise<Project> {
     const frontmatter = ProjectSchema.parse(stripDescription({ ...next }));
     const project: Project = { ...frontmatter, description: next.description };
-    await this.writeProject(project);
+    await this.writeProject(project, exclusive);
     this.projects.set(project.key, project);
     return project;
   }
@@ -973,26 +973,42 @@ export class Vault {
     jiraProjectKey?: string;
   }): Promise<Project> {
     this.assertLoaded();
-    if (this.projects.has(input.key)) {
-      throw new VaultError(`Project ${input.key} already exists`);
-    }
-    const now = nowIso();
-    const frontmatter = ProjectSchema.parse({
-      key: input.key,
-      name: input.name,
-      category: input.category,
-      lead: input.lead,
-      status: "active",
-      startDate: input.startDate,
-      dueDate: input.dueDate,
-      jiraProjectKey: input.jiraProjectKey,
-      created: now,
-      updated: now,
+    // Two guards against a project another process created after this one
+    // loaded (TV-83). The check runs on the project files as re-read under the
+    // write lock, so two writers on this build never both pass it. And the file
+    // is claimed with an exclusive create, as an item's is, so a writer that
+    // takes no lock (0.11.0 and before), or a project file on disk that failed
+    // to parse and so is missing from the index, is refused rather than
+    // replaced: the rename an ordinary write ends with would overwrite it.
+    return this.freshWrite("projects", async () => {
+      const exists = () => new VaultError(`Project ${input.key} already exists`);
+      if (this.projects.has(input.key)) throw exists();
+      const now = nowIso();
+      const frontmatter = ProjectSchema.parse({
+        key: input.key,
+        name: input.name,
+        category: input.category,
+        lead: input.lead,
+        status: "active",
+        startDate: input.startDate,
+        dueDate: input.dueDate,
+        jiraProjectKey: input.jiraProjectKey,
+        created: now,
+        updated: now,
+      });
+      let project: Project;
+      try {
+        project = await this.writeAndIndexProject(
+          { ...frontmatter, description: input.description ?? "" },
+          true,
+        );
+      } catch (err) {
+        if (hasErrorCode(err, "EEXIST")) throw exists();
+        throw err;
+      }
+      await this.commit(`Add project ${frontmatter.key}`);
+      return project;
     });
-    return this.persistProject(
-      { ...frontmatter, description: input.description ?? "" },
-      `Add project ${frontmatter.key}`,
-    );
   }
 
   async createItem(rawInput: unknown): Promise<Item> {
@@ -3482,14 +3498,16 @@ export class Vault {
     await (exclusive ? createFileExclusive(target, text) : writeFileAtomic(target, text));
   }
 
-  private async writeProject(project: Project): Promise<void> {
+  /** `exclusive` refuses to replace a file already there, as for `writeItem`. */
+  private async writeProject(project: Project, exclusive = false): Promise<void> {
     const { description, ...frontmatter } = project;
     const text = serializeFrontmatter(
       frontmatter as unknown as Record<string, unknown>,
       description,
       PROJECT_FRONTMATTER_ORDER,
     );
-    await writeFileAtomic(this.projectPath(project.key), text);
+    const target = this.projectPath(project.key);
+    await (exclusive ? createFileExclusive(target, text) : writeFileAtomic(target, text));
   }
 
   /**

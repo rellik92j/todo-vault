@@ -755,9 +755,14 @@ extension, and the CLI. The defences:
   scratch notes, which already read their note from disk and take the lock so
   that a removal cannot fall between an edit's read and its write. A re-read
   of the whole vault can hold the lock for seconds on a large one; these are
-  rare writes. Not covered: creating an item (its key is claimed by an
-  exclusive create instead), creating a project, and adding a scratch note
-  (an exclusive create of a new file).
+  rare writes. Creating a project (TV-83) takes the lock and re-reads every
+  project file, so its "already exists" check sees a project another process
+  created since this one loaded, and it also writes the project file with an
+  exclusive create, so a project file it could not see (one written by a build
+  that takes no lock, or one that fails to parse) is refused rather than
+  replaced. Not covered: creating an item (its key is claimed by an exclusive
+  create instead) and adding a scratch note (an exclusive create of a new
+  file).
 - **What is still last-write-wins.** Two writes to the *same field* of one
   item both land, one after the other, and the later value is what stays: a
   `summary` set by one process and then by another keeps the second. That is
