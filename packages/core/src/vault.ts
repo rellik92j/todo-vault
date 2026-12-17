@@ -404,10 +404,15 @@ export class Vault {
    * awaits allocateKey before rekeyItems walks the index, and would walk the
    * stale one. So a load first waits for this process's writes to finish, and
    * if one started or ended while it was reading, it reads again. A load that
-   * keeps losing that race gives up after a few reads and leaves the index as
-   * the writes left it, which is at least as fresh as anything it read. A load
-   * inside a write (which holds the lock) swaps at once, since waiting there
-   * would wait on itself.
+   * keeps losing that race stops retrying after a few reads and swaps in its
+   * last read, but with every entry a write replaced during that read kept as
+   * the write left it. Writes only ever put new objects in the maps, so an
+   * entry that is no longer the object it was when the read began is one a
+   * write re-read under the lock or wrote, and is at least as fresh as the
+   * read's copy. Every other entry, including one another process changed,
+   * comes from the read, so the index is never staler than a plain swap would
+   * leave it. A load inside a write (which holds the lock) swaps at once,
+   * since waiting there would wait on itself.
    */
   async load(): Promise<{
     items: number;
@@ -420,12 +425,24 @@ export class Vault {
     for (let attempt = 1; ; attempt++) {
       if (!nested) await this.writesSettled();
       const generation = this.writeGeneration;
+      // On the last attempt, shallow copies of what the index holds as the
+      // read begins, to tell afterwards which entries a write replaced.
+      const before =
+        !nested && attempt >= MAX_LOAD_ATTEMPTS
+          ? { items: new Map(this.items), projects: new Map(this.projects) }
+          : undefined;
       read = await this.readIndex();
       if (nested || generation === this.writeGeneration) {
         this.swapIndex(read);
         break;
       }
-      if (attempt >= MAX_LOAD_ATTEMPTS) break;
+      if (before) {
+        this.swapIndex({
+          items: keepReplaced(read.items, before.items, this.items),
+          projects: keepReplaced(read.projects, before.projects, this.projects),
+        });
+        break;
+      }
     }
     return { items: this.items.size, projects: this.projects.size, errors: read.errors, notices: read.notices };
   }
@@ -3694,9 +3711,27 @@ const MAX_KEY_ATTEMPTS = 20;
 
 /**
  * How many times load() reads the vault when a write in this process keeps
- * overlapping its read, before it leaves the index as the writes left it.
+ * overlapping its read. The last read is merged with the writes' entries
+ * (keepReplaced) rather than thrown away.
  */
 const MAX_LOAD_ATTEMPTS = 3;
+
+/**
+ * `read`, except for each key where `now` holds a different object than
+ * `before` did: a write in this process replaced, added or removed that entry
+ * while the read ran, so its version wins over the read's. Used by load()'s
+ * last attempt.
+ */
+function keepReplaced<V>(read: Map<string, V>, before: Map<string, V>, now: Map<string, V>): Map<string, V> {
+  const merged = new Map(read);
+  for (const key of new Set([...before.keys(), ...now.keys()])) {
+    const current = now.get(key);
+    if (current === before.get(key)) continue;
+    if (current === undefined) merged.delete(key);
+    else merged.set(key, current);
+  }
+  return merged;
+}
 
 /**
  * The refusal when `removeLink` or `relabelLink` finds no link matching what

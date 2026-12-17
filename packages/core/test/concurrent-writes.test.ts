@@ -383,6 +383,88 @@ test("a load that read before a write began does not swap its older index in whi
   assert.throws(() => a.getItem(key), /No item/, "the old key is gone from the index");
 });
 
+// TV-84's review: a load that a write in this process overlapped on every
+// read gave up and kept the old index, which those writes had refreshed only
+// for their own items. A change another process had made to any other item
+// was lost, where a plain swap would have picked it up. Here each of the
+// load's reads has a write of this instance run inside it, so the load never
+// gets a clean read.
+test("a load that writes keep overlapping still picks up another process's change to an item they never touched", async () => {
+  const { a, b, key } = await twoWriters();
+  const other = await b.createItem({ project: "SA", summary: "Changed elsewhere: old" });
+  await a.load();
+  await b.updateItem(other.key, { summary: "Changed elsewhere: new" });
+
+  const patched = a as unknown as { readIndex: (...args: unknown[]) => Promise<unknown> };
+  const readIndex = patched.readIndex.bind(a);
+  let writes = 0;
+  patched.readIndex = async (...args) => {
+    const read = await readIndex(...args);
+    // A write of this instance that starts and ends during the read, as one
+    // from a parallel MCP call would.
+    await a.updateItem(key, { summary: `Written during read ${++writes}` });
+    return read;
+  };
+
+  await a.load();
+  patched.readIndex = readIndex;
+
+  assert.ok(writes >= 3, `every read was overlapped (${writes} writes)`);
+  assert.equal(a.getItem(other.key).summary, "Changed elsewhere: new", "the other process's change is in the index");
+  assert.equal(
+    a.getItem(key).summary,
+    `Written during read ${writes}`,
+    "this process's last write is not undone by the read it overlapped",
+  );
+});
+
+// TV-84's review: load() waits for this process's writes to finish before it
+// reads. A load started while a write holds the lock and is still running
+// would otherwise read, and swap in, the vault as the write has half left
+// it. moveItemsToProject is paused at allocateKey, after its re-read, and the
+// load must not read until it is done.
+test("a load started while a write in this process runs waits for the write before it reads", async () => {
+  const { a, b, key } = await twoWriters();
+  await b.createProject({ key: "OPS", name: "Operations" });
+
+  type Patchable = {
+    readIndex: (...args: unknown[]) => Promise<unknown>;
+    allocateKey: (...args: unknown[]) => Promise<string>;
+  };
+  const patched = a as unknown as Patchable;
+  const readIndex = patched.readIndex.bind(a);
+  const allocateKey = patched.allocateKey.bind(a);
+
+  let loadReads = 0;
+  let reachAllocate!: () => void;
+  const atAllocate = new Promise<void>((r) => (reachAllocate = r));
+  let release!: () => void;
+  const released = new Promise<void>((r) => (release = r));
+  patched.allocateKey = async (...args) => {
+    reachAllocate();
+    await released;
+    return allocateKey(...args);
+  };
+
+  const moving = a.moveItemsToProject(key, "OPS");
+  await atAllocate;
+  // Only the load's reads from here on: the move's own re-read is behind it.
+  patched.readIndex = async (...args) => {
+    loadReads++;
+    return readIndex(...args);
+  };
+  const loading = a.load();
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(loadReads, 0, "the load has not read while the write is paused");
+
+  release();
+  const { rekeyed } = await moving;
+  await loading;
+  assert.ok(loadReads > 0, "the load read once the write was done");
+  assert.equal(a.getItem(rekeyed[0].to).summary, "Edit a vault item from its panel");
+  assert.throws(() => a.getItem(key), /No item/, "the old key is gone from the index");
+});
+
 test("a delete sees children another process added since, and refuses to orphan them", async () => {
   const { dir, a, b, key } = await twoWriters();
 
