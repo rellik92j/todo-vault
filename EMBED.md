@@ -93,8 +93,9 @@ typed list of its members; by name, they are:
   `useSyncedRoots`, `syncedRootFor`, `read(fn)` (runs `fn` against the open
   core `Vault`).
 - agent sessions: `prime(opts)`, below.
-- items: `listItems`, `getAgenda`, `getRelated`, `getHistory`, `createItem`,
-  `updateItem`, `updateItems`, `transition`, `tick`, `moveItem`,
+- items: `listItems`, `getAgenda`, `getRelated`, `getDependencies` (below),
+  `getHistory`, `createItem`, `updateItem`, `updateItems`, `transition`,
+  `tick`, `moveItem`,
   `addComment` (see [Signing writes](#signing-writes)), `addLink`,
   `removeLink`, `relabelLink`, `attachPaths`, `deleteItem`, `restoreItem`,
   `listTrash`, `itemPath`, `resolveAttachment`.
@@ -108,7 +109,8 @@ The source also exports these types, which `host.d.cts` carries:
 `VaultServiceOptions`, `VaultSnapshot`, `ProjectSummary`, `AgendaView`,
 `AgendaScope`, `AttachPathsResult`, `RelatedItems`, `LinkRow`, and, for
 `prime`, `SessionStart`, `SessionStartOptions`, `HeldItem`, `ReviewRequest`
-and `AgentMatch`.
+and `AgentMatch`, and, for `getDependencies`, `ItemDependencies` and
+`DependencyRow`.
 
 #### `prime(opts)`
 
@@ -151,6 +153,48 @@ may load an older `host.cjs` checks first:
 ```ts
 if (typeof service.prime === "function") {
   const start = await service.prime({ project: "TV", agent: "core-worker" });
+}
+```
+
+#### `getDependencies(key)`
+
+`getDependencies(key): ItemDependencies` is what an item waits on and what
+waits on it: the `dependencies` and `dependents` of the MCP server's
+`vault_get_item` reply (TV-78), built by the same core function, so the two
+give the same answer for the same vault.
+
+```ts
+type DependencyRow =
+  | { key: string; status: Status; summary: string }
+  | { key: string; missing: true };
+interface ItemDependencies {
+  dependencies: DependencyRow[]; // one row per dependsOn key, in list order
+  dependents: string[];          // keys of items whose dependsOn names this one, in work order
+}
+```
+
+- A `dependsOn` key that names no item (an older build's re-key, a hand edit,
+  a trashed item) is the row `{ key, missing: true }`. It counts as unmet.
+  Tell the two row shapes apart with `"missing" in row`.
+- `dependents` are keys, as in the tool's reply. Look the items up in the
+  snapshot if you need them.
+- An unknown `key` throws core's `VaultError`, as `vault_get_item` returns an
+  error for one. This is unlike `getRelated`, which returns empty lists.
+
+It is synchronous and reads the in-memory vault, the one the watcher keeps
+current, without reloading first. A dependency an MCP server changed within
+the watcher's debounce window can still show its old status. A caller that
+needs it current as of now awaits `snapshot()` or `reload()` first, both of
+which re-read every file, and calls `getDependencies` after. It writes
+nothing and emits no `changed` event.
+
+`getDependencies` first ships in the release after v0.12.0. An older
+`host.cjs` has no such method, so check before calling, and keep reading
+through `read(fn)` where it is missing:
+
+```ts
+if (typeof service.getDependencies === "function") {
+  const { dependencies, dependents } = service.getDependencies("TV-78");
 }
 ```
 

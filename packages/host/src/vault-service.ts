@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import chokidar, { type FSWatcher } from "chokidar";
 import { SCRATCH_DIR } from "todo-vault/constants";
 import {
+  itemDependencies,
   jiraMapPath,
   loadJiraMap,
   sessionStart,
@@ -20,6 +21,7 @@ import {
   type HistoryPage,
   type HistoryQuery,
   type Item,
+  type ItemDependencies,
   type Project,
   type RemoveScratchResult,
   type ScratchNote,
@@ -348,6 +350,28 @@ export class VaultService extends EventEmitter {
         : null;
     }
     return { children: vault.children(key), backlinks: vault.backlinks(key), linked };
+  }
+
+  /**
+   * What an item waits on and what waits on it: the `dependencies` and
+   * `dependents` of the MCP server's `vault_get_item` reply (TV-78), built by
+   * the same core function, so the two cannot drift. `dependencies` has one
+   * row per `dependsOn` key, `{ key, status, summary }`, or `{ key, missing:
+   * true }` for a key that names no item; `dependents` is the keys of the
+   * items whose `dependsOn` names this one, in work order.
+   *
+   * A method of its own rather than more fields on `getRelated`, so an
+   * embedder can feature-detect it with `typeof`, and so the desktop panel's
+   * getRelated payload stays as it is.
+   *
+   * Synchronous and unqueued, like `getRelated`: it reads the in-memory vault
+   * the watcher keeps current, and does not reload. A caller that needs it
+   * current as of now awaits `snapshot()` or `reload()` first. Unlike
+   * `getRelated`, an unknown key throws core's VaultError, as the tool does.
+   * It writes nothing and emits no `changed` event.
+   */
+  getDependencies(key: string): ItemDependencies {
+    return itemDependencies(this.requireVault(), key);
   }
 
   /**

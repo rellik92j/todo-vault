@@ -13,3 +13,5 @@ export type { AgendaScope, AgendaView, ProjectSummary, VaultSnapshot } from "./s
 export type { LinkRow } from "todo-vault/link-rows";
 // Named by VaultService.prime's signature (TV-74), so re-exported the way LinkRow is.
 export type { AgentMatch, HeldItem, ReviewRequest, SessionStart, SessionStartOptions } from "todo-vault";
+// Named by VaultService.getDependencies's signature (TV-78), re-exported the same way.
+export type { DependencyRow, ItemDependencies } from "todo-vault";
