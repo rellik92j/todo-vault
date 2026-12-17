@@ -1,3 +1,6 @@
+// First, so zod is jitless before any schema parses. See the module.
+import "./zod-jitless";
+
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
