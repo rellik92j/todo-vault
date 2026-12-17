@@ -52,6 +52,7 @@ import { attachZoomShortcuts, restoreZoom } from "./zoom.js";
 import { applySavedTheme, applyTheme, backgroundColor, currentTheme } from "./theme.js";
 import { discoverSyncedRoots } from "./synced-roots.js";
 import { isInAppNavigation } from "./navigation.js";
+import { closeWithin } from "./close-within.js";
 import { openAttachmentRefusal, openPathRefusal } from "./open-path-check.js";
 import { APP_NAME } from "../shared/app-name.js";
 
@@ -831,6 +832,25 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-app.on("before-quit", () => {
-  void service.stopWatching();
+// How long quit waits for close() before going anyway. A hung git must not
+// keep the app from exiting.
+const QUIT_CLOSE_MS = 5000;
+let quitClosing = false;
+let quitReady = false;
+
+// Quit awaits service.close(), so a write or git command in flight finishes
+// rather than being cut off. Vault switches do not close: the one service is
+// reused across open() calls, and a closed service stays closed.
+app.on("before-quit", (event) => {
+  if (quitReady) return;
+  event.preventDefault();
+  if (quitClosing) return;
+  quitClosing = true;
+  void closeWithin(() => service.close(), QUIT_CLOSE_MS).then((outcome) => {
+    if (outcome === "timed-out") {
+      console.error("[main] the vault service did not close in time; quitting anyway");
+    }
+    quitReady = true;
+    app.quit();
+  });
 });
