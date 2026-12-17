@@ -3,9 +3,10 @@ import type { AgendaSection, GitStatus, Item, Project, ScratchNote } from "todo-
 /**
  * The shapes `VaultService` hands to a UI.
  *
- * Copied from the desktop's `src/shared/api.ts` (TV-49), which keeps its own
- * until it runs on this package (TV-50). They are plain data, so they cross
- * Electron's IPC and a VS Code webview's postMessage alike.
+ * This is their one home. The desktop's `src/shared/api.ts` re-exports them
+ * type-only rather than restating them (TV-67), so a field added here reaches
+ * its renderer too. They are plain data, so they cross Electron's IPC and a
+ * VS Code webview's postMessage alike.
  */
 
 export interface ProjectSummary extends Project {

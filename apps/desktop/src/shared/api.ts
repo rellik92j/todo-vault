@@ -1,14 +1,11 @@
 import type {
-  AgendaSection,
   BulkUpdateInput,
   CreateItemInput,
   DeleteResult,
-  GitStatus,
   HistoryPage,
   HistoryQuery,
   Item,
   ItemFilter,
-  Project,
   RemoveScratchResult,
   ScratchNote,
   ScratchTrashEntry,
@@ -21,6 +18,7 @@ import type {
 } from "todo-vault";
 import type { FieldValueKind, ProjectMeta } from "todo-vault/jira-meta";
 import type { LinkRow } from "todo-vault/link-rows";
+import type { AgendaScope, AgendaView, VaultSnapshot } from "@todo-vault/host";
 
 /**
  * The contract between the main process and the renderer.
@@ -41,68 +39,15 @@ import type { LinkRow } from "todo-vault/link-rows";
  */
 export type Result<T> = { ok: true; value: T } | { ok: false; message: string };
 
-export interface ProjectSummary extends Project {
-  openItems: number;
-  totalItems: number;
-  /**
-   * Whether this project is hidden from the sidebar.
-   *
-   * Derived in main from `status === "archived"`, so the renderer never learns
-   * the encoding and never has to remember which of the four status values is
-   * load-bearing. The raw `status` still comes across on the Project fields —
-   * this is the interpretation of it, not a replacement for it.
-   */
-  hidden: boolean;
-}
-
 /**
- * The whole vault, sent after every read and every mutation.
- *
- * Reconciling per-item deltas would be a bug farm for no gain at this size —
- * `load()` already rebuilds the entire index on any change.
+ * The snapshot shapes live in `@todo-vault/host`, next to the `VaultService`
+ * that builds them, and are re-exported here so every importer keeps reading
+ * them from `@shared/api`. One copy means a field added to the snapshot in
+ * host reaches the renderer's types without anyone mirroring it by hand.
+ * Type-only, so none of host's runtime code reaches the preload or renderer
+ * bundles.
  */
-export interface VaultSnapshot {
-  root: string;
-  projects: ProjectSummary[];
-  items: Item[];
-  /**
-   * Files that failed to parse, items and scratch notes alike. Surfaced in the
-   * UI; otherwise they vanish silently.
-   */
-  errors: string[];
-  /**
-   * Every scratch note, newest first. On the snapshot rather than behind its own
-   * call because the sidebar shows the newest few and a count on every view.
-   */
-  scratch: ScratchNote[];
-  git: GitStatus;
-  trashCount: number;
-  loadedAt: string;
-}
-
-/** Agenda sections carry keys, not items, so the payload does not duplicate the snapshot. */
-export interface AgendaView {
-  kind: AgendaSection["kind"];
-  scope: AgendaSection["scope"];
-  from?: string;
-  to?: string;
-  /**
-   * Display subdivisions of a long `due` window, straight from the core.
-   *
-   * Passed through untouched rather than derived here for the reason stated in
-   * `Agenda.tsx` about the window itself: which dates count as "this week"
-   * depends on today's date, so the core owns it and the renderer draws it.
-   */
-  bands?: AgendaSection["bands"];
-  keys: string[];
-}
-
-/**
- * Re-exported rather than restated. This used to be its own hand-written union
- * and drifting from the core's was a matter of time — adding a scope there and
- * forgetting here would have typechecked cleanly right up to the `<select>`.
- */
-export type AgendaScope = AgendaSection["scope"];
+export type { AgendaScope, AgendaView, ProjectSummary, VaultSnapshot } from "@todo-vault/host";
 
 /** Null when no vault has been chosen yet — the renderer shows the picker. */
 export type MaybeSnapshot = VaultSnapshot | null;
