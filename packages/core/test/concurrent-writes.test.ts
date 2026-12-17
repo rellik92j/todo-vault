@@ -144,17 +144,36 @@ test("a live lock makes a writer wait, and gives up with a message naming the lo
 
 test("a live holder's heartbeat keeps its lock from being broken, however long it holds it", async () => {
   // The real thresholds are 15 s stale and a 5 s beat. Scaled down here so the
-  // test holds for over three stale ages in about a second.
+  // waiter waits out three stale ages in three seconds. The stale age
+  // is twenty beats, not the real three: with an 80 ms beat against 300 ms,
+  // one beat delayed by a loaded machine let the waiter break a live lock
+  // (TV-86). Here a beat has to be late by most of a second for that.
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vault-lock-test-"));
+  const staleMs = 1000;
+  const waitMs = 3000;
   const lock = path.join(dir, WRITE_LOCK_DIR);
-  const staleMs = 300;
-  const release = await acquireWriteLock(lock, { staleMs, heartbeatMs: 80 });
+  const release = await acquireWriteLock(lock, { staleMs, heartbeatMs: 50 });
 
-  await assert.rejects(
-    acquireWriteLock(lock, { staleMs, waitMs: 1000 }),
-    WriteLockTimeoutError,
-    "the waiter gives up rather than breaking a lock whose holder is alive",
-  );
+  // The control: the same hold with no beat inside the wait is broken, so the
+  // margins above leave the heartbeat something to prove.
+  const silentLock = path.join(dir, `${WRITE_LOCK_DIR}-silent`);
+  const silentRelease = await acquireWriteLock(silentLock, { staleMs, heartbeatMs: 60_000 });
+
+  const [held, broken] = await Promise.allSettled([
+    acquireWriteLock(lock, { staleMs, waitMs }),
+    acquireWriteLock(silentLock, { staleMs, waitMs }),
+  ]);
+  if (held.status === "fulfilled") {
+    await held.value();
+    assert.fail("the waiter broke a lock whose holder is alive, instead of giving up");
+  }
+  assert.ok(held.reason instanceof WriteLockTimeoutError, String(held.reason));
+  if (broken.status === "rejected") {
+    assert.fail(`a lock whose holder stopped beating was not broken once stale: ${String(broken.reason)}`);
+  }
+  await broken.value();
+  await silentRelease(); // its lock was broken, so this finds nothing of its own to remove
+
   await fs.access(lock); // still there, still the holder's
   await release();
   await assert.rejects(fs.access(lock), "the release stops the beat and removes the lock");
