@@ -34,8 +34,15 @@ re-exported here.
   function, or `on("changed", ...)`. It fires for changes the watcher sees,
   debounced, including the service's own writes. A caller that writes gets the
   result back and asks for `snapshot()` itself.
-- **Call `stopWatching()` when the host shuts down.** The watcher's handles keep
-  the process busy and, on Windows, hold the vault's folders open.
+- **Call `close()` when the host shuts down, and await it.** It stops the
+  watcher, whose handles keep the process busy and, on Windows, hold the
+  vault's folders open. It then waits for what is already running to finish:
+  queued writes, reloads and snapshots, `getHistory`'s `git log`, and an
+  `open` part-way through. After it resolves, no `git` child of the service is
+  running and no `changed` event follows. A closed service refuses everything
+  after that, and stays closed, so open another vault with a new
+  `VaultService`. `stopWatching()` only pauses the watcher. It does not wait
+  for work in flight.
 
 ## Bundling
 
