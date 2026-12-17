@@ -418,6 +418,36 @@ test("a load that writes keep overlapping still picks up another process's chang
   );
 });
 
+// TV-84's second review: on its last attempt, load() kept a write's copy of
+// any entry the write replaced while the read ran. But another process can
+// write the same item after the write ends and before the read reaches its
+// file, and then the read's copy is the newer one. Here every read has, in
+// turn, a write of this instance and then one of another process to the same
+// item run inside it. The index must end with the other process's version,
+// which is what is on disk.
+test("a load that writes keep overlapping keeps another process's later change to an item a write touched", async () => {
+  const { dir, a, b, key } = await twoWriters();
+  await a.load();
+
+  const patched = a as unknown as { readIndex: (...args: unknown[]) => Promise<unknown> };
+  const readIndex = patched.readIndex.bind(a);
+  let reads = 0;
+  patched.readIndex = async (...args) => {
+    reads++;
+    await a.updateItem(key, { summary: `A write ${reads}` });
+    await b.updateItem(key, { summary: `B after A ${reads}` });
+    return readIndex(...args);
+  };
+
+  await a.load();
+  patched.readIndex = readIndex;
+
+  const onDisk = (await Vault.open(dir)).getItem(key).summary;
+  assert.equal(onDisk, `B after A ${reads}`);
+  assert.ok(reads >= 3, `every read was overlapped (${reads} reads)`);
+  assert.equal(a.getItem(key).summary, onDisk, "the index holds what is on disk, not this process's older write");
+});
+
 // TV-84's review: load() waits for this process's writes to finish before it
 // reads. A load started while a write holds the lock and is still running
 // would otherwise read, and swap in, the vault as the write has half left

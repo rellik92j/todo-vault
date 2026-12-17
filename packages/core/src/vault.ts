@@ -404,15 +404,18 @@ export class Vault {
    * awaits allocateKey before rekeyItems walks the index, and would walk the
    * stale one. So a load first waits for this process's writes to finish, and
    * if one started or ended while it was reading, it reads again. A load that
-   * keeps losing that race stops retrying after a few reads and swaps in its
-   * last read, but with every entry a write replaced during that read kept as
-   * the write left it. Writes only ever put new objects in the maps, so an
+   * keeps losing that race stops retrying after a few reads: it waits for the
+   * writes to finish, swaps in its last read, and then reads again from disk,
+   * under the write lock, every entry a write replaced while that read ran
+   * (rereadReplaced). Writes only ever put new objects in the maps, so an
    * entry that is no longer the object it was when the read began is one a
-   * write re-read under the lock or wrote, and is at least as fresh as the
-   * read's copy. Every other entry, including one another process changed,
-   * comes from the read, so the index is never staler than a plain swap would
-   * leave it. A load inside a write (which holds the lock) swaps at once,
-   * since waiting there would wait on itself.
+   * write touched. Neither the read's copy of such an entry nor the write's
+   * is sure to be the newer, since another process may have written it in
+   * between; the file under the lock is. Every other entry, including one
+   * another process changed, comes from the read. So the index left behind
+   * is never staler than a plain read would leave it. A load inside a write
+   * (which holds the lock) swaps at once, since waiting there would wait on
+   * itself.
    */
   async load(): Promise<{
     items: number;
@@ -437,14 +440,40 @@ export class Vault {
         break;
       }
       if (before) {
-        this.swapIndex({
-          items: keepReplaced(read.items, before.items, this.items),
-          projects: keepReplaced(read.projects, before.projects, this.projects),
-        });
+        // Checked in the same synchronous run as the swap, so no write's fn
+        // is left walking a map the swap replaced.
+        while (this.activeWrites > 0) await this.writesSettled();
+        const itemKeys = replacedKeys(before.items, this.items);
+        const projectsReplaced = replacedKeys(before.projects, this.projects).length > 0;
+        this.swapIndex(read);
+        if (itemKeys.length || projectsReplaced) await this.rereadReplaced(itemKeys, projectsReplaced);
         break;
       }
     }
     return { items: this.items.size, projects: this.projects.size, errors: read.errors, notices: read.notices };
+  }
+
+  /**
+   * load()'s last attempt: the entries a write in this process replaced while
+   * the read ran, read again from disk under the write lock (TV-84). The read
+   * may hold an older copy of them than the write did, or a newer one, if
+   * another process wrote the same item after the write ended and before the
+   * read reached its file. Under the lock neither this process's writes nor
+   * another process's can change them, so what is on disk then is the answer.
+   * Items are re-read by key; projects, which are few, all at once.
+   *
+   * If the lock cannot be had (another process holds it past the wait, or the
+   * root is read-only), the read stays as it was swapped in: what a plain
+   * load() would leave, and the next load() reads them again.
+   */
+  private async rereadReplaced(itemKeys: string[], projects: boolean): Promise<void> {
+    try {
+      await this.freshWrite(itemKeys, async () => {
+        if (projects) this.projects = (await this.readIndex(true)).projects;
+      });
+    } catch {
+      // As above: the swapped read stands.
+    }
   }
 
   /** Resolves once no write in this process is waiting on the lock or holding it. */
@@ -3711,26 +3740,23 @@ const MAX_KEY_ATTEMPTS = 20;
 
 /**
  * How many times load() reads the vault when a write in this process keeps
- * overlapping its read. The last read is merged with the writes' entries
- * (keepReplaced) rather than thrown away.
+ * overlapping its read. The last read is kept rather than thrown away, and
+ * the entries the writes touched are read again under the lock
+ * (rereadReplaced).
  */
 const MAX_LOAD_ATTEMPTS = 3;
 
 /**
- * `read`, except for each key where `now` holds a different object than
- * `before` did: a write in this process replaced, added or removed that entry
- * while the read ran, so its version wins over the read's. Used by load()'s
- * last attempt.
+ * The keys where `now` holds a different object than `before` did: entries a
+ * write in this process replaced, added or removed since `before` was copied.
+ * Used by load()'s last attempt.
  */
-function keepReplaced<V>(read: Map<string, V>, before: Map<string, V>, now: Map<string, V>): Map<string, V> {
-  const merged = new Map(read);
+function replacedKeys<V>(before: Map<string, V>, now: Map<string, V>): string[] {
+  const keys: string[] = [];
   for (const key of new Set([...before.keys(), ...now.keys()])) {
-    const current = now.get(key);
-    if (current === before.get(key)) continue;
-    if (current === undefined) merged.delete(key);
-    else merged.set(key, current);
+    if (now.get(key) !== before.get(key)) keys.push(key);
   }
-  return merged;
+  return keys;
 }
 
 /**
