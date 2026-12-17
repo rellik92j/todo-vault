@@ -149,11 +149,22 @@ function holdWithHeartbeat(
   };
 }
 
+/**
+ * The inode of the lock this holder just made, which release compares against
+ * to tell its own lock from one that replaced it. A permission error is
+ * retried, as in release, since on Windows a scanner or the indexer can hold
+ * the new directory for a moment (TV-85). `undefined` means it could not be
+ * learned, and release then leaves the lock alone; `0n` is a filesystem that
+ * has no inode numbers, where the check cannot be made at all.
+ */
 async function inodeOf(target: string): Promise<bigint | undefined> {
-  try {
-    return (await fs.stat(target, { bigint: true })).ino;
-  } catch {
-    return undefined;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return (await fs.stat(target, { bigint: true })).ino;
+    } catch (err) {
+      if (!isPermissionError(err) || attempt >= RELEASE_RETRY_DELAYS_MS.length) return undefined;
+      await sleep(RELEASE_RETRY_DELAYS_MS[attempt]);
+    }
   }
 }
 
@@ -165,12 +176,20 @@ async function inodeOf(target: string): Promise<bigint | undefined> {
  * would stall every writer until it goes stale. That includes the check
  * before the removal: only ENOENT there means the lock is gone, and a
  * permission error is one more thing to retry.
+ *
+ * A holder that never learned its lock's inode cannot make that check, so it
+ * leaves the lock to go stale rather than risk removing someone else's
+ * (TV-85). Writers wait out the stale age once, which is the cost of a lock
+ * left by a crash, against two holders writing at once. Its mtime is no
+ * substitute for the inode: this holder's heartbeat may have touched the
+ * other holder's lock after it was retaken.
  */
 async function release(lockPath: string, ino: bigint | undefined): Promise<void> {
+  if (ino === undefined) return;
   for (let attempt = 0; ; attempt++) {
     try {
       const current = (await fs.stat(lockPath, { bigint: true })).ino;
-      if (ino !== undefined && ino !== 0n && current !== ino) return;
+      if (ino !== 0n && current !== ino) return;
       await fs.rmdir(lockPath);
       return;
     } catch (err) {

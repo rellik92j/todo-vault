@@ -83,3 +83,69 @@ test("a permission error while release checks the lock is retried, not read as t
   assert.equal(failed, 2);
   await assert.rejects(fs.access(lock), "removed, rather than left to stall every writer until stale");
 });
+
+// TV-85: the stat right after mkdir is how a holder learns its lock's inode,
+// which release checks so as not to remove a lock that was broken as stale and
+// retaken by someone else. The retake is done the way breakIfStale does it,
+// renaming the old lock aside, and the aside copy is kept so that the new lock
+// cannot be given the old one's inode number.
+
+async function breakAndRetake(lock: string): Promise<() => Promise<void>> {
+  await fs.rename(lock, `${lock}.stale-test`);
+  return acquireWriteLock(lock);
+}
+
+function failStatAfterMkdir(t: test.TestContext, lock: string, failures: number) {
+  const realStat = fs.stat.bind(fs) as (...args: unknown[]) => Promise<unknown>;
+  let failed = 0;
+  const stat = mock.method(fs, "stat", async (...args: unknown[]) => {
+    if (failed < failures) {
+      failed += 1;
+      throw errnoError("EPERM", "stat", lock);
+    }
+    return realStat(...args);
+  });
+  t.after(() => stat.mock.restore());
+  return { stat, failed: () => failed };
+}
+
+test("a permission error on the stat after mkdir is retried, so release still knows its own lock", async (t) => {
+  const lock = await lockPath();
+  const injected = failStatAfterMkdir(t, lock, 2);
+  const first = await acquireWriteLock(lock);
+  injected.stat.mock.restore();
+  assert.equal(injected.failed(), 2);
+
+  const second = await breakAndRetake(lock);
+  await first();
+  await fs.access(lock); // still there: it is the second holder's
+  await second();
+  await assert.rejects(fs.access(lock), "the second holder's own release removes it");
+});
+
+test("a holder that never learns its lock's inode does not remove a lock retaken by another", async (t) => {
+  const lock = await lockPath();
+  const injected = failStatAfterMkdir(t, lock, Number.POSITIVE_INFINITY);
+  const first = await acquireWriteLock(lock);
+  injected.stat.mock.restore();
+  assert.equal(injected.failed(), 4, "the first stat and three retries");
+
+  const second = await breakAndRetake(lock);
+  await first();
+  await fs.access(lock); // still there: it is the second holder's
+  await second();
+  await assert.rejects(fs.access(lock), "the second holder's own release removes it");
+});
+
+test("a holder that never learns its lock's inode leaves it to go stale", async (t) => {
+  const lock = await lockPath();
+  const injected = failStatAfterMkdir(t, lock, Number.POSITIVE_INFINITY);
+  const first = await acquireWriteLock(lock);
+  injected.stat.mock.restore();
+
+  await first();
+  await fs.access(lock); // left behind, not removed
+  const next = await acquireWriteLock(lock, { staleMs: 0 });
+  await next();
+  await assert.rejects(fs.access(lock), "broken as stale by the next writer and released");
+});
