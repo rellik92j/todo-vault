@@ -760,7 +760,11 @@ extension, and the CLI. The defences:
   created since this one loaded, and it also writes the project file with an
   exclusive create, so a project file it could not see (one written by a build
   that takes no lock, or one that fails to parse) is refused rather than
-  replaced. Not covered: creating an item (its key is claimed by an exclusive
+  replaced. Renaming a project (TV-87) claims the new key's project file the
+  same way, before it re-keys a single item, so a refusal leaves the old
+  project and its items as they were. When the file in the way fails to
+  parse, either refusal names the file (`projects/OPS.md`) rather than a
+  project no view shows. Not covered: creating an item (its key is claimed by an exclusive
   create instead) and adding a scratch note (an exclusive create of a new
   file).
 - **Within one process.** The lock is taken per write, so two unrelated

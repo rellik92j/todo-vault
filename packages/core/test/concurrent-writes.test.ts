@@ -261,8 +261,55 @@ test("a project file the index could not read is refused rather than written ove
   const broken = "---\nkey: OPS\nname: [unclosed\n---\nHand edit in progress\n";
   await fs.writeFile(file, broken, "utf8");
 
-  await assert.rejects(a.createProject({ key: "OPS", name: "Operations" }), /Project OPS already exists/);
+  // TV-87: a project no view shows is not named as if it were there to find.
+  await assert.rejects(
+    a.createProject({ key: "OPS", name: "Operations" }),
+    /^VaultError: projects\/OPS\.md already exists but could not be read, so project OPS appears in no view\. Fix or remove that file first \(vault doctor reports what is wrong with it\)\.$/,
+  );
   assert.equal(await fs.readFile(file, "utf8"), broken);
+});
+
+test("renaming onto a key whose project file the index could not read is refused, and nothing moves (TV-87)", async () => {
+  const { dir, a, key } = await twoWriters();
+  const file = path.join(dir, "projects", "OPS.md");
+  const broken = "---\nkey: OPS\nname: [unclosed\n---\nHand edit in progress\n";
+  await fs.writeFile(file, broken, "utf8");
+  const oldProject = await fs.readFile(path.join(dir, "projects", "SA.md"), "utf8");
+  const oldItem = await fs.readFile(path.join(dir, "items", `${key}.md`), "utf8");
+
+  await assert.rejects(
+    a.renameProject("SA", "OPS"),
+    /projects\/OPS\.md already exists but could not be read, so project OPS appears in no view/,
+  );
+  assert.equal(await fs.readFile(file, "utf8"), broken, "the unreadable file is byte for byte as it was");
+  assert.equal(await fs.readFile(path.join(dir, "projects", "SA.md"), "utf8"), oldProject);
+  assert.equal(await fs.readFile(path.join(dir, "items", `${key}.md`), "utf8"), oldItem);
+  assert.deepEqual(
+    (await fs.readdir(path.join(dir, "items"))).sort(),
+    [`${key}.md`],
+    "no item was re-keyed under OPS",
+  );
+  const fresh = await Vault.open(dir);
+  assert.equal(fresh.getProject("SA").name, "SessionsAI");
+  assert.equal(fresh.getItem(key).project, "SA");
+  assert.equal(a.getItem(key).project, "SA", "the renaming process's index still has the item under SA");
+});
+
+test("a rename refused while re-keying items removes the project file it claimed (TV-87)", async () => {
+  const { dir, a, key } = await twoWriters();
+  // An item file at the new key that does not parse: the index never holds it,
+  // so only rekeyItems' exclusive claim finds it, after the project file is
+  // claimed.
+  const number = key.split("-")[1];
+  const stray = path.join(dir, "items", `OPS-${number}.md`);
+  await fs.writeFile(stray, `---\nkey: OPS-${number}\nsummary: [unclosed\n---\n`, "utf8");
+
+  await assert.rejects(a.renameProject("SA", "OPS"), /already has a file on disk/);
+  await assert.rejects(fs.stat(path.join(dir, "projects", "OPS.md")), { code: "ENOENT" });
+  const fresh = await Vault.open(dir);
+  assert.equal(fresh.getProject("SA").name, "SessionsAI");
+  assert.equal(fresh.getItem(key).project, "SA");
+  assert.ok(!fresh.listProjects().some((p) => p.key === "OPS"));
 });
 
 test("hiding a project reads its work as it is now, not as this process loaded it", async () => {

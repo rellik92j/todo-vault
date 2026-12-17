@@ -1088,8 +1088,9 @@ export class Vault {
     // to parse and so is missing from the index, is refused rather than
     // replaced: the rename an ordinary write ends with would overwrite it.
     return this.freshWrite("projects", async () => {
-      const exists = () => new VaultError(`Project ${input.key} already exists`);
-      if (this.projects.has(input.key)) throw exists();
+      if (this.projects.has(input.key)) {
+        throw new VaultError(`Project ${input.key} already exists`);
+      }
       const now = nowIso();
       const frontmatter = ProjectSchema.parse({
         key: input.key,
@@ -1110,12 +1111,34 @@ export class Vault {
           true,
         );
       } catch (err) {
-        if (hasErrorCode(err, "EEXIST")) throw exists();
+        if (hasErrorCode(err, "EEXIST")) throw await this.projectFileTaken(input.key);
         throw err;
       }
       await this.commit(`Add project ${frontmatter.key}`);
       return project;
     });
+  }
+
+  /**
+   * The refusal for an exclusive create of a project file that found one
+   * already there (TV-87). Under the write lock the index was just re-read, so
+   * a file that parses would normally have been caught before the write: one
+   * that is here anyway either failed to parse, and so appears in no view, or
+   * was written a moment ago by a build that takes no lock. "Project OPS
+   * already exists" would send the user looking for a project they cannot
+   * find in the first case, so that one names the file instead.
+   */
+  private async projectFileTaken(key: string): Promise<VaultError> {
+    try {
+      const { data } = parseFrontmatter(await fs.readFile(this.projectPath(key), "utf8"));
+      ProjectSchema.parse(data);
+      return new VaultError(`Project ${key} already exists`);
+    } catch {
+      return new VaultError(
+        `projects/${key}.md already exists but could not be read, so project ${key} ` +
+          `appears in no view. Fix or remove that file first (vault doctor reports what is wrong with it).`,
+      );
+    }
   }
 
   async createItem(rawInput: unknown): Promise<Item> {
@@ -2718,21 +2741,46 @@ export class Vault {
         throw new VaultError(`Project ${newKey} already exists`);
       }
 
-      const mapping = new Map<string, string>();
-      for (const item of this.items.values()) {
-        if (item.project === oldKey) {
-          mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
-        }
-      }
-      await this.rekeyItems(mapping);
-
       const frontmatter = ProjectSchema.parse({
         ...stripDescription({ ...project }),
         key: newKey,
         updated: nowIso(),
       });
       const renamed: Project = { ...frontmatter, description: project.description };
-      await this.writeProject(renamed);
+
+      // Claim the new key's project file first, with an exclusive create, as
+      // createProject does (TV-87). A file already there is one the index could
+      // not read, or one a build that takes no lock has just written, and a
+      // replacing write would destroy either. Claiming before the items are
+      // re-keyed means a refusal leaves nothing to undo: the old project and
+      // every item in it are still exactly as they were.
+      try {
+        await this.writeProject(renamed, true);
+      } catch (err) {
+        if (hasErrorCode(err, "EEXIST")) throw await this.projectFileTaken(newKey);
+        throw err;
+      }
+
+      const mapping = new Map<string, string>();
+      for (const item of this.items.values()) {
+        if (item.project === oldKey) {
+          mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
+        }
+      }
+      const heldBefore = new Set([...mapping.values()].filter((k) => this.items.has(k)));
+      try {
+        await this.rekeyItems(mapping);
+      } catch (err) {
+        // A refusal (a bad mapping, or a new item key already taken on disk)
+        // comes before rekeyItems has written anything, or after it has removed
+        // what it wrote, so the file claimed above is the only change left to
+        // undo. A failure further in has left items under the new key already,
+        // and they keep the project file, so none of them is left orphaned.
+        const landed = [...mapping.values()].some((k) => !heldBefore.has(k) && this.items.has(k));
+        if (!landed) await fs.rm(this.projectPath(newKey), { force: true });
+        throw err;
+      }
+
       await fs.rm(this.projectPath(oldKey), { force: true });
       this.projects.delete(oldKey);
       this.projects.set(newKey, renamed);
