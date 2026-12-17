@@ -6,6 +6,7 @@ import { z } from "zod";
 import { SCRATCH_MAX_CHARS, Vault, VaultError } from "./vault.js";
 import { buildPushPlan, loadJiraMap } from "./jira.js";
 import { sessionStart } from "./session-start.js";
+import { itemDependencies } from "./item-dependencies.js";
 import {
   AGENDA_SCOPES,
   CADENCES,
@@ -410,14 +411,8 @@ Use when: you need the full context of a task before updating it or writing abou
       item: detail(item),
       children: vault.children(key).map(summarize),
       backlinks: vault.backlinks(key).map(summarize),
-      dependencies: vault
-        .dependencies(key)
-        .map(({ key: dep, item: blocker }) =>
-          blocker
-            ? { key: dep, status: blocker.status, summary: blocker.summary }
-            : { key: dep, missing: true },
-        ),
-      dependents: vault.dependents(key).map((i) => i.key),
+      // Shared with VaultService.getDependencies (TV-78), so the two agree.
+      ...itemDependencies(vault, key),
     });
   }),
 );
