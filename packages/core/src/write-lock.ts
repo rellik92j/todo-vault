@@ -102,12 +102,16 @@ export async function acquireWriteLock(
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== "EEXIST") {
-        const busy = (code === "EPERM" || code === "EACCES") && mkdirErrors < MKDIR_ERROR_RETRIES;
+        const busy = isPermissionError(err) && mkdirErrors < MKDIR_ERROR_RETRIES;
         if (!busy) throw err;
         mkdirErrors += 1;
         await sleep(10 * 2 ** mkdirErrors);
         continue;
       }
+      // Only consecutive permission errors count against the retries. Under
+      // long contention a waiter can see one each time a holder releases, and
+      // those must not add up to a failure while it is still waiting its turn.
+      mkdirErrors = 0;
     }
 
     const outcome = await breakIfStale(lockPath, staleMs);
@@ -158,13 +162,14 @@ async function inodeOf(target: string): Promise<bigint | undefined> {
  * was broken as stale and retaken by someone else is theirs now. A failed
  * removal is retried a few times, since on Windows an antivirus scanner or
  * the indexer can hold the directory for a moment, and a lock left behind
- * would stall every writer until it goes stale.
+ * would stall every writer until it goes stale. That includes the check
+ * before the removal: only ENOENT there means the lock is gone, and a
+ * permission error is one more thing to retry.
  */
 async function release(lockPath: string, ino: bigint | undefined): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
-      const current = await inodeOf(lockPath);
-      if (current === undefined) return; // already gone
+      const current = (await fs.stat(lockPath, { bigint: true })).ino;
       if (ino !== undefined && ino !== 0n && current !== ino) return;
       await fs.rmdir(lockPath);
       return;
@@ -179,6 +184,11 @@ async function release(lockPath: string, ino: bigint | undefined): Promise<void>
 
 function hasCode(err: unknown, code: string): boolean {
   return (err as NodeJS.ErrnoException | undefined)?.code === code;
+}
+
+/** What Windows reports, for a moment, on a directory another process has open or is removing. */
+function isPermissionError(err: unknown): boolean {
+  return hasCode(err, "EPERM") || hasCode(err, "EACCES");
 }
 
 async function breakIfStale(lockPath: string, staleMs: number): Promise<"broken" | "held"> {
