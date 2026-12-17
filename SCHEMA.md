@@ -763,6 +763,15 @@ extension, and the CLI. The defences:
   replaced. Not covered: creating an item (its key is claimed by an exclusive
   create instead) and adding a scratch note (an exclusive create of a new
   file).
+- **Within one process.** The lock is taken per write, so two unrelated
+  calls in one process take turns at it as two processes do. A `load()` in
+  that process does not swap its index in over a write that is running
+  (TV-84): it waits for the process's writes to finish before it reads, and
+  reads again if one started or ended while it was reading, since what it
+  read may be older than what the write re-read under the lock. After three
+  such reads it leaves the index as the writes left it. This changes nothing
+  on disk; it matters to an MCP server whose client sends calls in parallel,
+  because the server reloads before every tool.
 - **What is still last-write-wins.** Two writes to the *same field* of one
   item both land, one after the other, and the later value is what stays: a
   `summary` set by one process and then by another keeps the second. That is

@@ -317,6 +317,72 @@ test("a re-key keeps another process's earlier writes and rewrites links it neve
   assert.deepEqual(fresh.getItem(renamed).links.map((l) => l.target), [moved]);
 });
 
+// TV-84: a load() in the same process whose read began before a write's
+// re-read, and which finished while the write was still running, swapped its
+// older index in under the write. moveItemsToProject awaits allocateKey
+// before rekeyItems walks the index, so it walked the stale one and missed a
+// link another process had added. The load is held open, and the write paused
+// at allocateKey, by patching the two on this one instance.
+test("a load that read before a write began does not swap its older index in while the write runs", async () => {
+  const { dir, a, b, key } = await twoWriters();
+  await b.createProject({ key: "OPS", name: "Operations" });
+
+  type Patchable = {
+    readIndex: (...args: unknown[]) => Promise<unknown>;
+    allocateKey: (...args: unknown[]) => Promise<string>;
+  };
+  const patched = a as unknown as Patchable;
+  const readIndex = patched.readIndex.bind(a);
+  const allocateKey = patched.allocateKey.bind(a);
+
+  let loadRead!: () => void;
+  const loadHasRead = new Promise<void>((r) => (loadRead = r));
+  let openGate!: () => void;
+  const gate = new Promise<void>((r) => (openGate = r));
+  let readCalls = 0;
+  patched.readIndex = async (...args) => {
+    const read = await readIndex(...args);
+    if (++readCalls === 1) {
+      loadRead();
+      await gate;
+    }
+    return read;
+  };
+  let paused = false;
+  patched.allocateKey = async (...args) => {
+    if (!paused) {
+      paused = true;
+      openGate();
+      // Long enough for a load released by the gate to reach its swap.
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    }
+    return allocateKey(...args);
+  };
+
+  const loading = a.load();
+  await loadHasRead;
+  // Written after the load read the vault, so only the write's re-read has it.
+  const linker = await b.createItem({ project: "SA", summary: "Links to the moved item" });
+  await b.addLink(linker.key, { type: "item", target: key, label: "relates" });
+
+  const { rekeyed } = await a.moveItemsToProject(key, "OPS");
+  await loading;
+  const moved = rekeyed[0].to;
+
+  const fresh = await Vault.open(dir);
+  assert.deepEqual(
+    fresh.getItem(linker.key).links.map((l) => l.target),
+    [moved],
+    "the re-key rewrote the link the stale load never saw",
+  );
+  assert.deepEqual(
+    a.getItem(linker.key).links.map((l) => l.target),
+    [moved],
+    "the index the load left is no older than the write's",
+  );
+  assert.throws(() => a.getItem(key), /No item/, "the old key is gone from the index");
+});
+
 test("a delete sees children another process added since, and refuses to orphan them", async () => {
   const { dir, a, b, key } = await twoWriters();
 

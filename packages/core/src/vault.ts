@@ -277,6 +277,16 @@ export class Vault {
   private lastCommitError?: string;
   /** Set inside freshWrite, so a nested write knows the lock is already held. */
   private readonly writing = new AsyncLocalStorage<true>();
+  /**
+   * Bumped when an outermost freshWrite starts and again when it ends, so a
+   * load() whose read overlapped any part of a write in this process sees it
+   * changed and does not swap what it read over the write's index (TV-84).
+   */
+  private writeGeneration = 0;
+  /** Outermost freshWrites in flight in this process, waiting on the lock or holding it. */
+  private activeWrites = 0;
+  /** Resolved when activeWrites drops to 0; load() waits on it. */
+  private writesIdle?: { promise: Promise<void>; resolve: () => void };
 
   constructor(root: string, options: VaultOptions = {}) {
     this.root = path.resolve(root);
@@ -386,6 +396,18 @@ export class Vault {
    * that threw "No item with key ...", losing the rest of the batch. Swapping
    * at the end means there is no window in which the index is wrong: it is the
    * old contents, then the new ones.
+   *
+   * Nor does it swap over a write in this process (TV-84). freshWrite re-reads
+   * what it is about to change under the write lock and puts that in the
+   * index, and a load whose read began before then, and ended while the write
+   * was still running, would put the older copy back under it: a re-key
+   * awaits allocateKey before rekeyItems walks the index, and would walk the
+   * stale one. So a load first waits for this process's writes to finish, and
+   * if one started or ended while it was reading, it reads again. A load that
+   * keeps losing that race gives up after a few reads and leaves the index as
+   * the writes left it, which is at least as fresh as anything it read. A load
+   * inside a write (which holds the lock) swaps at once, since waiting there
+   * would wait on itself.
    */
   async load(): Promise<{
     items: number;
@@ -393,9 +415,24 @@ export class Vault {
     errors: string[];
     notices: string[];
   }> {
-    const read = await this.readIndex();
-    this.swapIndex(read);
+    const nested = Boolean(this.writing.getStore());
+    let read: Awaited<ReturnType<Vault["readIndex"]>>;
+    for (let attempt = 1; ; attempt++) {
+      if (!nested) await this.writesSettled();
+      const generation = this.writeGeneration;
+      read = await this.readIndex();
+      if (nested || generation === this.writeGeneration) {
+        this.swapIndex(read);
+        break;
+      }
+      if (attempt >= MAX_LOAD_ATTEMPTS) break;
+    }
     return { items: this.items.size, projects: this.projects.size, errors: read.errors, notices: read.notices };
+  }
+
+  /** Resolves once no write in this process is waiting on the lock or holding it. */
+  private async writesSettled(): Promise<void> {
+    while (this.activeWrites > 0 && this.writesIdle) await this.writesIdle.promise;
   }
 
   /** Swapped in synchronously, so no `await` falls between it and a caller's next step. */
@@ -501,10 +538,12 @@ export class Vault {
   ): Promise<T> {
     if (this.writing.getStore()) return fn();
     return this.writing.run(true, async () => {
+      this.writeStarted();
       let release: () => Promise<void>;
       try {
         release = await acquireWriteLock(path.join(this.root, WRITE_LOCK_DIR));
       } catch (err) {
+        this.writeEnded();
         if (err instanceof WriteLockTimeoutError) throw new VaultError(err.message);
         throw err;
       }
@@ -525,9 +564,31 @@ export class Vault {
         }
         return await fn();
       } finally {
-        await release();
+        try {
+          await release();
+        } finally {
+          this.writeEnded();
+        }
       }
     });
+  }
+
+  private writeStarted(): void {
+    this.writeGeneration++;
+    if (this.activeWrites++ === 0) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => (resolve = r));
+      this.writesIdle = { promise, resolve };
+    }
+  }
+
+  private writeEnded(): void {
+    this.writeGeneration++;
+    if (--this.activeWrites === 0) {
+      const idle = this.writesIdle;
+      this.writesIdle = undefined;
+      idle?.resolve();
+    }
   }
 
   /**
@@ -3630,6 +3691,12 @@ export class Vault {
  * said rather than retried forever.
  */
 const MAX_KEY_ATTEMPTS = 20;
+
+/**
+ * How many times load() reads the vault when a write in this process keeps
+ * overlapping its read, before it leaves the index as the writes left it.
+ */
+const MAX_LOAD_ATTEMPTS = 3;
 
 /**
  * The refusal when `removeLink` or `relabelLink` finds no link matching what
