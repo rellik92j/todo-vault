@@ -220,6 +220,51 @@ test("a project edit keeps another process's earlier edit to the same project", 
   );
 });
 
+test("creating a project another process created since this one loaded is refused, and theirs is kept (TV-83)", async () => {
+  const { dir, a, b } = await twoWriters(true);
+
+  await b.createProject({ key: "OPS", name: "Operations", lead: "B", description: "B's project" });
+  const file = path.join(dir, "projects", "OPS.md");
+  const before = await fs.readFile(file, "utf8");
+
+  await assert.rejects(a.createProject({ key: "OPS", name: "Other ops", lead: "A" }), /Project OPS already exists/);
+  assert.equal(await fs.readFile(file, "utf8"), before, "B's file is byte for byte as B wrote it");
+  const project = (await Vault.open(dir)).getProject("OPS");
+  assert.equal(project.name, "Operations");
+  assert.equal(project.lead, "B");
+  assert.equal(project.description, "B's project");
+  assert.ok(a.listProjects().some((p) => p.key === "OPS"), "A's index now knows B's project");
+});
+
+test("of two creates of one project key at once, exactly one lands", async () => {
+  const { dir, a, b } = await twoWriters();
+
+  const results = await Promise.allSettled([
+    a.createProject({ key: "OPS", name: "From A" }),
+    b.createProject({ key: "OPS", name: "From B" }),
+  ]);
+  const won = results.filter((r) => r.status === "fulfilled");
+  const lost = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+  assert.equal(won.length, 1);
+  assert.equal(lost.length, 1);
+  assert.match(String(lost[0].reason), /Project OPS already exists/);
+  const winner = (won[0] as PromiseFulfilledResult<{ name: string }>).value.name;
+  assert.equal((await Vault.open(dir)).getProject("OPS").name, winner);
+});
+
+test("a project file the index could not read is refused rather than written over", async () => {
+  const { dir, a } = await twoWriters();
+  // Not a valid project, so no read of the index ever holds OPS. Only the
+  // exclusive create stands between this file and a replacing write, as it
+  // does against a writer on a build that takes no lock.
+  const file = path.join(dir, "projects", "OPS.md");
+  const broken = "---\nkey: OPS\nname: [unclosed\n---\nHand edit in progress\n";
+  await fs.writeFile(file, broken, "utf8");
+
+  await assert.rejects(a.createProject({ key: "OPS", name: "Operations" }), /Project OPS already exists/);
+  assert.equal(await fs.readFile(file, "utf8"), broken);
+});
+
 test("hiding a project reads its work as it is now, not as this process loaded it", async () => {
   const { dir, a, b, key } = await twoWriters();
 

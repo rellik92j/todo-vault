@@ -5777,9 +5777,8 @@ the project files, for `updateProject`, `unhideProject`, `moveProject` and
 `removeScratch`, `restoreScratch`, `promoteScratch`) pass an empty list: they
 read their note from disk already, and the lock only stops a removal falling
 between an edit's read and its write, which used to resurrect the note.
-`createProject` is still unguarded; it overwrites a project file of the same
-key that another process created since this one loaded, and is filed
-separately (TV-83).
+`createProject` was left unguarded and filed separately (TV-83, covered
+since: see below).
 
 Tests, each failing on the build before: two Vault instances loaded before
 either writes, where a project edit keeps the other's earlier description and
@@ -5789,6 +5788,21 @@ one; six notes each edited by one instance and removed by the other at once
 all stay removed; a move to another project keeps the other's comment and
 rewrites a link from an item it never loaded, and a rename does the same; and
 a delete refuses to orphan a child the other instance added.
+
+**TV-83: creating a project.** `createProject` now runs under
+`freshWrite("projects")`, so its "already exists" check reads the project
+files as they are under the lock, and it writes the file with
+`createFileExclusive`, as `writeNewItem` does. Either alone would leave a gap:
+the lock alone does nothing against a 0.11.0-or-older writer, which takes no
+lock, or against a project file that is on disk but failed to parse and so is
+missing from any index; the exclusive create alone would turn a lost race into
+an `EEXIST` rather than the same "already exists" refusal a known project
+gets. An `EEXIST` is reported as that refusal, and the file on disk is left
+as it was. Tests, each failing on the build before: two instances loaded
+before either writes, where the second create of one key is refused and the
+first's file is unchanged byte for byte; two creates of one key at once, of
+which exactly one lands; and an unparseable `OPS.md` that a create refuses
+rather than replaces.
 
 **What stays last-write-wins.** Two writes to the same field both land in
 turn, and the later value stays. SA-436's conflict handling relies on that
