@@ -83,6 +83,11 @@ export function RichEditor({
 
   const editor = useEditor({
     extensions: EXTENSIONS,
+    // TipTap's default appends ProseMirror's base rules to <head> as a <style>
+    // element, and an inline <style> is exactly what the renderer's CSP no
+    // longer allows. The same rules are in index.css instead; without them a
+    // run of spaces collapses while you type.
+    injectCSS: false,
     content: docFromBlocks(parseDescription(value)),
     editorProps: {
       // Reuses the read view's block styling, so the text does not change shape
