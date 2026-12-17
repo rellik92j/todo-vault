@@ -72,6 +72,8 @@ interface HostModule {
     updateItem(key: string, patch: { addDependsOn: string[] }): Promise<unknown>;
     getDependencies(key: string): { dependencies: { key: string }[]; dependents: string[] };
     stopWatching(): Promise<void>;
+    close(): Promise<void>;
+    readonly isOpen: boolean;
   };
 }
 
@@ -159,6 +161,25 @@ test("host.cjs exports VaultService, which opens a vault, writes an item and rea
     assert.deepEqual(svc.getDependencies(item.key).dependents, [waits.key]);
   } finally {
     await svc.stopWatching();
+  }
+});
+
+test("host.cjs's close() resolves, and the closed service refuses a snapshot", async () => {
+  // TV-89, in the bundle: SessionsAI's deactivate calls close() through it.
+  const host = createRequire(outDir + path.sep)(path.join(outDir, "host.cjs")) as HostModule;
+  const dir = mkdtempSync(path.join(os.tmpdir(), "tv-embed-close-"));
+  const svc = new host.VaultService();
+  try {
+    await svc.init(dir);
+    await svc.createProject({ key: "ACME", name: "Acme" });
+    const write = svc.createItem({ project: "ACME", summary: "Queued before close" });
+    await svc.close();
+    assert.match((await write).key, /^ACME-\d+$/);
+    assert.equal(svc.isOpen, false);
+    await assert.rejects(svc.snapshot(), /closed/);
+  } finally {
+    await svc.close();
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -270,6 +291,14 @@ export function unmet(svc: VaultService, key: string): string[] {
   return dependencies
     .filter((d: DependencyRow) => "missing" in d || (d.status !== "done" && d.status !== "disregard"))
     .map((d) => d.key);
+}
+
+export async function shutDown(svc: VaultService): Promise<void> {
+  // TV-89: close() takes nothing and resolves to nothing.
+  const closing: Promise<void> = svc.close();
+  // @ts-expect-error close() takes no arguments
+  await svc.close(true);
+  await closing;
 }
 
 export function firstOpen(snap: VaultSnapshot): Item | undefined {
@@ -405,6 +434,11 @@ test("host.d.cts declares addComment's author as an optional third parameter", (
     readFileSync(path.join(outDir, "host.d.cts"), "utf8"),
     /\baddComment\(key: string, body: string, author\?: string\): Promise<Item>;/,
   );
+});
+
+test("host.d.cts declares close() as taking nothing and resolving to nothing", () => {
+  // TV-89. Generated from host's source by tsc; this pins what an embedder reads.
+  assert.match(readFileSync(path.join(outDir, "host.d.cts"), "utf8"), /\bclose\(\): Promise<void>;/);
 });
 
 test("rules.d.cts exports rules.cjs's runtime names, the leaf modules' types and core's data types, and no more", () => {

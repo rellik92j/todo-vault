@@ -89,7 +89,8 @@ typed list of its members; by name, they are:
 - `new VaultService(options?)`, where `options` is `{ log?: (message, err) => void }`.
 - static `looksLikeVault(root)` and `isEmptyish(root)`.
 - the vault: `root`, `isOpen` (getters), `open`, `init`, `reload`, `snapshot`,
-  `onChanged(listener)` (returns an unsubscribe function), `stopWatching`,
+  `onChanged(listener)` (returns an unsubscribe function), `close` (below),
+  `stopWatching`,
   `useSyncedRoots`, `syncedRootFor`, `read(fn)` (runs `fn` against the open
   core `Vault`).
 - agent sessions: `prime(opts)`, below.
@@ -197,6 +198,64 @@ if (typeof service.getDependencies === "function") {
   const { dependencies, dependents } = service.getDependencies("TV-78");
 }
 ```
+
+#### `close()`
+
+`close(): Promise<void>` shuts the service down, and resolves once nothing it
+started is still running (TV-89). Call it from the host's deactivate and await
+it before removing or reusing the vault folder. On Windows a `git` child
+still running in the folder makes removing it fail with `EPERM`. In order:
+
+1. It stops accepting work. Nothing new joins the queue, and no new watcher
+   reload starts.
+2. It stops the watcher and cancels a pending reload, as `stopWatching()`
+   does.
+3. It waits for the work already started: every queued write, reload,
+   snapshot, `prime` and scratch read, with their `git` calls, and the work
+   that runs outside the queue: `getHistory`'s `git log`, and an `open` or
+   `init` part-way through.
+4. It drops the vault, so `isOpen` is `false` and `root` is `undefined`.
+
+After it resolves, no `git` child of the service is running and no `changed`
+event is sent, even for a reload that was running when `close()` was called.
+
+- **Work accepted before the call still finishes.** A write queued before
+  `close()` lands and commits, and its caller gets its result. Close does
+  not drop work it has already taken.
+- **An `open` or `init` in flight is refused.** It rejects with the closed
+  error and starts no watcher. Close waits for it first.
+- **Everything after it refuses** with core's `VaultError`, "This
+  VaultService is closed; create a new one to open a vault.". The async
+  methods (`open`, `init`, `snapshot`, `reload`, `prime`, `getHistory`,
+  every write and every scratch call) reject. The synchronous readers throw:
+  `listItems`, `getAgenda`, `getRelated`, `getDependencies`, `read`,
+  `itemPath` and `resolveAttachment`. So don't call them from a UI event that
+  can arrive after deactivate, or guard the call with `isOpen`.
+- **Closed is final.** To open another vault, make a new `VaultService`.
+- `close()` never rejects, and every call returns the same promise.
+  `stopWatching()` after it does nothing.
+- It has no timeout. A queued write whose `git commit` hangs holds it up. A
+  host that wants a limit races `close()` against a timer itself.
+
+`stopWatching()` is still there. It only pauses the watcher, and does not
+wait for any work in flight.
+
+`close` first ships in the release after v0.12.0. A `host.cjs` from v0.12.0
+or earlier has no `close`, and calling it throws "not a function". There,
+stop the watcher and then queue a cheap read behind everything in flight.
+The queue runs in order, so it settles only after the work queued before it:
+
+```ts
+if (typeof service.close === "function") {
+  await service.close();
+} else {
+  await service.stopWatching();
+  await service.listScratch().catch(() => undefined); // drains the queue
+}
+```
+
+The fallback does not wait for a `getHistory` in flight, which runs outside
+the queue, and it does not refuse later calls.
 
 #### Signing writes
 

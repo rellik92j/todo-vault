@@ -64,6 +64,11 @@ export interface VaultServiceOptions {
   log?: (message: string, err: unknown) => void;
 }
 
+/** What every entry point of a closed VaultService refuses with. */
+function closedError(): VaultError {
+  return new VaultError("This VaultService is closed; create a new one to open a vault.");
+}
+
 async function isDirectory(target: string): Promise<boolean> {
   try {
     return (await fs.stat(target)).isDirectory();
@@ -79,14 +84,26 @@ async function isDirectory(target: string): Promise<boolean> {
  * Host-neutral: it needs Node, `chokidar` and `todo-vault`, and nothing from
  * Electron or VS Code. The desktop's main process and an editor's extension
  * host both run it, and their UIs only ever see the plain-object snapshots it
- * produces. A host calls `stopWatching()` when it shuts down, since the
- * watcher's handles keep the process busy and hold folders open on Windows.
+ * produces. A host calls `close()` when it shuts down: it stops the watcher,
+ * whose handles keep the process busy and hold folders open on Windows, and
+ * waits for the git children of work already started. `stopWatching()` alone
+ * only pauses the watcher.
  */
 export class VaultService extends EventEmitter {
   private vault: Vault | undefined;
   private watcher: FSWatcher | undefined;
   private debounce: NodeJS.Timeout | undefined;
   private readonly log: (message: string, err: unknown) => void;
+
+  /** Set the moment `close()` is called, and never cleared: a closed service stays closed. */
+  private closed = false;
+  /** The one shutdown, so every `close()` call returns the same promise. */
+  private closing: Promise<void> | undefined;
+  /**
+   * Work running outside the queue that `close()` must still wait for:
+   * `getHistory`'s `git log`, and an `open` or `init` part-way through.
+   */
+  private readonly inflight = new Set<Promise<unknown>>();
 
   constructor(options: VaultServiceOptions = {}) {
     super();
@@ -127,6 +144,9 @@ export class VaultService extends EventEmitter {
    * operation after it — the caller still gets the rejection, via `run`.
    */
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    // Refused at the door once closed, so close()'s drain has a tail that
+    // stops moving. Work queued before close() still runs to completion.
+    if (this.closed) return Promise.reject(closedError());
     const run = this.queue.then(fn, fn);
     this.queue = run.catch(() => undefined);
     return run;
@@ -161,26 +181,43 @@ export class VaultService extends EventEmitter {
     return syncedRootFor(target, this.syncedRoots);
   }
 
-  async open(root: string): Promise<VaultSnapshot> {
-    const vault = await Vault.open(root, this.options);
-    await this.attach(vault);
-    return this.snapshot();
+  /**
+   * Open the vault at `root`. Refused once the service is closed, and refused
+   * part-way if `close()` lands while it is opening: it then starts no
+   * watcher, and `close()` waits for it before it resolves.
+   */
+  open(root: string): Promise<VaultSnapshot> {
+    return this.openWith(() => Vault.open(root, this.options));
   }
 
-  async init(root: string): Promise<VaultSnapshot> {
-    const vault = await Vault.init(root, this.options);
-    await this.attach(vault);
-    return this.snapshot();
+  /** Make a vault at `root` and open it. Refused after `close()`, as `open` is. */
+  init(root: string): Promise<VaultSnapshot> {
+    return this.openWith(() => Vault.init(root, this.options));
+  }
+
+  private openWith(load: () => Promise<Vault>): Promise<VaultSnapshot> {
+    if (this.closed) return Promise.reject(closedError());
+    return this.track(
+      (async () => {
+        const vault = await load();
+        await this.attach(vault);
+        return this.snapshot();
+      })(),
+    );
   }
 
   private async attach(vault: Vault): Promise<void> {
     await this.stopWatching();
+    // Checked after every await, so a close() that landed meanwhile leaves no
+    // watcher behind. The vault itself is dropped by close() once this settles.
+    this.assertOpen();
     this.vault = vault;
     // Before the watcher, not after: chokidar's behaviour on a path that does
     // not exist yet is unverified, and a vault made before the pad has no
     // scratch/ folder. Watching a missing one could mean notes added over MCP
     // never reach the sidebar until a restart.
     await vault.ensureScratchDir();
+    this.assertOpen();
     this.startWatching(vault.root);
   }
 
@@ -192,6 +229,80 @@ export class VaultService extends EventEmitter {
   private requireVault(): Vault {
     if (!this.vault) throw new Error("No vault is open");
     return this.vault;
+  }
+
+  /**
+   * `requireVault` for the public synchronous readers, which refuse once the
+   * service is closed. Queued work uses `requireVault` itself, since work
+   * accepted before `close()` still runs while close waits for it.
+   */
+  private openVault(): Vault {
+    this.assertOpen();
+    return this.requireVault();
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw closedError();
+  }
+
+  /** Remember `p` until it settles, so `close()` can wait for it. */
+  private track<T>(p: Promise<T>): Promise<T> {
+    this.inflight.add(p);
+    const settled = (): void => {
+      this.inflight.delete(p);
+    };
+    p.then(settled, settled);
+    return p;
+  }
+
+  // -------------------------------------------------------------- closing
+
+  /**
+   * Shut the service down, and resolve once nothing it started is still
+   * running (TV-89). In order: no new work is accepted, the watcher is
+   * stopped and its pending reload cancelled, and then it waits for the
+   * queue's tail (every write, reload and snapshot, with their `git` calls)
+   * and for the work that runs outside the queue (`getHistory`'s `git log`,
+   * and an `open` or `init` in flight). Then the vault is dropped, so
+   * `isOpen` is false.
+   *
+   * Work queued before the call still finishes, and its callers get their
+   * results. After it, every method that reads or writes the vault refuses
+   * with a VaultError, the synchronous readers by throwing. Closed is final:
+   * a host that wants another vault makes a new VaultService.
+   *
+   * It never rejects, and every call returns the same promise. A queued
+   * write that hangs (a `git commit` that never exits) holds it up; a host
+   * that wants a limit races it against a timer itself.
+   */
+  close(): Promise<void> {
+    this.closing ??= this.shutDown();
+    return this.closing;
+  }
+
+  private async shutDown(): Promise<void> {
+    this.closed = true;
+    await this.stopQuietly();
+    // Repeat until nothing moved while we waited. Nothing new can join the
+    // queue once closed, so this ends; the loop is for work already accepted
+    // that settles into more of itself (an open's snapshot joining the queue).
+    for (;;) {
+      const tail = this.queue;
+      await Promise.allSettled([tail, ...this.inflight]);
+      if (tail === this.queue && this.inflight.size === 0) break;
+    }
+    // Once more, for a watcher an open in flight started before close() was
+    // called but after the stop above began.
+    await this.stopQuietly();
+    this.vault = undefined;
+  }
+
+  private async stopQuietly(): Promise<void> {
+    try {
+      await this.stopWatching();
+    } catch (err) {
+      this.log("[vault-service] closing the watcher failed:", err);
+    }
   }
 
   // ------------------------------------------------------------- watching
@@ -234,7 +345,7 @@ export class VaultService extends EventEmitter {
   }
 
   private async emitSnapshot(): Promise<void> {
-    if (!this.vault) return;
+    if (!this.vault || this.closed) return;
     try {
       // One queue slot for the whole thing, not one per step: `readSnapshot`
       // reloads for itself, and re-entering `serialize` here would deadlock.
@@ -242,12 +353,20 @@ export class VaultService extends EventEmitter {
         await this.requireVault().load();
         return this.readSnapshot();
       });
+      // A reload that was running when close() came still finishes, inside
+      // close's wait, but a closed service sends no more events.
+      if (this.closed) return;
       this.emit("changed", snapshot);
     } catch (err) {
       this.log("[vault-service] reload after a file change failed:", err);
     }
   }
 
+  /**
+   * Stop the watcher and cancel a pending reload. It does not wait for a
+   * reload already running, or for any other git work: `close()` does. Safe
+   * to call after `close()`, where it does nothing.
+   */
   async stopWatching(): Promise<void> {
     if (this.debounce) clearTimeout(this.debounce);
     this.debounce = undefined;
@@ -304,7 +423,7 @@ export class VaultService extends EventEmitter {
   }
 
   listItems(filter: Record<string, unknown>): { total: number; items: Item[] } {
-    return this.requireVault().listItems(filter);
+    return this.openVault().listItems(filter);
   }
 
   /**
@@ -312,7 +431,7 @@ export class VaultService extends EventEmitter {
    * repeat what the snapshot already carries.
    */
   getAgenda(scope: AgendaScope): AgendaView[] {
-    return this.requireVault()
+    return this.openVault()
       .agenda(scope)
       .map((section) => ({
         kind: section.kind,
@@ -340,7 +459,7 @@ export class VaultService extends EventEmitter {
    * an answer rather than an error banner on its way out.
    */
   getRelated(key: string): RelatedItems {
-    const vault = this.requireVault();
+    const vault = this.openVault();
     const linked: Record<string, Status | null> = {};
     const links = vault.hasItem(key) ? vault.getItem(key).links : [];
     for (const link of links) {
@@ -371,7 +490,7 @@ export class VaultService extends EventEmitter {
    * It writes nothing and emits no `changed` event.
    */
   getDependencies(key: string): ItemDependencies {
-    return itemDependencies(this.requireVault(), key);
+    return itemDependencies(this.openVault(), key);
   }
 
   /**
@@ -383,9 +502,12 @@ export class VaultService extends EventEmitter {
    * behind a batch of attachment writes for an answer none of them can change.
    * `listTrash` is queued for the opposite reason: it reads the working tree,
    * which a write is part-way through rewriting.
+   *
+   * Unqueued but tracked, so `close()` still waits for its `git log` to exit.
    */
   getHistory(query: HistoryQuery): Promise<HistoryPage> {
-    return this.requireVault().history(query);
+    if (this.closed) return Promise.reject(closedError());
+    return this.track(this.requireVault().history(query));
   }
 
   /**
@@ -450,7 +572,7 @@ export class VaultService extends EventEmitter {
    * Synchronous and never writes, so it does not queue behind writes.
    */
   read<T>(fn: (vault: Vault) => T): T {
-    return fn(this.requireVault());
+    return fn(this.openVault());
   }
 
   /**
@@ -679,11 +801,11 @@ export class VaultService extends EventEmitter {
   }
 
   itemPath(key: string): string {
-    return this.requireVault().itemPath(key);
+    return this.openVault().itemPath(key);
   }
 
   resolveAttachment(stored: string): string {
-    return this.requireVault().resolveAttachment(stored);
+    return this.openVault().resolveAttachment(stored);
   }
 
   /**
