@@ -9,6 +9,97 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Until 1.0.0
 the version is pre-1.0 semver: 1.0.0 is reserved for freezing the vault file
 format (`SCHEMA.md`) and the MCP tool names and shapes.
 
+## [0.13.0] - 2026-12-17
+
+The write lock now covers every write, including projects, scratch notes,
+deletes and re-keys, and rides out Windows' momentary permission errors.
+Embedders get `VaultService.getDependencies` and `VaultService.close`, and the
+embed bundles are about 360 KB smaller each. The desktop app's renderer runs
+under a stricter content security policy. As with 0.12.0, the lock protects
+only processes on 0.12.0 or later.
+
+### Added
+
+- **`VaultService.getDependencies` for embedders.** `getDependencies(key)` in
+  `host.cjs` returns the same `dependencies` and `dependents` that
+  `vault_get_item` gives: each `dependsOn` key with its status and summary, or
+  `missing: true`, and the keys of the items that depend on this one. An
+  unknown key throws `VaultError`, as the tool refuses it. It does not reload
+  first, so a caller that needs a current answer awaits `snapshot()` or
+  `reload()` before it. Core exports the shared function as `itemDependencies`
+  with the types `DependencyRow` and `ItemDependencies`, which `host.d.cts`
+  also carries. An embedder that may load an older `host.cjs` should check
+  `typeof service.getDependencies === "function"` (`EMBED.md`). (#175)
+- **`VaultService.close` for embedders.** `close()` stops the watcher, lets
+  work already queued finish, waits for any git command the service started
+  (a watcher reload, `getHistory`), and then refuses every later call with a
+  `VaultError`. It never rejects, a second call returns the same promise, and
+  a closed service stays closed. Calling it at shutdown means no git process is
+  left running in the vault folder, which on Windows otherwise keeps the
+  folder from being removed. `stopWatching()` stays, for pausing. For an older
+  `host.cjs`, `EMBED.md` gives a fallback. (#182)
+
+### Changed
+
+- **The write lock covers every write.** Project edits, hiding, reordering and
+  restoring projects, scratch note edits, removals and promotions, deleting
+  and restoring items, and moving items or renaming a project now take
+  `.write-lock/` and re-read what they change from disk, as item edits have
+  since 0.12.0. Before this, a process loaded before another one's write could
+  put the old state back: a project edit could drop another process's
+  description, a re-key could leave links pointing at the old key, and a
+  removed scratch note could reappear. Creating a project is covered too (see
+  Fixed). (#173)
+- **Smaller embed bundles.** `host.cjs` and `mcp-server.cjs` now carry only
+  zod's English locale, which is all core uses. That takes about 364 KB out of
+  each: `host.cjs` goes from about 1.27 MB in 0.12.0 to 921 KB, and
+  `mcp-server.cjs` from about 1.91 MB to 1.56 MB. Error messages are
+  unchanged. The build fails if any other zod locale reaches a bundle. (#172)
+- **Stricter renderer security policy in the app.** The renderer's content
+  security policy no longer allows inline styles (`style-src 'self'`). The
+  editor's base styles now load from the app's stylesheet, so typing runs of
+  spaces in a description or comment still keeps them. zod runs in its
+  no-eval mode in the renderer, so the policy raises no violation reports.
+  (#177, #181)
+
+### Fixed
+
+- **Two processes can no longer create the same project.** `createProject`
+  checks for the key under the write lock and claims the project file with an
+  exclusive create, so a project another process created since this one
+  loaded is refused with `Project X already exists` instead of being silently
+  replaced. A project file that fails to parse is refused too, and the message
+  names it. (#174)
+- **Renaming a project never overwrites a file at the new key.** The rename
+  claims the new project file before it moves any item, so a file in the way,
+  even one that does not parse, is refused with nothing moved. (#183)
+- **A `load()` no longer undoes a write running in the same process.** A load
+  whose read overlapped a write could swap an older index back in, so a move
+  to another project could leave another process's new link pointing at the
+  old key. Every `load()`, and so every MCP tool, now waits for that process's
+  writes in flight before it reads. Only an MCP client sending calls in
+  parallel could hit this. (#178)
+- **The write lock rides out Windows permission errors.** A waiter no longer
+  gives up after a few momentary EPERM or EACCES errors spread over a long
+  wait, and a release that hits one no longer leaves the lock in place for
+  every writer to wait out. If a holder cannot learn its lock's identity after
+  taking it, release now leaves the lock to go stale rather than risk removing
+  another process's lock. (#171, #176)
+- **Writes on Windows wait longer for a reader to let go.** Replacing an item
+  file now retries for about 750 ms instead of about 50 ms when Windows
+  reports the file in use, as it does while another MCP server, the desktop
+  app or git is reading it. A permissions failure that persists still
+  surfaces in under a second. (#185)
+- **Links in the item view open once, through the app's scheme check.** A url
+  link row in the detail panel now goes through the same check as description
+  links, so a `javascript:` or `file:` url row is refused on the error banner.
+  Neither kind of link reaches a host's own link handler a second time.
+  Middle-click is handled the same way. (#180)
+- **Quitting the app waits for a write in flight.** The desktop app now closes
+  its vault at quit, so a write or git command already running finishes
+  first. A hung git cannot keep the app open: it quits after 5 seconds
+  anyway. (#184)
+
 ## [0.12.0] - 2026-12-10
 
 Writes from separate processes on one vault no longer revert each other: every
