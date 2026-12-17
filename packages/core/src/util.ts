@@ -90,15 +90,23 @@ export function isTransientRenameError(err: unknown): boolean {
   return code === "EPERM" || code === "EACCES" || code === "EBUSY";
 }
 
-const RENAME_RETRY_DELAYS_MS = [10, 40];
+/** Exported for the fault-injection tests, which count attempts against it. */
+export const RENAME_RETRY_DELAYS_MS: readonly number[] = [10, 40, 100, 200, 400];
 
 /**
- * Three attempts total, ~10ms then ~40ms apart. A scanner or indexer's hold on
- * the file clears in milliseconds, so that is enough to ride out the transient
- * case. The backoff is deliberately short rather than exponential: `EPERM` also
- * covers a genuine permissions failure (see `isTransientRenameError`), and a
- * real one should still surface almost immediately instead of reading as a
- * hang while it is retried away.
+ * Six attempts, the last one about 750 ms after the first. The holder is not
+ * only a scanner or the indexer. Any other process reading the target, such
+ * as another MCP server's `load()` or the desktop watcher reading a changed
+ * item, holds it open without taking the write lock, and on Windows a rename
+ * onto an open file fails with `EPERM`. A reader's hold is normally a
+ * millisecond or two, but on a loaded machine a reader can be descheduled with
+ * the file open for far longer. The first budget, ~50 ms over three attempts,
+ * ran out that way (TV-86).
+ *
+ * The budget is still capped well under a second, not left to grow: `EPERM`
+ * also covers a genuine permissions failure (see `isTransientRenameError`), and
+ * a real one should still surface quickly instead of reading as a hang while
+ * it is retried away.
  */
 async function renameWithRetry(tmp: string, filePath: string): Promise<void> {
   for (let attempt = 0; ; attempt++) {
