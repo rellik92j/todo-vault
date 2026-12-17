@@ -17,6 +17,7 @@ import { labelChanged, type LinkRow } from "todo-vault/link-rows";
 import { parseUriList } from "./drops";
 import { HistoryList } from "./History";
 import { Markdown } from "./Markdown";
+import { openThrough } from "./open-through";
 import { RichEditor } from "./RichEditor";
 import {
   EditableDate,
@@ -690,7 +691,19 @@ export function ItemDetail({
                     {link.label ?? link.target}
                   </button>
                 ) : link.type === "url" ? (
-                  <a className="link-btn" href={link.target} target="_blank" rel="noreferrer">
+                  // Opened through openTarget, so the scheme allowlist that
+                  // refuses a `javascript:` or `file:` row is core's, not only
+                  // main's window-open handler (TV-45). target="_blank" stays
+                  // so that, if the handler ever did not run, the fallback is
+                  // that filtered new-window request, not a navigation.
+                  <a
+                    className="link-btn"
+                    href={link.target}
+                    title={link.target}
+                    target="_blank"
+                    rel="noreferrer"
+                    {...openThrough(() => openTarget("external", link.target))}
+                  >
                     {link.label ?? link.target}
                   </a>
                 ) : link.type === "file" || link.type === "folder" ? (
