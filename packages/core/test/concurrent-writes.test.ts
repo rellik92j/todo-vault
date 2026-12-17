@@ -199,6 +199,89 @@ test("releasing a lock that was broken and retaken leaves the new holder's lock 
   await assert.rejects(fs.access(lock));
 });
 
+// TV-80: the writes that read more than a known list of items, or none.
+
+test("a project edit keeps another process's earlier edit to the same project", async () => {
+  const { dir, a, b } = await twoWriters();
+
+  await b.updateProject("SA", { description: "Written by B after A loaded" });
+  await a.updateProject("SA", { name: "SessionsAI (renamed by A)" });
+  await b.createProject({ key: "OPS", name: "Operations" });
+  await a.moveProject("SA", { after: "OPS" });
+
+  const fresh = await Vault.open(dir);
+  const project = fresh.getProject("SA");
+  assert.equal(project.name, "SessionsAI (renamed by A)");
+  assert.equal(project.description, "Written by B after A loaded");
+  assert.deepEqual(
+    fresh.listProjects().map((p) => p.key),
+    ["OPS", "SA"],
+    "A ranked SA after a project it never loaded",
+  );
+});
+
+test("hiding a project reads its work as it is now, not as this process loaded it", async () => {
+  const { dir, a, b, key } = await twoWriters();
+
+  await a.transition(key, "disregard");
+  // B still holds the item as todo, which would refuse the hide.
+  await b.hideProject("SA");
+  assert.equal((await Vault.open(dir)).getProject("SA").status, "archived");
+
+  await a.unhideProject("SA");
+  await a.createItem({ project: "SA", summary: "Open work A added" });
+  await assert.rejects(b.hideProject("SA"), /still has 1 item/);
+});
+
+test("a scratch edit and a removal of the same note never bring the note back", async () => {
+  const { dir, a, b } = await twoWriters();
+  await a.ensureScratchDir();
+  const notes = await Promise.all(Array.from({ length: 6 }, (_, i) => a.addScratch(`note ${i}`)));
+
+  // Started together: without the lock, an edit reads the note, the removal
+  // moves it to the trash, and the edit's write puts it back on the pad.
+  const results = await Promise.allSettled(
+    notes.flatMap((n) => [a.updateScratch(n.id, `${n.text}, edited`), b.removeScratch(n.id)]),
+  );
+  for (const r of results) {
+    if (r.status === "rejected") assert.match(String(r.reason), /No scratch note/);
+  }
+  assert.deepEqual((await (await Vault.open(dir)).listScratch()).notes, [], "every removed note stays removed");
+  await assert.rejects(fs.access(path.join(dir, WRITE_LOCK_DIR)), "the lock is released");
+});
+
+test("a re-key keeps another process's earlier writes and rewrites links it never loaded", async () => {
+  const { dir, a, b, key } = await twoWriters();
+
+  await b.createProject({ key: "OPS", name: "Operations" });
+  await b.addComment(key, "written after A loaded", "b");
+  const linker = await b.createItem({ project: "SA", summary: "Links to the moved item" });
+  await b.addLink(linker.key, { type: "item", target: key, label: "relates" });
+
+  const { rekeyed } = await a.moveItemsToProject(key, "OPS");
+  const moved = rekeyed[0].to;
+  let fresh = await Vault.open(dir);
+  assert.deepEqual(fresh.getItem(moved).comments.map((c) => c.body), ["written after A loaded"]);
+  assert.deepEqual(fresh.getItem(linker.key).links.map((l) => l.target), [moved]);
+
+  await b.addComment(linker.key, "written before the rename", "b");
+  await a.renameProject("SA", "SB");
+  fresh = await Vault.open(dir);
+  const renamed = `SB-${linker.key.split("-")[1]}`;
+  assert.deepEqual(fresh.getItem(renamed).comments.map((c) => c.body), ["written before the rename"]);
+  assert.deepEqual(fresh.getItem(renamed).links.map((l) => l.target), [moved]);
+});
+
+test("a delete sees children another process added since, and refuses to orphan them", async () => {
+  const { dir, a, b, key } = await twoWriters();
+
+  const child = await b.createItem({ project: "SA", type: "subtask", parent: key, summary: "Added by B" });
+  await assert.rejects(a.deleteItem(key), new RegExp(`beneath it: ${child.key}`));
+  await a.deleteItem(key, { cascade: true });
+  const fresh = await Vault.open(dir);
+  assert.equal(fresh.listItems({}).total, 0,"the cascade took the child A never loaded");
+});
+
 test("separate processes writing one item at once all land", async () => {
   const { dir, key } = await twoWriters(true);
   const env = { ...process.env };

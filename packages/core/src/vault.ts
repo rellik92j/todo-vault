@@ -405,7 +405,8 @@ export class Vault {
     this.loaded = true;
   }
 
-  private async readIndex(): Promise<{
+  /** `projectsOnly` skips the items folder, for a write that reads no item (freshWrite "projects"). */
+  private async readIndex(projectsOnly = false): Promise<{
     items: Map<string, Item>;
     projects: Map<string, Project>;
     errors: string[];
@@ -419,10 +420,9 @@ export class Vault {
     const items = new Map<string, Item>();
     const projects = new Map<string, Project>();
 
-    for (const [dir, isProject] of [
-      [this.projectsDir, true],
-      [this.itemsDir, false],
-    ] as const) {
+    const dirs: Array<readonly [string, boolean]> = [[this.projectsDir, true]];
+    if (!projectsOnly) dirs.push([this.itemsDir, false]);
+    for (const [dir, isProject] of dirs) {
       let entries: string[] = [];
       try {
         entries = await fs.readdir(dir);
@@ -480,13 +480,23 @@ export class Vault {
    * change (`moveItem` may respace every item in a project, including one
    * created a moment ago).
    *
+   * Two more forms cover the writes that read more than a known set of items
+   * (TV-80). `"all"` re-reads the whole index, items and projects, as `load()`
+   * does: for re-keying, deleting, restoring and hiding, which read a subtree,
+   * backlinks or a project's open work and rewrite whatever references it.
+   * `"projects"` re-reads only the project files, for a write that touches
+   * projects and reads no item (update, unhide, reorder, restore a project).
+   * An empty list takes the lock and re-reads nothing, for the scratch pad,
+   * whose writes read their note from disk already and need only to not
+   * interleave with each other.
+   *
    * Re-entrant within one call chain (transition calls updateItem, addComment
    * calls addComments), so an inner write runs inside the outer one's lock
    * rather than waiting on it forever. Two unrelated calls in one process are
    * separate chains and take turns like two processes.
    */
   private async freshWrite<T>(
-    keys: readonly string[] | (() => Promise<readonly string[]>),
+    keys: readonly string[] | (() => Promise<readonly string[]>) | "all" | "projects",
     fn: () => Promise<T>,
   ): Promise<T> {
     if (this.writing.getStore()) return fn();
@@ -499,6 +509,13 @@ export class Vault {
         throw err;
       }
       try {
+        if (keys === "all" || keys === "projects") {
+          const read = await this.readIndex(keys === "projects");
+          // Swapped and then fn started with no await between, as below.
+          if (keys === "all") this.swapIndex(read);
+          else this.projects = read.projects;
+          return await fn();
+        }
         const fresh = await this.readItemFiles(typeof keys === "function" ? await keys() : keys);
         // Applied and then fn started with no await between, so a load()
         // finishing elsewhere in this process cannot swap an older index in.
@@ -1969,28 +1986,30 @@ export class Vault {
    * surfaces when `doctor` runs.
    */
   async deleteItem(key: string, opts: { cascade?: boolean } = {}): Promise<DeleteResult[]> {
-    const item = this.getItem(key);
-    const below = this.descendants(key);
+    return this.freshWrite("all", async () => {
+      const item = this.getItem(key);
+      const below = this.descendants(key);
 
-    if (below.length && !opts.cascade) {
-      throw new VaultError(
-        `${key} has ${below.length} item(s) beneath it: ${below.map((i) => i.key).join(", ")}. ` +
-          `Re-parent them, delete them first, or pass cascade to trash the lot together.`,
+      if (below.length && !opts.cascade) {
+        throw new VaultError(
+          `${key} has ${below.length} item(s) beneath it: ${below.map((i) => i.key).join(", ")}. ` +
+            `Re-parent them, delete them first, or pass cascade to trash the lot together.`,
+        );
+      }
+
+      // Deepest first, so a partial failure never leaves a parent pointing at
+      // something already gone.
+      const doomed = [...below.reverse(), item];
+      const results: DeleteResult[] = [];
+      for (const target of doomed) {
+        results.push(await this.trashOne(target));
+      }
+
+      await this.commit(
+        doomed.length > 1 ? `Trash ${key} and ${doomed.length - 1} descendant(s)` : `Trash ${key}`,
       );
-    }
-
-    // Deepest first, so a partial failure never leaves a parent pointing at
-    // something already gone.
-    const doomed = [...below.reverse(), item];
-    const results: DeleteResult[] = [];
-    for (const target of doomed) {
-      results.push(await this.trashOne(target));
-    }
-
-    await this.commit(
-      doomed.length > 1 ? `Trash ${key} and ${doomed.length - 1} descendant(s)` : `Trash ${key}`,
-    );
-    return results;
+      return results;
+    });
   }
 
   /** Everything beneath an item, breadth-first. */
@@ -2073,50 +2092,52 @@ export class Vault {
 
   /** Put a trashed item back where it came from. */
   async restoreItem(file: string): Promise<Item> {
-    // `file` may arrive from the UI over IPC, so it never gets to name a path.
-    if (file.includes("/") || file.includes("\\") || file.includes("..")) {
-      throw new VaultError(`Expected a filename from listTrash(), got a path: ${file}`);
-    }
+    return this.freshWrite("all", async () => {
+      // `file` may arrive from the UI over IPC, so it never gets to name a path.
+      if (file.includes("/") || file.includes("\\") || file.includes("..")) {
+        throw new VaultError(`Expected a filename from listTrash(), got a path: ${file}`);
+      }
 
-    const source = path.join(this.itemTrashDir, file);
-    let raw: string;
-    try {
-      raw = await fs.readFile(source, "utf8");
-    } catch {
-      throw new VaultError(`Nothing called ${file} in the trash`);
-    }
+      const source = path.join(this.itemTrashDir, file);
+      let raw: string;
+      try {
+        raw = await fs.readFile(source, "utf8");
+      } catch {
+        throw new VaultError(`Nothing called ${file} in the trash`);
+      }
 
-    const { data, body } = parseFrontmatter(raw);
-    let frontmatter;
-    try {
-      frontmatter = ItemFrontmatterSchema.parse(data);
-    } catch (err) {
-      throw new VaultError(`${file} no longer matches the schema: ${formatZodError(err)}`);
-    }
+      const { data, body } = parseFrontmatter(raw);
+      let frontmatter;
+      try {
+        frontmatter = ItemFrontmatterSchema.parse(data);
+      } catch (err) {
+        throw new VaultError(`${file} no longer matches the schema: ${formatZodError(err)}`);
+      }
 
-    if (this.items.has(frontmatter.key)) {
-      throw new VaultError(
-        `${frontmatter.key} exists again — restoring would overwrite it. Rename the live one first.`,
-      );
-    }
-    if (frontmatter.parent && !this.items.has(frontmatter.parent)) {
-      throw new VaultError(
-        `${frontmatter.key} hangs off ${frontmatter.parent}, which is not in the vault. Restore that first.`,
-      );
-    }
+      if (this.items.has(frontmatter.key)) {
+        throw new VaultError(
+          `${frontmatter.key} exists again — restoring would overwrite it. Rename the live one first.`,
+        );
+      }
+      if (frontmatter.parent && !this.items.has(frontmatter.parent)) {
+        throw new VaultError(
+          `${frontmatter.key} hangs off ${frontmatter.parent}, which is not in the vault. Restore that first.`,
+        );
+      }
 
-    await fs.rename(source, this.itemPath(frontmatter.key));
+      await fs.rename(source, this.itemPath(frontmatter.key));
 
-    const stamp = file.slice(frontmatter.key.length + 1, -3);
-    const attachSource = path.join(this.itemTrashDir, `${frontmatter.key}-${stamp}-attachments`);
-    if (await pathExists(attachSource)) {
-      await fs.rename(attachSource, this.attachmentDir(frontmatter.key));
-    }
+      const stamp = file.slice(frontmatter.key.length + 1, -3);
+      const attachSource = path.join(this.itemTrashDir, `${frontmatter.key}-${stamp}-attachments`);
+      if (await pathExists(attachSource)) {
+        await fs.rename(attachSource, this.attachmentDir(frontmatter.key));
+      }
 
-    const item: Item = { ...frontmatter, description: body };
-    this.items.set(item.key, item);
-    await this.commit(`Restore ${item.key} from trash`);
-    return item;
+      const item: Item = { ...frontmatter, description: body };
+      this.items.set(item.key, item);
+      await this.commit(`Restore ${item.key} from trash`);
+      return item;
+    });
   }
 
   // ---------------------------------------------------------------- scratch
@@ -2201,44 +2222,51 @@ export class Vault {
    * `commit()` stages everything and the change would land in the next one.
    * Saving unchanged text writes and commits nothing.
    *
-   * A note removed between the read and the write comes back with the new
-   * text: a duplicate of what is in the trash, never a lost edit.
+   * Runs under the write lock, as remove, restore and promote do, so on this
+   * build a note cannot be removed between the read and the write (TV-80).
+   * Against an older writer that takes no lock it still can, and the note
+   * comes back with the new text: a duplicate of what is in the trash, never
+   * a lost edit.
    */
   async updateScratch(id: string, rawText: string): Promise<ScratchNote> {
-    assertScratchId(id);
-    const text = checkScratchText(rawText);
-    const filePath = this.scratchPath(id);
+    return this.freshWrite([], async () => {
+      assertScratchId(id);
+      const text = checkScratchText(rawText);
+      const filePath = this.scratchPath(id);
 
-    let raw: string;
-    try {
-      raw = await fs.readFile(filePath, "utf8");
-    } catch (err) {
-      if (hasErrorCode(err, "ENOENT")) throw new VaultError(`No scratch note ${id}`);
-      throw err;
-    }
-    let note: ScratchNote;
-    try {
-      note = parseScratch(raw, id);
-    } catch (err) {
-      throw new VaultError(`Scratch note ${id} no longer reads as a note: ${formatZodError(err)}`);
-    }
-    if (note.text === text) return note;
+      let raw: string;
+      try {
+        raw = await fs.readFile(filePath, "utf8");
+      } catch (err) {
+        if (hasErrorCode(err, "ENOENT")) throw new VaultError(`No scratch note ${id}`);
+        throw err;
+      }
+      let note: ScratchNote;
+      try {
+        note = parseScratch(raw, id);
+      } catch (err) {
+        throw new VaultError(`Scratch note ${id} no longer reads as a note: ${formatZodError(err)}`);
+      }
+      if (note.text === text) return note;
 
-    // parseScratch has already proved the block is there and closed.
-    const normalized = raw.replace(/^﻿/, "").replace(/\r\n/g, "\n");
-    const head = normalized.slice(0, normalized.indexOf("\n---", 3) + 4);
-    await writeFileAtomic(filePath, `${head}\n\n${text}\n`);
-    await this.commit("Edit scratch note");
-    return { ...note, text };
+      // parseScratch has already proved the block is there and closed.
+      const normalized = raw.replace(/^﻿/, "").replace(/\r\n/g, "\n");
+      const head = normalized.slice(0, normalized.indexOf("\n---", 3) + 4);
+      await writeFileAtomic(filePath, `${head}\n\n${text}\n`);
+      await this.commit("Edit scratch note");
+      return { ...note, text };
+    });
   }
 
   /** Move a note to `.trash/scratch/`. Recoverable with restoreScratch. */
   async removeScratch(id: string): Promise<RemoveScratchResult> {
-    assertScratchId(id);
-    const removed = await this.trashScratchFile(id);
-    if (!removed) throw new VaultError(`No scratch note ${id}`);
-    await this.commit("Trash scratch note");
-    return removed;
+    return this.freshWrite([], async () => {
+      assertScratchId(id);
+      const removed = await this.trashScratchFile(id);
+      if (!removed) throw new VaultError(`No scratch note ${id}`);
+      await this.commit("Trash scratch note");
+      return removed;
+    });
   }
 
   /**
@@ -2261,36 +2289,38 @@ export class Vault {
     rawInput: unknown,
     opts: { keep?: boolean } = {},
   ): Promise<Item> {
-    assertScratchId(id);
-    // Checked up front so promoting a note that is already gone creates
-    // nothing. The note's text is not used: the caller has already turned it
-    // into the summary and description it wants.
-    if (!(await pathExists(this.scratchPath(id)))) {
-      throw new VaultError(`No scratch note ${id}`);
-    }
-
-    const item = await this.writeNewItem(rawInput);
-    let trashFailure: unknown;
-    if (!opts.keep) {
-      try {
-        await this.trashScratchFile(id);
-      } catch (err) {
-        trashFailure = err;
+    return this.freshWrite([], async () => {
+      assertScratchId(id);
+      // Checked up front so promoting a note that is already gone creates
+      // nothing. The note's text is not used: the caller has already turned it
+      // into the summary and description it wants.
+      if (!(await pathExists(this.scratchPath(id)))) {
+        throw new VaultError(`No scratch note ${id}`);
       }
-    }
-    // Committed even when the trash step failed: the item exists either way,
-    // and leaving it uncommitted would fold it silently into whatever write
-    // comes next.
-    await this.commit(`Promote scratch note to ${item.key}`);
-    if (trashFailure !== undefined) {
-      // Said plainly, because a caller that took this for "nothing happened"
-      // and retried would create the item twice.
-      throw new VaultError(
-        `Created ${item.key}, but the note stayed on the scratch pad: ` +
-          `${trashFailure instanceof Error ? trashFailure.message : String(trashFailure)}`,
-      );
-    }
-    return item;
+
+      const item = await this.writeNewItem(rawInput);
+      let trashFailure: unknown;
+      if (!opts.keep) {
+        try {
+          await this.trashScratchFile(id);
+        } catch (err) {
+          trashFailure = err;
+        }
+      }
+      // Committed even when the trash step failed: the item exists either way,
+      // and leaving it uncommitted would fold it silently into whatever write
+      // comes next.
+      await this.commit(`Promote scratch note to ${item.key}`);
+      if (trashFailure !== undefined) {
+        // Said plainly, because a caller that took this for "nothing happened"
+        // and retried would create the item twice.
+        throw new VaultError(
+          `Created ${item.key}, but the note stayed on the scratch pad: ` +
+            `${trashFailure instanceof Error ? trashFailure.message : String(trashFailure)}`,
+        );
+      }
+      return item;
+    });
   }
 
   /** Rename a note into `.trash/scratch/`. Undefined when there was no such note. */
@@ -2336,62 +2366,66 @@ export class Vault {
 
   /** Put a trashed note back, unchanged, under its original id. */
   async restoreScratch(file: string): Promise<ScratchNote> {
-    const match = SCRATCH_TRASH_RE.exec(file);
-    if (!match) {
-      throw new VaultError(`Expected a filename from listTrashedScratch(), got: ${file}`);
-    }
-    const source = path.join(this.scratchTrashDir, file);
+    return this.freshWrite([], async () => {
+      const match = SCRATCH_TRASH_RE.exec(file);
+      if (!match) {
+        throw new VaultError(`Expected a filename from listTrashedScratch(), got: ${file}`);
+      }
+      const source = path.join(this.scratchTrashDir, file);
 
-    let note: ScratchNote;
-    try {
-      note = parseScratch(await fs.readFile(source, "utf8"), match[1]);
-    } catch (err) {
-      if (hasErrorCode(err, "ENOENT")) throw new VaultError(`Nothing called ${file} in the scratch trash`);
-      throw new VaultError(`${file} no longer reads as a scratch note: ${formatZodError(err)}`);
-    }
+      let note: ScratchNote;
+      try {
+        note = parseScratch(await fs.readFile(source, "utf8"), match[1]);
+      } catch (err) {
+        if (hasErrorCode(err, "ENOENT")) throw new VaultError(`Nothing called ${file} in the scratch trash`);
+        throw new VaultError(`${file} no longer reads as a scratch note: ${formatZodError(err)}`);
+      }
 
-    const target = this.scratchPath(note.id);
-    if (await pathExists(target)) {
-      throw new VaultError(`Scratch note ${note.id} is already on the pad`);
-    }
-    await fs.mkdir(this.scratchDir, { recursive: true });
-    await fs.rename(source, target);
-    await this.commit("Restore scratch note from trash");
-    return note;
+      const target = this.scratchPath(note.id);
+      if (await pathExists(target)) {
+        throw new VaultError(`Scratch note ${note.id} is already on the pad`);
+      }
+      await fs.mkdir(this.scratchDir, { recursive: true });
+      await fs.rename(source, target);
+      await this.commit("Restore scratch note from trash");
+      return note;
+    });
   }
 
   // -------------------------------------------------------------- projects
 
   async updateProject(key: string, rawPatch: unknown): Promise<Project> {
-    const existing = this.getProject(key);
-    const patch = UpdateProjectInput.parse(rawPatch);
+    return this.freshWrite("projects", async () => {
+      const existing = this.getProject(key);
+      const patch = UpdateProjectInput.parse(rawPatch);
 
-    // `archived` is what hiding writes, and hiding refuses while the project
-    // still holds live work. Left reachable here, that rule would hold on one
-    // path and be bypassable from `vault project set` and vault_update_project,
-    // which is the same as not having it. The value stays in the enum rather
-    // than being dropped from it so this sentence is what a caller sees,
-    // instead of zod's "Invalid enum value".
-    if (patch.status === "archived") {
-      throw new VaultError(
-        `Setting status to 'archived' is how a project is hidden, and hiding refuses while ` +
-          `the project still holds items that are not done or disregarded. Use hideProject ` +
-          `(vault project hide ${key}, or vault_hide_project) so that check runs.`,
+      // `archived` is what hiding writes, and hiding refuses while the project
+      // still holds live work. Left reachable here, that rule would hold on one
+      // path and be bypassable from `vault project set` and vault_update_project,
+      // which is the same as not having it. The value stays in the enum rather
+      // than being dropped from it so this sentence is what a caller sees,
+      // instead of zod's "Invalid enum value".
+      if (patch.status === "archived") {
+        throw new VaultError(
+          `Setting status to 'archived' is how a project is hidden, and hiding refuses while ` +
+            `the project still holds items that are not done or disregarded. Use hideProject ` +
+            `(vault project hide ${key}, or vault_hide_project) so that check runs.`,
+        );
+      }
+
+      const merged: Record<string, unknown> = { ...existing };
+      for (const [field, value] of Object.entries(patch)) {
+        if (value === undefined) continue;
+        if (field === "description") continue;
+        merged[field] = value === null ? undefined : value;
+      }
+      merged.updated = nowIso();
+
+      return this.persistProject(
+        { ...(merged as unknown as Project), description: patch.description ?? existing.description },
+        `Update project ${key}`,
       );
-    }
-
-    const merged: Record<string, unknown> = { ...existing };
-    for (const [field, value] of Object.entries(patch)) {
-      if (value === undefined) continue;
-      if (field === "description") continue;
-      merged[field] = value === null ? undefined : value;
-    }
-    merged.updated = nowIso();
-
-    return this.persistProject(
-      { ...(merged as unknown as Project), description: patch.description ?? existing.description },
-      `Update project ${key}`,
-    );
+    });
   }
 
   /**
@@ -2412,29 +2446,31 @@ export class Vault {
    * are precisely what you want out of sight, so they are no obstacle.
    */
   async hideProject(key: string): Promise<Project> {
-    const project = this.getProject(key);
-    if (project.status === "archived") return project;
+    return this.freshWrite("all", async () => {
+      const project = this.getProject(key);
+      if (project.status === "archived") return project;
 
-    const open = [...this.items.values()]
-      .filter((i) => i.project === key && !DONE_STATUSES.includes(i.status))
-      // Numeric, or ACME-10 sorts above ACME-4 and the list reads as nonsense.
-      .sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }));
+      const open = [...this.items.values()]
+        .filter((i) => i.project === key && !DONE_STATUSES.includes(i.status))
+        // Numeric, or ACME-10 sorts above ACME-4 and the list reads as nonsense.
+        .sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }));
 
-    if (open.length) {
-      // Capped, because the message is read in a terminal and in an MCP result,
-      // and a project with two hundred open items would drown both.
-      const named = open.slice(0, 10).map((i) => i.key).join(", ");
-      const rest = open.length > 10 ? `, and ${open.length - 10} more` : "";
-      throw new VaultError(
-        `Project ${key} still has ${open.length} item(s) that are not done or disregarded: ` +
-          `${named}${rest}. Close them, disregard them, or move them to another project first.`,
+      if (open.length) {
+        // Capped, because the message is read in a terminal and in an MCP result,
+        // and a project with two hundred open items would drown both.
+        const named = open.slice(0, 10).map((i) => i.key).join(", ");
+        const rest = open.length > 10 ? `, and ${open.length - 10} more` : "";
+        throw new VaultError(
+          `Project ${key} still has ${open.length} item(s) that are not done or disregarded: ` +
+            `${named}${rest}. Close them, disregard them, or move them to another project first.`,
+        );
+      }
+
+      return this.persistProject(
+        { ...project, status: "archived", updated: nowIso() },
+        `Hide project ${key}`,
       );
-    }
-
-    return this.persistProject(
-      { ...project, status: "archived", updated: nowIso() },
-      `Hide project ${key}`,
-    );
+    });
   }
 
   /**
@@ -2447,12 +2483,14 @@ export class Vault {
    * the app sets either of those two today.
    */
   async unhideProject(key: string): Promise<Project> {
-    const project = this.getProject(key);
-    if (project.status !== "archived") return project;
-    return this.persistProject(
-      { ...project, status: "active", updated: nowIso() },
-      `Unhide project ${key}`,
-    );
+    return this.freshWrite("projects", async () => {
+      const project = this.getProject(key);
+      if (project.status !== "archived") return project;
+      return this.persistProject(
+        { ...project, status: "active", updated: nowIso() },
+        `Unhide project ${key}`,
+      );
+    });
   }
 
   /**
@@ -2466,57 +2504,59 @@ export class Vault {
     key: string,
     position: { after?: string; before?: string } = {},
   ): Promise<Project> {
-    const project = this.getProject(key);
-    if (position.after === key || position.before === key) {
-      throw new VaultError(`Cannot position ${key} relative to itself`);
-    }
-    for (const neighbour of [position.after, position.before]) {
-      if (neighbour) this.getProject(neighbour);
-    }
-
-    if ([...this.projects.values()].some((p) => p.rank === undefined)) {
-      await this.renumberProjects();
-    }
-
-    const bounds = (): { lower?: number; upper?: number } => {
-      const list = [...this.projects.values()]
-        .filter((p) => p.key !== key)
-        .sort(compareProjectsByRank);
-
-      let above = position.after ? list.find((p) => p.key === position.after) : undefined;
-      let below = position.before ? list.find((p) => p.key === position.before) : undefined;
-
-      if (below && !above) {
-        const at = list.indexOf(below);
-        above = at > 0 ? list[at - 1] : undefined;
-      } else if (above && !below) {
-        const at = list.indexOf(above);
-        below = at >= 0 && at + 1 < list.length ? list[at + 1] : undefined;
-      } else if (!above && !below) {
-        above = list[list.length - 1]; // no position given: send it to the end
+    return this.freshWrite("projects", async () => {
+      const project = this.getProject(key);
+      if (position.after === key || position.before === key) {
+        throw new VaultError(`Cannot position ${key} relative to itself`);
+      }
+      for (const neighbour of [position.after, position.before]) {
+        if (neighbour) this.getProject(neighbour);
       }
 
-      return { lower: above?.rank, upper: below?.rank };
-    };
+      if ([...this.projects.values()].some((p) => p.rank === undefined)) {
+        await this.renumberProjects();
+      }
 
-    let { lower, upper } = bounds();
-    let rank = rankBetween(lower, upper);
+      const bounds = (): { lower?: number; upper?: number } => {
+        const list = [...this.projects.values()]
+          .filter((p) => p.key !== key)
+          .sort(compareProjectsByRank);
 
-    if (rank === undefined) {
-      await this.renumberProjects();
-      ({ lower, upper } = bounds());
-      rank = rankBetween(lower, upper);
+        let above = position.after ? list.find((p) => p.key === position.after) : undefined;
+        let below = position.before ? list.find((p) => p.key === position.before) : undefined;
+
+        if (below && !above) {
+          const at = list.indexOf(below);
+          above = at > 0 ? list[at - 1] : undefined;
+        } else if (above && !below) {
+          const at = list.indexOf(above);
+          below = at >= 0 && at + 1 < list.length ? list[at + 1] : undefined;
+        } else if (!above && !below) {
+          above = list[list.length - 1]; // no position given: send it to the end
+        }
+
+        return { lower: above?.rank, upper: below?.rank };
+      };
+
+      let { lower, upper } = bounds();
+      let rank = rankBetween(lower, upper);
+
       if (rank === undefined) {
-        throw new VaultError(
-          `Could not find a rank between ${lower ?? "start"} and ${upper ?? "end"} even after renumbering`,
-        );
+        await this.renumberProjects();
+        ({ lower, upper } = bounds());
+        rank = rankBetween(lower, upper);
+        if (rank === undefined) {
+          throw new VaultError(
+            `Could not find a rank between ${lower ?? "start"} and ${upper ?? "end"} even after renumbering`,
+          );
+        }
       }
-    }
 
-    return this.persistProject(
-      { ...this.getProject(key), rank, updated: nowIso() },
-      `Reorder project ${key}`,
-    );
+      return this.persistProject(
+        { ...this.getProject(key), rank, updated: nowIso() },
+        `Reorder project ${key}`,
+      );
+    });
   }
 
   /** Respace every project rank to multiples of RANK_GAP, preserving order. */
@@ -2545,45 +2585,47 @@ export class Vault {
    * be updated; `sync.jiraKey` is left alone because that one is Jira's.
    */
   async renameProject(oldKey: string, newKey: string): Promise<Project> {
-    const project = this.getProject(oldKey);
-    if (oldKey === newKey) return project;
-    if (!PROJECT_KEY_RE.test(newKey)) {
-      throw new VaultError(`${newKey} is not a valid project key (2-10 uppercase letters/digits)`);
-    }
-    if (this.projects.has(newKey)) {
-      throw new VaultError(`Project ${newKey} already exists`);
-    }
-
-    const mapping = new Map<string, string>();
-    for (const item of this.items.values()) {
-      if (item.project === oldKey) {
-        mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
+    return this.freshWrite("all", async () => {
+      const project = this.getProject(oldKey);
+      if (oldKey === newKey) return project;
+      if (!PROJECT_KEY_RE.test(newKey)) {
+        throw new VaultError(`${newKey} is not a valid project key (2-10 uppercase letters/digits)`);
       }
-    }
-    await this.rekeyItems(mapping);
+      if (this.projects.has(newKey)) {
+        throw new VaultError(`Project ${newKey} already exists`);
+      }
 
-    const frontmatter = ProjectSchema.parse({
-      ...stripDescription({ ...project }),
-      key: newKey,
-      updated: nowIso(),
+      const mapping = new Map<string, string>();
+      for (const item of this.items.values()) {
+        if (item.project === oldKey) {
+          mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
+        }
+      }
+      await this.rekeyItems(mapping);
+
+      const frontmatter = ProjectSchema.parse({
+        ...stripDescription({ ...project }),
+        key: newKey,
+        updated: nowIso(),
+      });
+      const renamed: Project = { ...frontmatter, description: project.description };
+      await this.writeProject(renamed);
+      await fs.rm(this.projectPath(oldKey), { force: true });
+      this.projects.delete(oldKey);
+      this.projects.set(newKey, renamed);
+
+      // Carry the high-water mark across, so numbers are never reissued under the
+      // new key either.
+      const counters = await this.readCounters();
+      if (counters[oldKey] !== undefined) {
+        counters[newKey] = Math.max(counters[newKey] ?? 0, counters[oldKey]);
+        delete counters[oldKey];
+        await this.writeCounters(counters);
+      }
+
+      await this.commit(`Rename project ${oldKey} to ${newKey}`);
+      return renamed;
     });
-    const renamed: Project = { ...frontmatter, description: project.description };
-    await this.writeProject(renamed);
-    await fs.rm(this.projectPath(oldKey), { force: true });
-    this.projects.delete(oldKey);
-    this.projects.set(newKey, renamed);
-
-    // Carry the high-water mark across, so numbers are never reissued under the
-    // new key either.
-    const counters = await this.readCounters();
-    if (counters[oldKey] !== undefined) {
-      counters[newKey] = Math.max(counters[newKey] ?? 0, counters[oldKey]);
-      delete counters[oldKey];
-      await this.writeCounters(counters);
-    }
-
-    await this.commit(`Rename project ${oldKey} to ${newKey}`);
-    return renamed;
   }
 
   /**
@@ -2599,99 +2641,101 @@ export class Vault {
     targetProject: string,
     opts: { parent?: string | null } = {},
   ): Promise<MoveProjectResult> {
-    const item = this.getItem(key);
-    if (!this.projects.has(targetProject)) {
-      const known = [...this.projects.keys()].join(", ") || "none yet";
-      throw new VaultError(`No project ${targetProject}. Known projects: ${known}`);
-    }
-    if (item.project === targetProject) {
-      throw new VaultError(`${key} is already in ${targetProject}`);
-    }
+    return this.freshWrite("all", async () => {
+      const item = this.getItem(key);
+      if (!this.projects.has(targetProject)) {
+        const known = [...this.projects.keys()].join(", ") || "none yet";
+        throw new VaultError(`No project ${targetProject}. Known projects: ${known}`);
+      }
+      if (item.project === targetProject) {
+        throw new VaultError(`${key} is already in ${targetProject}`);
+      }
 
-    const subtree = [item, ...this.descendants(key)];
-    const inSubtree = new Set(subtree.map((i) => i.key));
+      const subtree = [item, ...this.descendants(key)];
+      const inSubtree = new Set(subtree.map((i) => i.key));
 
-    // The root's parent stays behind in the old project, which would leave a
-    // cross-project parent link. Decide what happens to it before writing.
-    const leavingParent = item.parent && !inSubtree.has(item.parent);
-    let finalParent: string | undefined;
+      // The root's parent stays behind in the old project, which would leave a
+      // cross-project parent link. Decide what happens to it before writing.
+      const leavingParent = item.parent && !inSubtree.has(item.parent);
+      let finalParent: string | undefined;
 
-    if (opts.parent) {
-      const candidate = this.getItem(opts.parent);
-      if (candidate.project !== targetProject) {
-        throw new VaultError(
-          `Parent ${opts.parent} is in ${candidate.project}, not ${targetProject}`,
-        );
-      }
-      if (inSubtree.has(opts.parent)) {
-        throw new VaultError(`${opts.parent} is inside the subtree being moved`);
-      }
-      this.assertParentValid(item.type, opts.parent, key);
-      const newAncestors = new Set(this.ancestorChain(opts.parent));
-      const waitsOnParent = item.dependsOn.find((d) => newAncestors.has(d));
-      if (waitsOnParent) {
-        throw new VaultError(
-          `${key} cannot go under ${opts.parent}: it depends on ${waitsOnParent}, which would become one of its parents and cannot close until it does`,
-        );
-      }
-      this.assertNoDescendantWaitsOnAncestor(key, opts.parent);
-      finalParent = opts.parent;
-    } else if (leavingParent) {
-      if (item.type === "subtask") {
-        throw new VaultError(
-          `${key} is a subtask of ${item.parent}, which stays in ${item.project}. ` +
-            `Name a parent in ${targetProject} to move it under.`,
-        );
-      }
-      finalParent = undefined; // dropped, and reported back
-    } else {
-      finalParent = item.parent;
-    }
-
-    // Same race as createItem: another process can be handed the same numbers
-    // in the target. rekeyItems claims every new key before it changes
-    // anything, so a lost claim leaves the vault as it was, and the move comes
-    // back round from past the key it lost. Each key also floors the next, so
-    // the subtree cannot be handed one number twice even if the counter write
-    // quietly failed.
-    let mapping = new Map<string, string>();
-    let above = 0;
-    for (let attempt = 1; ; attempt++) {
-      mapping = new Map();
-      let floor = above;
-      for (const member of subtree) {
-        const next = await this.allocateKey(targetProject, floor);
-        mapping.set(member.key, next);
-        floor = keyNumber(next);
-      }
-      try {
-        await this.rekeyItems(
-          mapping,
-          new Map([[key, { parent: finalParent } as Partial<Item>]]),
-        );
-        break;
-      } catch (err) {
-        if (!(err instanceof KeyTakenError)) throw err;
-        if (attempt >= MAX_KEY_ATTEMPTS) {
+      if (opts.parent) {
+        const candidate = this.getItem(opts.parent);
+        if (candidate.project !== targetProject) {
           throw new VaultError(
-            `Could not find free keys in ${targetProject} after ${attempt} tries. ` +
-              `Something else is creating items there as fast as this can.`,
+            `Parent ${opts.parent} is in ${candidate.project}, not ${targetProject}`,
           );
         }
-        above = keyNumber(err.key);
+        if (inSubtree.has(opts.parent)) {
+          throw new VaultError(`${opts.parent} is inside the subtree being moved`);
+        }
+        this.assertParentValid(item.type, opts.parent, key);
+        const newAncestors = new Set(this.ancestorChain(opts.parent));
+        const waitsOnParent = item.dependsOn.find((d) => newAncestors.has(d));
+        if (waitsOnParent) {
+          throw new VaultError(
+            `${key} cannot go under ${opts.parent}: it depends on ${waitsOnParent}, which would become one of its parents and cannot close until it does`,
+          );
+        }
+        this.assertNoDescendantWaitsOnAncestor(key, opts.parent);
+        finalParent = opts.parent;
+      } else if (leavingParent) {
+        if (item.type === "subtask") {
+          throw new VaultError(
+            `${key} is a subtask of ${item.parent}, which stays in ${item.project}. ` +
+              `Name a parent in ${targetProject} to move it under.`,
+          );
+        }
+        finalParent = undefined; // dropped, and reported back
+      } else {
+        finalParent = item.parent;
       }
-    }
 
-    const rekeyed = [...mapping].map(([from, to]) => ({ from, to }));
-    await this.commit(
-      `Move ${key} to ${targetProject} as ${mapping.get(key)}` +
-        (subtree.length > 1 ? ` with ${subtree.length - 1} descendant(s)` : ""),
-    );
+      // Same race as createItem: another process can be handed the same numbers
+      // in the target. rekeyItems claims every new key before it changes
+      // anything, so a lost claim leaves the vault as it was, and the move comes
+      // back round from past the key it lost. Each key also floors the next, so
+      // the subtree cannot be handed one number twice even if the counter write
+      // quietly failed.
+      let mapping = new Map<string, string>();
+      let above = 0;
+      for (let attempt = 1; ; attempt++) {
+        mapping = new Map();
+        let floor = above;
+        for (const member of subtree) {
+          const next = await this.allocateKey(targetProject, floor);
+          mapping.set(member.key, next);
+          floor = keyNumber(next);
+        }
+        try {
+          await this.rekeyItems(
+            mapping,
+            new Map([[key, { parent: finalParent } as Partial<Item>]]),
+          );
+          break;
+        } catch (err) {
+          if (!(err instanceof KeyTakenError)) throw err;
+          if (attempt >= MAX_KEY_ATTEMPTS) {
+            throw new VaultError(
+              `Could not find free keys in ${targetProject} after ${attempt} tries. ` +
+                `Something else is creating items there as fast as this can.`,
+            );
+          }
+          above = keyNumber(err.key);
+        }
+      }
 
-    return {
-      rekeyed,
-      parentDropped: Boolean(leavingParent && !opts.parent) ? item.parent : undefined,
-    };
+      const rekeyed = [...mapping].map(([from, to]) => ({ from, to }));
+      await this.commit(
+        `Move ${key} to ${targetProject} as ${mapping.get(key)}` +
+          (subtree.length > 1 ? ` with ${subtree.length - 1} descendant(s)` : ""),
+      );
+
+      return {
+        rekeyed,
+        parentDropped: Boolean(leavingParent && !opts.parent) ? item.parent : undefined,
+      };
+    });
   }
 
   /**
@@ -2702,38 +2746,40 @@ export class Vault {
     key: string,
     opts: { cascade?: boolean } = {},
   ): Promise<DeleteProjectResult> {
-    const project = this.getProject(key);
-    const owned = [...this.items.values()].filter((i) => i.project === key);
+    return this.freshWrite("all", async () => {
+      const project = this.getProject(key);
+      const owned = [...this.items.values()].filter((i) => i.project === key);
 
-    if (owned.length && !opts.cascade) {
-      throw new VaultError(
-        `Project ${key} still holds ${owned.length} item(s). Move them to another project, ` +
-          `or pass cascade to trash the project and everything in it.`,
+      if (owned.length && !opts.cascade) {
+        throw new VaultError(
+          `Project ${key} still holds ${owned.length} item(s). Move them to another project, ` +
+            `or pass cascade to trash the project and everything in it.`,
+        );
+      }
+
+      // Deepest first, so nothing is ever left pointing at something already gone.
+      const byDepth = [...owned].sort((a, b) => this.depthOf(b) - this.depthOf(a));
+      const items: DeleteResult[] = [];
+      for (const member of byDepth) {
+        items.push(await this.trashOne(member));
+      }
+
+      await fs.mkdir(this.projectTrashDir, { recursive: true });
+      const stamp = nowIso().replace(/[:.]/g, "-");
+      const trashName = `${key}-${stamp}.md`;
+      await fs.rename(this.projectPath(key), path.join(this.projectTrashDir, trashName));
+      this.projects.delete(key);
+
+      await this.commit(
+        `Trash project ${key}` + (items.length ? ` and ${items.length} item(s)` : ""),
       );
-    }
 
-    // Deepest first, so nothing is ever left pointing at something already gone.
-    const byDepth = [...owned].sort((a, b) => this.depthOf(b) - this.depthOf(a));
-    const items: DeleteResult[] = [];
-    for (const member of byDepth) {
-      items.push(await this.trashOne(member));
-    }
-
-    await fs.mkdir(this.projectTrashDir, { recursive: true });
-    const stamp = nowIso().replace(/[:.]/g, "-");
-    const trashName = `${key}-${stamp}.md`;
-    await fs.rename(this.projectPath(key), path.join(this.projectTrashDir, trashName));
-    this.projects.delete(key);
-
-    await this.commit(
-      `Trash project ${key}` + (items.length ? ` and ${items.length} item(s)` : ""),
-    );
-
-    return {
-      key: project.key,
-      trashedTo: `.trash/projects/${trashName}`,
-      items,
-    };
+      return {
+        key: project.key,
+        trashedTo: `.trash/projects/${trashName}`,
+        items,
+      };
+    });
   }
 
   async listTrashedProjects(): Promise<TrashEntry[]> {
@@ -2769,34 +2815,36 @@ export class Vault {
    * individually, so a project can come back without everything that was in it.
    */
   async restoreProject(file: string): Promise<Project> {
-    if (file.includes("/") || file.includes("\\") || file.includes("..")) {
-      throw new VaultError(`Expected a filename from listTrashedProjects(), got a path: ${file}`);
-    }
+    return this.freshWrite("projects", async () => {
+      if (file.includes("/") || file.includes("\\") || file.includes("..")) {
+        throw new VaultError(`Expected a filename from listTrashedProjects(), got a path: ${file}`);
+      }
 
-    const source = path.join(this.projectTrashDir, file);
-    let raw: string;
-    try {
-      raw = await fs.readFile(source, "utf8");
-    } catch {
-      throw new VaultError(`Nothing called ${file} in the project trash`);
-    }
+      const source = path.join(this.projectTrashDir, file);
+      let raw: string;
+      try {
+        raw = await fs.readFile(source, "utf8");
+      } catch {
+        throw new VaultError(`Nothing called ${file} in the project trash`);
+      }
 
-    const { data, body } = parseFrontmatter(raw);
-    let frontmatter;
-    try {
-      frontmatter = ProjectSchema.parse(data);
-    } catch (err) {
-      throw new VaultError(`${file} no longer matches the schema: ${formatZodError(err)}`);
-    }
-    if (this.projects.has(frontmatter.key)) {
-      throw new VaultError(`Project ${frontmatter.key} exists again — restoring would overwrite it`);
-    }
+      const { data, body } = parseFrontmatter(raw);
+      let frontmatter;
+      try {
+        frontmatter = ProjectSchema.parse(data);
+      } catch (err) {
+        throw new VaultError(`${file} no longer matches the schema: ${formatZodError(err)}`);
+      }
+      if (this.projects.has(frontmatter.key)) {
+        throw new VaultError(`Project ${frontmatter.key} exists again — restoring would overwrite it`);
+      }
 
-    await fs.rename(source, this.projectPath(frontmatter.key));
-    const project: Project = { ...frontmatter, description: body };
-    this.projects.set(project.key, project);
-    await this.commit(`Restore project ${project.key} from trash`);
-    return project;
+      await fs.rename(source, this.projectPath(frontmatter.key));
+      const project: Project = { ...frontmatter, description: body };
+      this.projects.set(project.key, project);
+      await this.commit(`Restore project ${project.key} from trash`);
+      return project;
+    });
   }
 
   /** How many ancestors an item has. Used to trash children before parents. */

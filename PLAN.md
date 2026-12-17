@@ -5762,7 +5762,33 @@ have the lock, which supersedes "Claiming is one call, and still not a lock".
 
 **Not covered, filed separately.** Creating an item needs none (its key is
 claimed by an exclusive create). Deletes, restores, re-keys, project files and
-scratch notes are still unguarded read-modify-writes.
+scratch notes are still unguarded read-modify-writes. (TV-80 covered them
+since: see below.)
+
+**TV-80: the rest of the writes.** `freshWrite` gained two forms. `"all"`
+re-reads the whole index under the lock, as `load()` does, and is used by
+`deleteItem`, `restoreItem`, `deleteProject`, `hideProject`, `renameProject`
+and `moveItemsToProject`: each reads more than a known list of items (a
+subtree, the backlinks a re-key rewrites, a project's open work), and listing
+them under the lock as `moveItem` does would mean a bespoke key-lister per
+method for writes that happen a few times a month. `"projects"` re-reads only
+the project files, for `updateProject`, `unhideProject`, `moveProject` and
+`restoreProject`, which read no item. The scratch writes (`updateScratch`,
+`removeScratch`, `restoreScratch`, `promoteScratch`) pass an empty list: they
+read their note from disk already, and the lock only stops a removal falling
+between an edit's read and its write, which used to resurrect the note.
+`createProject` is still unguarded; it overwrites a project file of the same
+key that another process created since this one loaded, and is filed
+separately (TV-83).
+
+Tests, each failing on the build before: two Vault instances loaded before
+either writes, where a project edit keeps the other's earlier description and
+a reorder places a project after one it never loaded; a hide succeeds once
+the other instance disregarded the last open item, and refuses once it added
+one; six notes each edited by one instance and removed by the other at once
+all stay removed; a move to another project keeps the other's comment and
+rewrites a link from an item it never loaded, and a rename does the same; and
+a delete refuses to orphan a child the other instance added.
 
 **What stays last-write-wins.** Two writes to the same field both land in
 turn, and the later value stays. SA-436's conflict handling relies on that
