@@ -4,6 +4,8 @@
 // root pulls vault.js and with it node:fs.
 import { parseDescription, type Block, type Inline } from "todo-vault/description";
 
+import { openThrough } from "./open-through";
+
 /**
  * A description, rendered.
  *
@@ -106,10 +108,7 @@ function InlineNodes({
                 className="link-btn"
                 href={node.href}
                 title={node.href}
-                onClick={(e) => {
-                  e.preventDefault();
-                  onOpenLink(node.href);
-                }}
+                {...openThrough(() => onOpenLink(node.href))}
               >
                 {node.text}
               </a>
