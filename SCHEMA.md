@@ -763,6 +763,30 @@ extension, and the CLI. The defences:
   replaced. Not covered: creating an item (its key is claimed by an exclusive
   create instead) and adding a scratch note (an exclusive create of a new
   file).
+- **Within one process.** The lock is taken per write, so two unrelated
+  calls in one process take turns at it as two processes do. A `load()` in
+  that process does not swap its index in over a write that is running
+  (TV-84): it waits for the process's writes to finish before it reads, and
+  reads again if one started or ended while it was reading, since what it
+  read may be older than what the write re-read under the lock. If writes
+  overlap three reads in a row, it waits for them to finish, applies the
+  third read, and then reads the entries a write changed during that read
+  again from disk, under the write lock, where no process can change them
+  meanwhile. So no item or project is staler than a plain read would leave
+  it. If that lock cannot be had within its wait, the third read stands as
+  read, and the next `load()` reads those entries again.
+  The cost is a wait: every `load()` in the process, so every MCP tool,
+  read-only ones included, waits behind the process's writes in flight. That
+  includes a write still waiting for the cross-process lock, up to 30 seconds,
+  and a write that hangs (say, a `git commit` that never returns) holds every
+  later `load()` with it. A steady stream of writes can keep a load waiting
+  until it pauses. The re-read after a third overlapped read takes the lock
+  itself, so it can wait up to the same 30 seconds for another process, and
+  holds the lock for as long as reading those few files takes. This changes
+  nothing on disk; it matters to an MCP server
+  whose client sends calls in parallel, because the server reloads before
+  every tool. The desktop host already runs its loads and writes one at a
+  time.
 - **What is still last-write-wins.** Two writes to the *same field* of one
   item both land, one after the other, and the later value is what stays: a
   `summary` set by one process and then by another keeps the second. That is

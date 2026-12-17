@@ -277,6 +277,16 @@ export class Vault {
   private lastCommitError?: string;
   /** Set inside freshWrite, so a nested write knows the lock is already held. */
   private readonly writing = new AsyncLocalStorage<true>();
+  /**
+   * Bumped when an outermost freshWrite starts and again when it ends, so a
+   * load() whose read overlapped any part of a write in this process sees it
+   * changed and does not swap what it read over the write's index (TV-84).
+   */
+  private writeGeneration = 0;
+  /** Outermost freshWrites in flight in this process, waiting on the lock or holding it. */
+  private activeWrites = 0;
+  /** Resolved when activeWrites drops to 0; load() waits on it. */
+  private writesIdle?: { promise: Promise<void>; resolve: () => void };
 
   constructor(root: string, options: VaultOptions = {}) {
     this.root = path.resolve(root);
@@ -386,6 +396,26 @@ export class Vault {
    * that threw "No item with key ...", losing the rest of the batch. Swapping
    * at the end means there is no window in which the index is wrong: it is the
    * old contents, then the new ones.
+   *
+   * Nor does it swap over a write in this process (TV-84). freshWrite re-reads
+   * what it is about to change under the write lock and puts that in the
+   * index, and a load whose read began before then, and ended while the write
+   * was still running, would put the older copy back under it: a re-key
+   * awaits allocateKey before rekeyItems walks the index, and would walk the
+   * stale one. So a load first waits for this process's writes to finish, and
+   * if one started or ended while it was reading, it reads again. A load that
+   * keeps losing that race stops retrying after a few reads: it waits for the
+   * writes to finish, swaps in its last read, and then reads again from disk,
+   * under the write lock, every entry a write replaced while that read ran
+   * (rereadReplaced). Writes only ever put new objects in the maps, so an
+   * entry that is no longer the object it was when the read began is one a
+   * write touched. Neither the read's copy of such an entry nor the write's
+   * is sure to be the newer, since another process may have written it in
+   * between; the file under the lock is. Every other entry, including one
+   * another process changed, comes from the read. So the index left behind
+   * is never staler than a plain read would leave it. A load inside a write
+   * (which holds the lock) swaps at once, since waiting there would wait on
+   * itself.
    */
   async load(): Promise<{
     items: number;
@@ -393,9 +423,62 @@ export class Vault {
     errors: string[];
     notices: string[];
   }> {
-    const read = await this.readIndex();
-    this.swapIndex(read);
+    const nested = Boolean(this.writing.getStore());
+    let read: Awaited<ReturnType<Vault["readIndex"]>>;
+    for (let attempt = 1; ; attempt++) {
+      if (!nested) await this.writesSettled();
+      const generation = this.writeGeneration;
+      // On the last attempt, shallow copies of what the index holds as the
+      // read begins, to tell afterwards which entries a write replaced.
+      const before =
+        !nested && attempt >= MAX_LOAD_ATTEMPTS
+          ? { items: new Map(this.items), projects: new Map(this.projects) }
+          : undefined;
+      read = await this.readIndex();
+      if (nested || generation === this.writeGeneration) {
+        this.swapIndex(read);
+        break;
+      }
+      if (before) {
+        // Checked in the same synchronous run as the swap, so no write's fn
+        // is left walking a map the swap replaced.
+        while (this.activeWrites > 0) await this.writesSettled();
+        const itemKeys = replacedKeys(before.items, this.items);
+        const projectsReplaced = replacedKeys(before.projects, this.projects).length > 0;
+        this.swapIndex(read);
+        if (itemKeys.length || projectsReplaced) await this.rereadReplaced(itemKeys, projectsReplaced);
+        break;
+      }
+    }
     return { items: this.items.size, projects: this.projects.size, errors: read.errors, notices: read.notices };
+  }
+
+  /**
+   * load()'s last attempt: the entries a write in this process replaced while
+   * the read ran, read again from disk under the write lock (TV-84). The read
+   * may hold an older copy of them than the write did, or a newer one, if
+   * another process wrote the same item after the write ended and before the
+   * read reached its file. Under the lock neither this process's writes nor
+   * another process's can change them, so what is on disk then is the answer.
+   * Items are re-read by key; projects, which are few, all at once.
+   *
+   * If the lock cannot be had (another process holds it past the wait, or the
+   * root is read-only), the read stays as it was swapped in: what a plain
+   * load() would leave, and the next load() reads them again.
+   */
+  private async rereadReplaced(itemKeys: string[], projects: boolean): Promise<void> {
+    try {
+      await this.freshWrite(itemKeys, async () => {
+        if (projects) this.projects = (await this.readIndex(true)).projects;
+      });
+    } catch {
+      // As above: the swapped read stands.
+    }
+  }
+
+  /** Resolves once no write in this process is waiting on the lock or holding it. */
+  private async writesSettled(): Promise<void> {
+    while (this.activeWrites > 0 && this.writesIdle) await this.writesIdle.promise;
   }
 
   /** Swapped in synchronously, so no `await` falls between it and a caller's next step. */
@@ -501,10 +584,12 @@ export class Vault {
   ): Promise<T> {
     if (this.writing.getStore()) return fn();
     return this.writing.run(true, async () => {
+      this.writeStarted();
       let release: () => Promise<void>;
       try {
         release = await acquireWriteLock(path.join(this.root, WRITE_LOCK_DIR));
       } catch (err) {
+        this.writeEnded();
         if (err instanceof WriteLockTimeoutError) throw new VaultError(err.message);
         throw err;
       }
@@ -525,9 +610,31 @@ export class Vault {
         }
         return await fn();
       } finally {
-        await release();
+        try {
+          await release();
+        } finally {
+          this.writeEnded();
+        }
       }
     });
+  }
+
+  private writeStarted(): void {
+    this.writeGeneration++;
+    if (this.activeWrites++ === 0) {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => (resolve = r));
+      this.writesIdle = { promise, resolve };
+    }
+  }
+
+  private writeEnded(): void {
+    this.writeGeneration++;
+    if (--this.activeWrites === 0) {
+      const idle = this.writesIdle;
+      this.writesIdle = undefined;
+      idle?.resolve();
+    }
   }
 
   /**
@@ -3630,6 +3737,27 @@ export class Vault {
  * said rather than retried forever.
  */
 const MAX_KEY_ATTEMPTS = 20;
+
+/**
+ * How many times load() reads the vault when a write in this process keeps
+ * overlapping its read. The last read is kept rather than thrown away, and
+ * the entries the writes touched are read again under the lock
+ * (rereadReplaced).
+ */
+const MAX_LOAD_ATTEMPTS = 3;
+
+/**
+ * The keys where `now` holds a different object than `before` did: entries a
+ * write in this process replaced, added or removed since `before` was copied.
+ * Used by load()'s last attempt.
+ */
+function replacedKeys<V>(before: Map<string, V>, now: Map<string, V>): string[] {
+  const keys: string[] = [];
+  for (const key of new Set([...before.keys(), ...now.keys()])) {
+    if (now.get(key) !== before.get(key)) keys.push(key);
+  }
+  return keys;
+}
 
 /**
  * The refusal when `removeLink` or `relabelLink` finds no link matching what
