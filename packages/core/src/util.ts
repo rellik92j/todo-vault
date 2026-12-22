@@ -108,10 +108,15 @@ export const RENAME_RETRY_DELAYS_MS: readonly number[] = [10, 40, 100, 200, 400]
  * a real one should still surface quickly instead of reading as a hang while
  * it is retried away.
  */
-async function renameWithRetry(tmp: string, filePath: string): Promise<void> {
+export async function renameWithRetry(from: string, to: string): Promise<void> {
+  await retryTransient(() => fs.rename(from, to));
+}
+
+/** Run `op`, retrying a transient file lock on the budget described above. */
+export async function retryTransient(op: () => Promise<void>): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
-      await fs.rename(tmp, filePath);
+      await op();
       return;
     } catch (err) {
       if (attempt >= RENAME_RETRY_DELAYS_MS.length || !isTransientRenameError(err)) throw err;
@@ -133,7 +138,7 @@ async function renameWithRetry(tmp: string, filePath: string): Promise<void> {
  * it has no equivalent failure mode, and retrying it too could write the temp
  * file's contents twice for no benefit.
  */
-export async function writeFileAtomic(filePath: string, contents: string): Promise<void> {
+export async function writeFileAtomic(filePath: string, contents: string | Uint8Array): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tmp = tempPathFor(filePath);
   try {
