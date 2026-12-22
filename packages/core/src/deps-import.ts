@@ -27,6 +27,7 @@
  * survive only as prose. Those are listed for a person to judge (some read
  * the other way round) and are never written.
  */
+import { listEveryItem } from "./every-item.js";
 import type { Item } from "./schema.js";
 import type { BulkUpdateResult, Vault } from "./vault.js";
 
@@ -101,14 +102,7 @@ function subjectBefore(body: string, at: number): string | undefined {
 
 /** Every item in the vault, closed ones included, in key order. */
 function everyItem(vault: Vault): Item[] {
-  const page = 500;
-  const collected: Item[] = [];
-  for (let offset = 0; ; offset += page) {
-    const { items, total } = vault.listItems({ limit: page, offset });
-    collected.push(...items);
-    if (collected.length >= total || items.length === 0) break;
-  }
-  return collected.sort((a, b) => byKey(a.key, b.key));
+  return listEveryItem(vault).sort((a, b) => byKey(a.key, b.key));
 }
 
 export function planLinkImport(vault: Vault, label: string): LinkImportPlan {

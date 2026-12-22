@@ -7,6 +7,7 @@ import { SCRATCH_DIR } from "todo-vault/constants";
 import {
   itemDependencies,
   jiraMapPath,
+  listEveryItem,
   loadJiraMap,
   sessionStart,
   syncedRootFor,
@@ -402,7 +403,7 @@ export class VaultService extends EventEmitter {
       hidden: project.status === "archived",
     }));
 
-    const { items } = vault.listItems({ limit: 500 });
+    const items = listEveryItem(vault);
     const trash = await vault.listTrash();
     const scratch = await vault.listScratch();
     const trashedNotes = await vault.listTrashedScratch();

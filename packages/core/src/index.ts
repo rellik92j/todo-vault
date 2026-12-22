@@ -36,6 +36,7 @@ export {
   isReviewLabelFor,
 } from "./session-start.js";
 export type { AgentMatch, HeldItem, ReviewRequest, SessionStart, SessionStartOptions } from "./session-start.js";
+export { listEveryItem } from "./every-item.js";
 export { itemDependencies } from "./item-dependencies.js";
 export type { DependencyRow, ItemDependencies } from "./item-dependencies.js";
 export { parseGitLog, diffFrontmatter, diffArray, keyFromPath } from "./history.js";

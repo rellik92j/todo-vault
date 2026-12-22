@@ -4,6 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 
 import { SCRATCH_MAX_CHARS, Vault, VaultError } from "./vault.js";
+import { listEveryItem } from "./every-item.js";
 import { buildPushPlan, loadJiraMap } from "./jira.js";
 import { sessionStart } from "./session-start.js";
 import { itemDependencies } from "./item-dependencies.js";
@@ -1736,7 +1737,7 @@ Don't use when: you want the items themselves — use vault_list_items.`,
   guard(async ({ project, includeDone, mapPath }) => {
     await vault.load();
     const map = await loadJiraMap(mapPath ?? path.join(vault.root, "jira-map.yaml"));
-    const { items } = vault.listItems({ project, open: includeDone ? undefined : true, limit: 500 });
+    const items = listEveryItem(vault, { project, open: includeDone ? undefined : true });
     const plan = buildPushPlan(items, map, vault);
     return ok(plan, `${plan.drafts.length} issue(s) would be created in ${plan.jiraProjectKey}.`);
   }),
