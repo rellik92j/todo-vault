@@ -11,11 +11,11 @@ format (`SCHEMA.md`) and the MCP tool names and shapes.
 
 ## [0.13.1] - 2026-12-21
 
-The desktop app and embedders such as SessionsAI now receive every item in the
-vault. Before this, a vault with more than 500 items lost the rest from view,
-with nothing to say so. Renaming a project, or moving items to another one, no
-longer leaves duplicates behind when it fails partway. No MCP tool's name or
-inputs, and nothing in the `VaultService` API, changes.
+The desktop app now receives every item in the vault, and so does an embedder
+such as SessionsAI once it takes this build. Before this, a vault with more
+than 500 items lost the rest from view, with no warning. A project rename, or
+a move of items to another project, that fails partway is now undone. No MCP
+tool's name or inputs, and nothing in the `VaultService` API, changes.
 
 ### Fixed
 
@@ -41,14 +41,17 @@ inputs, and nothing in the `VaultService` API, changes.
   Creating a project, or renaming one, onto a key whose file declares a
   different key said the project already existed, though no view showed it. The
   message now names the file and the key it declares. (#190)
-- **`vault doctor` says when a load could not take the write lock.** A load
-  that writes kept overlapping, and that then could not take the lock to
-  re-read what they changed, used to say nothing. It now adds a notice of what
-  may be out of date, which only `vault doctor` prints so far, and any other
-  failure of that re-read is reported instead of hidden. (#187)
-- **Nothing touches the write lock after a write or `VaultService.close()`
-  finishes.** The lock's heartbeat could still be updating `.write-lock/` just
-  after either resolved. Both now wait for it. (#187)
+- **A load no longer hides an unexpected error.** When writes in the same
+  process keep overlapping a `load()`, it finishes by re-reading what they
+  changed, under the write lock. If that re-read failed for an unexpected
+  reason, the error was swallowed. Now the load fails with it, so an MCP tool
+  call reports it. Only an MCP client sending calls in parallel could hit this.
+  If the lock stays taken for the whole wait, or permissions forbid creating
+  it, the load still succeeds, and `load()` now returns a notice of what may be
+  out of date. Nothing shows that notice to a user yet. (#187)
+- **A write's lock heartbeat ends before the write does.** The timer that keeps
+  `.write-lock/` fresh could still have an update running just after a write,
+  or `VaultService.close()`, finished. Both now wait for it. (#187)
 
 ## [0.13.0] - 2026-12-17
 
