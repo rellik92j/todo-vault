@@ -132,11 +132,13 @@ function holdWithHeartbeat(
   ino: bigint | undefined,
   heartbeatMs: number,
 ): () => Promise<void> {
+  // Settles once every touch started so far has.
+  let touches: Promise<unknown> = Promise.resolve();
   const timer = setInterval(() => {
     const now = new Date();
     // A failed touch is retried on the next beat. If the lock is gone or was
     // taken over, touching it does no harm: it belongs to a live holder.
-    void fs.utimes(lockPath, now, now).catch(() => {});
+    touches = Promise.all([touches, fs.utimes(lockPath, now, now).catch(() => {})]);
   }, heartbeatMs);
   // The heartbeat alone never keeps a process alive.
   timer.unref();
@@ -145,6 +147,9 @@ function holdWithHeartbeat(
     if (released) return;
     released = true;
     clearInterval(timer);
+    // So no touch outlives the hold: a write, and VaultService.close(), leaves
+    // nothing running in the vault folder once it resolves (TV-90).
+    await touches;
     await release(lockPath, ino);
   };
 }

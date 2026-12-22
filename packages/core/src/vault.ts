@@ -446,7 +446,10 @@ export class Vault {
         const itemKeys = replacedKeys(before.items, this.items);
         const projectsReplaced = replacedKeys(before.projects, this.projects).length > 0;
         this.swapIndex(read);
-        if (itemKeys.length || projectsReplaced) await this.rereadReplaced(itemKeys, projectsReplaced);
+        if (itemKeys.length || projectsReplaced) {
+          const notice = await this.rereadReplaced(itemKeys, projectsReplaced);
+          if (notice) read.notices.push(notice);
+        }
         break;
       }
     }
@@ -459,20 +462,34 @@ export class Vault {
    * may hold an older copy of them than the write did, or a newer one, if
    * another process wrote the same item after the write ended and before the
    * read reached its file. Under the lock neither this process's writes nor
-   * another process's can change them, so what is on disk then is the answer.
+   * another process's (on 0.12 or later, which takes the lock) can change
+   * them, so what is on disk then is the answer.
    * Items are re-read by key; projects, which are few, all at once.
    *
    * If the lock cannot be had (another process holds it past the wait, or the
    * root is read-only), the read stays as it was swapped in: what a plain
-   * load() would leave, and the next load() reads them again.
+   * load() would leave, and the next load() reads them again. That is returned
+   * as a notice for load() to pass on, since the caller may have waited 30 s
+   * for it. Only those two failures are taken this way (TV-90): freshWrite
+   * reports the lock timeout as a VaultError, and a permission error can only
+   * be the lock's mkdir, since the reads inside report theirs or skip the
+   * file. Anything else is a bug or a broken vault, and load() rejects with it.
    */
-  private async rereadReplaced(itemKeys: string[], projects: boolean): Promise<void> {
+  private async rereadReplaced(itemKeys: string[], projects: boolean): Promise<string | undefined> {
     try {
       await this.freshWrite(itemKeys, async () => {
         if (projects) this.projects = (await this.readIndex(true)).projects;
       });
-    } catch {
-      // As above: the swapped read stands.
+      return undefined;
+    } catch (err) {
+      const code = ["EPERM", "EACCES", "EROFS"].find((c) => hasErrorCode(err, c));
+      if (!code && !(err instanceof VaultError)) throw err;
+      const why = code ? `it could not be created: ${code}` : "another process kept it for the whole wait";
+      const what = [itemKeys.length ? `${itemKeys.length} item(s)` : "", projects ? "the projects" : ""];
+      return (
+        `${WRITE_LOCK_DIR}: could not take the write lock (${why}), so ${what.filter(Boolean).join(" and ")} ` +
+        "written during this load may be out of date until the next one"
+      );
     }
   }
 
