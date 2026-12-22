@@ -108,10 +108,17 @@ bullets. Cover:
 
 ### Trailers
 
+Use the attribution lines this session was given (the harness states them in a
+system reminder), exactly as given. Add no trailer the session was not given:
+if it was given none, the message ends with the body. Do not copy trailers from
+an older commit, which names whatever model and session wrote that one.
+
 ```
-Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
-Claude-Session: <the current session URL>
+<the attribution lines this session was given, exactly as given>
 ```
+
+The same goes for any attribution line at the end of a pull request
+description.
 
 ### Writing it
 
@@ -129,8 +136,7 @@ alternative would have cost.
 
 125 tests green, typecheck clean. Not verified: <the honest gap>.
 
-Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
-Claude-Session: <session url>
+<the attribution lines this session was given, exactly as given>
 EOF
 ```
 
