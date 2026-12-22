@@ -775,10 +775,13 @@ extension, and the CLI. The defences:
   read may be older than what the write re-read under the lock. If writes
   overlap three reads in a row, it waits for them to finish, applies the
   third read, and then reads the entries a write changed during that read
-  again from disk, under the write lock, where no process can change them
-  meanwhile. So no item or project is staler than a plain read would leave
-  it. If that lock cannot be had within its wait, the third read stands as
-  read, and the next `load()` reads those entries again.
+  again from disk, under the write lock, where no process on 0.12 or later
+  can change them meanwhile (an older build takes no lock). So no item or
+  project is staler than a plain read would leave it. If that lock cannot be
+  had within its wait, or cannot be created (a read-only vault), the third
+  read stands as read, `load()` says so in its `notices`, and the next
+  `load()` reads those entries again. Any other failure of the re-read
+  rejects the `load()`.
   The cost is a wait: every `load()` in the process, so every MCP tool,
   read-only ones included, waits behind the process's writes in flight. That
   includes a write still waiting for the cross-process lock, up to 30 seconds,

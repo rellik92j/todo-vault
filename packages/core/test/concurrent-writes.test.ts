@@ -11,7 +11,7 @@ import { promises as fs } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -560,6 +560,155 @@ test("a load started while a write in this process runs waits for the write befo
   assert.equal(a.getItem(rekeyed[0].to).summary, "Edit a vault item from its panel");
   assert.throws(() => a.getItem(key), /No item/, "the old key is gone from the index");
 });
+
+// TV-90: load()'s last attempt waits for the writes in flight before it swaps
+// its read in. The first two reads are each overlapped by a whole write, and
+// the third by a re-key paused at allocateKey, after its own re-read and
+// before it walks the index. Swapping then would put an index without B's link
+// under the re-key, which would leave the link pointing at the old key.
+test("a load on its last attempt does not swap its index in under a write still running", async () => {
+  const { dir, a, b, key } = await twoWriters();
+  await b.createProject({ key: "OPS", name: "Operations" });
+  const linker = await b.createItem({ project: "SA", summary: "Links to the moved item" });
+
+  type Patchable = {
+    readIndex: (...args: unknown[]) => Promise<unknown>;
+    allocateKey: (...args: unknown[]) => Promise<string>;
+  };
+  const patched = a as unknown as Patchable;
+  const readIndex = patched.readIndex.bind(a);
+  const allocateKey = patched.allocateKey.bind(a);
+
+  let reachAllocate!: () => void;
+  const atAllocate = new Promise<void>((r) => (reachAllocate = r));
+  let paused = false;
+  patched.allocateKey = async (...args) => {
+    if (!paused) {
+      paused = true;
+      reachAllocate();
+      // Long enough for the load, whose read this lets go, to reach its swap.
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    }
+    return allocateKey(...args);
+  };
+
+  let moving: ReturnType<Vault["moveItemsToProject"]> | undefined;
+  let reads = 0;
+  patched.readIndex = async (...args) => {
+    const attempt = ++reads;
+    const read = await readIndex(...args);
+    if (attempt <= 2) {
+      await a.updateItem(key, { summary: `Written during read ${attempt}` });
+    } else if (attempt === 3) {
+      // After the load's last read, so only the re-key's own re-read has it.
+      await b.addLink(linker.key, { type: "item", target: key, label: "relates" });
+      moving = a.moveItemsToProject(key, "OPS");
+      await atAllocate;
+    }
+    return read;
+  };
+
+  await a.load();
+  assert.ok(moving, "the load reached its last attempt");
+  const moved = (await moving).rekeyed[0].to;
+
+  assert.deepEqual(
+    (await onDisk(dir, linker.key)).links.map((l) => l.target),
+    [moved],
+    "the re-key rewrote the link the load never read",
+  );
+  assert.deepEqual(a.getItem(linker.key).links.map((l) => l.target), [moved]);
+  assert.throws(() => a.getItem(key), /No item/, "the old key is gone from the index");
+});
+
+/**
+ * load() on `vault` with a write of its own inside each of its three reads, so
+ * that it ends by re-reading `key` under the lock. `beforeReread` runs after
+ * the last of those writes, to break that re-read.
+ */
+async function loadThatRereads(vault: Vault, key: string, beforeReread: () => Promise<void> | void) {
+  const patched = vault as unknown as { readIndex: (...args: unknown[]) => Promise<unknown> };
+  const readIndex = patched.readIndex.bind(vault);
+  let reads = 0;
+  patched.readIndex = async (...args) => {
+    const read = await readIndex(...args);
+    await vault.updateItem(key, { summary: `Written during read ${++reads}` });
+    if (reads === 3) await beforeReread();
+    return read;
+  };
+  try {
+    return await vault.load();
+  } finally {
+    patched.readIndex = readIndex;
+  }
+}
+
+test("a load whose re-read under the lock works gives no notice", async () => {
+  const { a, key } = await twoWriters();
+  assert.deepEqual((await loadThatRereads(a, key, () => {})).notices, []);
+});
+
+test("a load whose re-read fails for a reason other than the lock rejects with it (TV-90)", async () => {
+  const { dir, a, key } = await twoWriters();
+  const patched = a as unknown as { readItemFiles: (...args: unknown[]) => Promise<unknown> };
+  const readItemFiles = patched.readItemFiles;
+
+  const bug = new TypeError("a programming error in the re-read");
+  await assert.rejects(
+    loadThatRereads(a, key, () => {
+      patched.readItemFiles = async () => {
+        throw bug;
+      };
+    }),
+    (err: unknown) => err === bug,
+  );
+  patched.readItemFiles = readItemFiles;
+  await assert.rejects(fs.access(path.join(dir, WRITE_LOCK_DIR)), "the lock is released");
+});
+
+test("a load that times out waiting for the lock keeps its read and says so in a notice (TV-90)", async (t) => {
+  const { dir, a, key } = await twoWriters();
+  const lock = path.join(dir, WRITE_LOCK_DIR);
+  const realNow = Date.now.bind(Date);
+
+  const { notices, errors } = await loadThatRereads(a, key, async () => {
+    // Another process's lock, dated ahead so that it never looks stale, and a
+    // clock that gains ten seconds each time it is read, so that the real 30 s
+    // wait runs out in a few attempts.
+    await fs.mkdir(lock);
+    const ahead = new Date(realNow() + 3_600_000);
+    await fs.utimes(lock, ahead, ahead);
+    let calls = 0;
+    const now = mock.method(Date, "now", () => realNow() + 10_000 * calls++);
+    t.after(() => now.mock.restore());
+  });
+
+  assert.deepEqual(errors, []);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /^\.write-lock: could not take the write lock \(another process kept it.*1 item\(s\)/);
+  assert.equal(a.getItem(key).summary, "Written during read 2", "the read stands as it was swapped in");
+  await fs.access(lock); // the other process's lock is left alone
+});
+
+for (const code of ["EPERM", "EACCES", "EROFS"]) {
+  test(`a load that cannot create the lock (${code}) keeps its read and says so in a notice (TV-90)`, async (t) => {
+    const { dir, a, key } = await twoWriters();
+    const lock = path.join(dir, WRITE_LOCK_DIR);
+    const realMkdir = fs.mkdir.bind(fs) as (...args: unknown[]) => Promise<unknown>;
+
+    const { notices } = await loadThatRereads(a, key, () => {
+      const mkdir = mock.method(fs, "mkdir", async (...args: unknown[]) => {
+        if (args[0] === lock) throw Object.assign(new Error(`${code}: mkdir '${lock}'`), { code });
+        return realMkdir(...args);
+      });
+      t.after(() => mkdir.mock.restore());
+    });
+
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], new RegExp(`could not be created: ${code}`));
+    assert.equal(a.getItem(key).summary, "Written during read 2", "the read stands as it was swapped in");
+  });
+}
 
 test("a delete sees children another process added since, and refuses to orphan them", async () => {
   const { dir, a, b, key } = await twoWriters();

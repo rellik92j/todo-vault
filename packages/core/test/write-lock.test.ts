@@ -84,6 +84,41 @@ test("a permission error while release checks the lock is retried, not read as t
   await assert.rejects(fs.access(lock), "removed, rather than left to stall every writer until stale");
 });
 
+// TV-90: a heartbeat's touch was started and not awaited, so one could still be
+// running in the vault folder after the write, and VaultService.close(), had
+// resolved. Here the first touch is held open until the release has had time
+// to finish without it.
+test("release waits for a heartbeat touch still in flight", async (t) => {
+  const lock = await lockPath();
+  let touched!: () => void;
+  const touchStarted = new Promise<void>((r) => (touched = r));
+  let finishTouch!: () => void;
+  const gate = new Promise<void>((r) => (finishTouch = r));
+  let pending = 0;
+  const utimes = mock.method(fs, "utimes", async () => {
+    pending += 1;
+    touched();
+    await gate;
+    pending -= 1;
+  });
+  t.after(() => utimes.mock.restore());
+
+  const release = await acquireWriteLock(lock, { heartbeatMs: 10 });
+  // The beat's timer is unref'd, so something else must keep the test alive.
+  const alive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(alive));
+  await touchStarted;
+  let released = false;
+  const releasing = release().then(() => (released = true));
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(released, false, "the hold has not ended while a touch is pending");
+
+  finishTouch();
+  await releasing;
+  assert.equal(pending, 0, "no touch is pending once the hold has ended");
+  await assert.rejects(fs.access(lock), "the lock is removed");
+});
+
 // TV-85: the stat right after mkdir is how a holder learns its lock's inode,
 // which release checks so as not to remove a lock that was broken as stale and
 // retaken by someone else. The retake is done the way breakIfStale does it,
