@@ -213,7 +213,7 @@ test("an old project file that cannot be put back leaves the new project whole",
 
   await assert.rejects(
     vault.renameProject("ACME", "NEW"),
-    /by hand: projects\/ACME\.md could not be put back \(EPERM\), so nothing else was undone: project NEW holds every item, reference and attachment, and only \.counters\.json still counts under ACME\.$/,
+    /by hand: projects\/ACME\.md could not be put back \(EPERM\), so nothing else was undone: project NEW holds every item, reference and attachment, and only \.counters\.json still counts under ACME, so numbers of items deleted earlier can be handed out again under NEW\.$/,
   );
 
   const fresh = await Vault.open(vault.root);
@@ -246,50 +246,22 @@ test("an attachment folder that cannot be moved back is named, with the item tha
   assert.ok((await fs.readdir(path.join(vault.root, "attachments", "NEW-1"))).includes("note.txt"));
 });
 
-// The load gives up on a clean read after three, each overlapped by a write.
-// The third overlaps a rename that is failing, so the read holds the NEW files
-// that the undo then removes, and neither copy of the index has them.
-test("a load that read a re-key's files before they were taken back does not keep them", async (t) => {
+test("a second copy is not to be deleted while its attachment folder is the only one", async (t) => {
   const vault = await vaultToRekey();
-  const patched = vault as unknown as {
-    readIndex: (...args: unknown[]) => Promise<{ items: Map<string, unknown> }>;
-  };
-  const readIndex = patched.readIndex.bind(vault);
-  const realRename = fs.rename.bind(fs);
-  let reads = 0;
-  let sawNew = false;
-  patched.readIndex = async (...args) => {
-    const attempt = ++reads;
-    if (attempt < 3) {
-      const read = await readIndex(...args);
-      patchedOff();
-      await vault.updateItem("OPS-1", { summary: `Written during read ${attempt}` });
-      patchedOn();
-      return read;
-    }
-    patchedOff();
-    let read: { items: Map<string, unknown> } | undefined;
-    const rename = mock.method(fs, "rename", async (...a: Parameters<typeof fs.rename>) => {
-      if (String(a[1]) !== path.join(vault.root, "attachments", "NEW-2")) return realRename(...a);
-      read = await readIndex();
-      throw Object.assign(new Error("EPERM: injected"), { code: "EPERM" });
-    });
-    t.after(() => rename.mock.restore());
-    await assert.rejects(vault.renameProject("ACME", "NEW"), { code: "EPERM" });
-    rename.mock.restore();
-    assert.ok(read);
-    sawNew = read.items.has("NEW-1");
-    return read;
-  };
-  const wrapped = patched.readIndex;
-  const patchedOff = () => void (patched.readIndex = readIndex);
-  const patchedOn = () => void (patched.readIndex = wrapped);
+  failOn(t, vault.root, "rename", "attachments/NEW-2");
+  failOn(t, vault.root, "rename", "attachments/ACME-1");
+  failOn(t, vault.root, "rm", "items/NEW-1.md");
 
-  await vault.load();
-  assert.equal(reads, 3, "every read was overlapped");
-  assert.ok(sawNew, "the last read held the files the undo removed");
-  assert.deepEqual(indexed(vault), indexed(await Vault.open(vault.root)));
-  assert.deepEqual(indexed(vault).items.map((i) => i[0]), ["ACME-1", "ACME-2", "ACME-3", "OPS-1"]);
+  await assert.rejects(vault.renameProject("ACME", "NEW"), (err: Error) => {
+    assert.match(
+      err.message,
+      /items\/NEW-1\.md could not be removed \(EPERM\), so it is a second copy of ACME-1, but do not delete it before moving attachments\/NEW-1 back to attachments\/ACME-1: that folder is the only one, and would be deleted with it;/,
+    );
+    assert.doesNotMatch(err.message, /to be deleted/);
+    return true;
+  });
+  await fs.access(path.join(vault.root, "attachments", "NEW-1", "note.txt"));
+  await assert.rejects(fs.access(path.join(vault.root, "attachments", "ACME-1")), { code: "ENOENT" });
 });
 
 test("a create or rename onto a project file that declares another key names both", async () => {

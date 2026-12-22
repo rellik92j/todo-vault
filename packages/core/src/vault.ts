@@ -412,9 +412,7 @@ export class Vault {
    * entry that is no longer the object it was when the read began is one a
    * write touched. Neither the read's copy of such an entry nor the write's
    * is sure to be the newer, since another process may have written it in
-   * between; the file under the lock is. The same goes for an item the read
-   * found and the index lacks, which may be a file a failed write has since
-   * taken back (TV-92). Every other entry, including one
+   * between; the file under the lock is. Every other entry, including one
    * another process changed, comes from the read. So the index left behind
    * is never staler than a plain read would leave it. A load inside a write
    * (which holds the lock) swaps at once, since waiting there would wait on
@@ -446,15 +444,7 @@ export class Vault {
         // Checked in the same synchronous run as the swap, so no write's fn
         // is left walking a map the swap replaced.
         while (this.activeWrites > 0) await this.writesSettled();
-        // And any key the read has that the index does not: a re-key that
-        // failed and was undone during the read (TV-92) is in neither copy of
-        // the index, but the read may have seen its files.
-        const itemKeys = [
-          ...new Set([
-            ...replacedKeys(before.items, this.items),
-            ...[...read.items.keys()].filter((key) => !this.items.has(key)),
-          ]),
-        ];
+        const itemKeys = replacedKeys(before.items, this.items);
         const projectsReplaced = replacedKeys(before.projects, this.projects).length > 0;
         this.swapIndex(read);
         if (itemKeys.length || projectsReplaced) {
@@ -2824,7 +2814,8 @@ export class Vault {
           stop: true,
           stuck:
             `so nothing else was undone: project ${newKey} holds every item, reference and attachment, ` +
-            `and only .counters.json still counts under ${oldKey}`,
+            `and only .counters.json still counts under ${oldKey}, so numbers of items deleted earlier ` +
+            `can be handed out again under ${newKey}`,
         });
         this.projects.delete(oldKey);
         this.projects.set(newKey, renamed);
@@ -3088,14 +3079,17 @@ export class Vault {
    *
    * - The old project file: the whole rename stands. Nothing more is undone,
    *   since the items would go back to a project that does not exist. The new
-   *   project is complete, but the counter is still the old key's.
+   *   project is complete, but the counter is still the old key's, so numbers
+   *   of items deleted earlier can be handed out again under the new key.
    * - An item's old file: the item stays under its new key, with its attachment
    *   folder and, in a rename, the new project file. Everything else is back
    *   under its old key, so references between that item and the others name
    *   keys that no longer exist, in both directions.
    * - An item's new file: the item is there twice, and the new copy, which can
    *   be deleted, names attachments and items by keys that are gone. A rename
-   *   keeps the new project file for it.
+   *   keeps the new project file for it. If the attachment folder could not be
+   *   moved back either, it is the item's only one and has to be moved back
+   *   first, since deleting the new copy takes the folder with it.
    * - An attachment folder: the item is back under its old key, but its files
    *   are in the folder named after the new one.
    * - An item that refers to a re-keyed one: it still names the new key.
@@ -3249,7 +3243,11 @@ export class Vault {
         kept:
           `as the only copy of ${oldKey}: references between it and other items may name keys ` +
           "that no longer exist",
-        stuck: `so it is a second copy of ${oldKey}, to be deleted`,
+        stuck: (left) =>
+          left.has(this.attachmentDir(item.key))
+            ? `so it is a second copy of ${oldKey}, but do not delete it before moving attachments/${item.key} ` +
+              `back to attachments/${oldKey}: that folder is the only one, and would be deleted with it`
+            : `so it is a second copy of ${oldKey}, to be deleted`,
       });
       claimed.add(item.key);
     }

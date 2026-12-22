@@ -9,8 +9,11 @@ export interface Leftover {
   keepIfLeft?: readonly string[];
   /** Said after "X was kept", in that case. */
   kept?: string;
-  /** Said after "X could not be put back (EPERM)" or the like. */
-  stuck?: string;
+  /**
+   * Said after "X could not be put back (EPERM)" or the like. A function is
+   * given the paths already left, for advice that depends on them.
+   */
+  stuck?: string | ((left: ReadonlySet<string>) => string);
   /** If this change cannot be undone, undo none of the ones before it either. */
   stop?: boolean;
 }
@@ -104,9 +107,8 @@ export class UndoLog {
       } catch (err) {
         left.add(step.path);
         const why = (err as NodeJS.ErrnoException).code ?? String(err);
-        report.push(
-          `${this.relative(step.path)} ${step.failure} (${why})${step.stuck ? `, ${step.stuck}` : ""}`,
-        );
+        const stuck = typeof step.stuck === "function" ? step.stuck(left) : step.stuck;
+        report.push(`${this.relative(step.path)} ${step.failure} (${why})${stuck ? `, ${stuck}` : ""}`);
         if (step.stop) break;
       }
     }
