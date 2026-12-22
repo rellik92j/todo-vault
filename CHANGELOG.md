@@ -9,6 +9,47 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Until 1.0.0
 the version is pre-1.0 semver: 1.0.0 is reserved for freezing the vault file
 format (`SCHEMA.md`) and the MCP tool names and shapes.
 
+## [0.13.1] - 2026-12-21
+
+The desktop app and embedders such as SessionsAI now receive every item in the
+vault. Before this, a vault with more than 500 items lost the rest from view,
+with nothing to say so. Renaming a project, or moving items to another one, no
+longer leaves duplicates behind when it fails partway. No MCP tool's name or
+inputs, and nothing in the `VaultService` API, changes.
+
+### Fixed
+
+- **Every item reaches the desktop app and embedders, not only the first
+  500.** `VaultService.snapshot()` returned at most 500 items, so in a larger
+  vault the app and SessionsAI were missing every item past the 500th, with no
+  warning. No item was lost on disk, and the MCP server's and CLI's listings
+  reported the full total all along. The snapshot's shape and order are
+  unchanged, but `items` can now hold more than 500, so in a large vault it is
+  bigger and takes somewhat longer to produce. (#191)
+- **`vault_plan_jira_push` plans every matching item.** It had the same fault,
+  and planned from the first 500 matches without saying it had left any out.
+  The CLI's Jira commands already read them all. (#191)
+- **A project rename or move that fails partway is undone.** A failure such as
+  Windows refusing to rename an attachment folder that is in use could leave
+  the same items under both the old and the new keys, and the next write
+  committed that. The vault's files are now put back as they were and nothing
+  is committed; after a failed move, the numbers it had reserved in the target
+  project are skipped. If something cannot be put back either, the error names
+  each path left and what that means. A process killed partway still undoes
+  nothing. (#190)
+- **A project file that declares another key is named in the refusal.**
+  Creating a project, or renaming one, onto a key whose file declares a
+  different key said the project already existed, though no view showed it. The
+  message now names the file and the key it declares. (#190)
+- **`vault doctor` says when a load could not take the write lock.** A load
+  that writes kept overlapping, and that then could not take the lock to
+  re-read what they changed, used to say nothing. It now adds a notice of what
+  may be out of date, which only `vault doctor` prints so far, and any other
+  failure of that re-read is reported instead of hidden. (#187)
+- **Nothing touches the write lock after a write or `VaultService.close()`
+  finishes.** The lock's heartbeat could still be updating `.write-lock/` just
+  after either resolved. Both now wait for it. (#187)
+
 ## [0.13.0] - 2026-12-17
 
 The write lock now covers every write, including projects, scratch notes,
