@@ -59,6 +59,7 @@ import {
   toPosixPath,
   writeFileAtomic,
 } from "./util.js";
+import { UndoLog } from "./undo-log.js";
 import { acquireWriteLock, WRITE_LOCK_DIR, WriteLockTimeoutError } from "./write-lock.js";
 
 const execFileAsync = promisify(execFile);
@@ -1139,16 +1140,23 @@ export class Vault {
   /**
    * The refusal for an exclusive create of a project file that found one
    * already there (TV-87). Under the write lock the index was just re-read, so
-   * a file that parses would normally have been caught before the write: one
-   * that is here anyway either failed to parse, and so appears in no view, or
-   * was written a moment ago by a build that takes no lock. "Project OPS
-   * already exists" would send the user looking for a project they cannot
-   * find in the first case, so that one names the file instead.
+   * a file that parses would normally have been caught before the write. One
+   * that is here anyway failed to parse, and so appears in no view, or
+   * declares another key than its filename, and is indexed under that one
+   * (TV-92), or was written a moment ago by a build that takes no lock.
+   * "Project OPS already exists" would send the user looking for a project
+   * they cannot find in the first two cases, so those name the file instead.
    */
   private async projectFileTaken(key: string): Promise<VaultError> {
     try {
       const { data } = parseFrontmatter(await fs.readFile(this.projectPath(key), "utf8"));
-      ProjectSchema.parse(data);
+      const declared = ProjectSchema.parse(data).key;
+      if (declared !== key) {
+        return new VaultError(
+          `projects/${key}.md already exists but declares key: ${declared}, so it is read as project ` +
+            `${declared} and there is no project ${key}. Correct its key or its filename first.`,
+        );
+      }
       return new VaultError(`Project ${key} already exists`);
     } catch {
       return new VaultError(
@@ -2765,51 +2773,62 @@ export class Vault {
       });
       const renamed: Project = { ...frontmatter, description: project.description };
 
-      // Claim the new key's project file first, with an exclusive create, as
-      // createProject does (TV-87). A file already there is one the index could
-      // not read, or one a build that takes no lock has just written, and a
-      // replacing write would destroy either. Claiming before the items are
-      // re-keyed means a refusal leaves nothing to undo: the old project and
-      // every item in it are still exactly as they were.
-      try {
-        await this.writeProject(renamed, true);
-      } catch (err) {
-        if (hasErrorCode(err, "EEXIST")) throw await this.projectFileTaken(newKey);
-        throw err;
-      }
-
       const mapping = new Map<string, string>();
       for (const item of this.items.values()) {
         if (item.project === oldKey) {
           mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
         }
       }
-      const heldBefore = new Set([...mapping.values()].filter((k) => this.items.has(k)));
-      try {
-        await this.rekeyItems(mapping);
-      } catch (err) {
-        // A refusal (a bad mapping, or a new item key already taken on disk)
-        // comes before rekeyItems has written anything, or after it has removed
-        // what it wrote, so the file claimed above is the only change left to
-        // undo. A failure further in has left items under the new key already,
-        // and they keep the project file, so none of them is left orphaned.
-        const landed = [...mapping.values()].some((k) => !heldBefore.has(k) && this.items.has(k));
-        if (!landed) await fs.rm(this.projectPath(newKey), { force: true });
-        throw err;
-      }
 
-      await fs.rm(this.projectPath(oldKey), { force: true });
-      this.projects.delete(oldKey);
-      this.projects.set(newKey, renamed);
+      // Claim the new key's project file first, with an exclusive create, as
+      // createProject does (TV-87). A file already there is one the index could
+      // not read, or one a build that takes no lock has just written, and a
+      // replacing write would destroy either. Claiming before the items are
+      // re-keyed means a refusal leaves nothing to undo: the old project and
+      // every item in it are still exactly as they were.
+      //
+      // A failure anywhere after that is undone too (allOrNothing): a re-key
+      // that stops partway would otherwise leave both projects on disk holding
+      // copies of the same items.
+      await this.allOrNothing(async (undo) => {
+        try {
+          await this.writeProject(renamed, true);
+        } catch (err) {
+          if (hasErrorCode(err, "EEXIST")) throw await this.projectFileTaken(newKey);
+          throw err;
+        }
+        // If undoing has to keep an item under the new key, it keeps the
+        // project file with it, so the item is not left without a project.
+        undo.created(this.projectPath(newKey), {
+          keepIfLeft: [...mapping.values()].map((k) => this.itemPath(k)),
+          kept: "as the project of what is still in it",
+        });
 
-      // Carry the high-water mark across, so numbers are never reissued under the
-      // new key either.
-      const counters = await this.readCounters();
-      if (counters[oldKey] !== undefined) {
-        counters[newKey] = Math.max(counters[newKey] ?? 0, counters[oldKey]);
-        delete counters[oldKey];
-        await this.writeCounters(counters);
-      }
+        await this.rekeyItems(mapping, undo);
+
+        const oldPath = this.projectPath(oldKey);
+        // Everything is under the new key by now. If a failure after this
+        // cannot bring the old project back, the items stay where they are,
+        // rather than go back to a project that no longer exists.
+        await undo.change(oldPath, () => fs.rm(oldPath, { force: true }), {
+          stop: true,
+          stuck:
+            `so nothing else was undone: project ${newKey} holds every item, reference and attachment, ` +
+            `and only .counters.json still counts under ${oldKey}, so numbers of items deleted earlier ` +
+            `can be handed out again under ${newKey}`,
+        });
+        this.projects.delete(oldKey);
+        this.projects.set(newKey, renamed);
+
+        // Carry the high-water mark across, so numbers are never reissued under
+        // the new key either. Last, and one atomic write, so it needs no undo.
+        const counters = await this.readCounters();
+        if (counters[oldKey] !== undefined) {
+          counters[newKey] = Math.max(counters[newKey] ?? 0, counters[oldKey]);
+          delete counters[oldKey];
+          await this.writeCounters(counters);
+        }
+      });
 
       await this.commit(`Rename project ${oldKey} to ${newKey}`);
       return renamed;
@@ -2881,10 +2900,11 @@ export class Vault {
 
       // Same race as createItem: another process can be handed the same numbers
       // in the target. rekeyItems claims every new key before it changes
-      // anything, so a lost claim leaves the vault as it was, and the move comes
-      // back round from past the key it lost. Each key also floors the next, so
-      // the subtree cannot be handed one number twice even if the counter write
-      // quietly failed.
+      // anything else, and a failure at any point is undone, so a lost claim
+      // leaves the vault as it was, and the move comes back round from past the
+      // key it lost. Only the counter stays advanced, as after any lost key.
+      // Each key also floors the next, so the subtree cannot be handed one
+      // number twice even if the counter write quietly failed.
       let mapping = new Map<string, string>();
       let above = 0;
       for (let attempt = 1; ; attempt++) {
@@ -2896,10 +2916,8 @@ export class Vault {
           floor = keyNumber(next);
         }
         try {
-          await this.rekeyItems(
-            mapping,
-            new Map([[key, { parent: finalParent } as Partial<Item>]]),
-          );
+          const overrides = new Map([[key, { parent: finalParent } as Partial<Item>]]);
+          await this.allOrNothing((undo) => this.rekeyItems(mapping, undo, overrides));
           break;
         } catch (err) {
           if (!(err instanceof KeyTakenError)) throw err;
@@ -3049,6 +3067,62 @@ export class Vault {
   }
 
   /**
+   * Run a write that changes many files so that it either finishes or leaves
+   * the vault as it was, files and index both (TV-92). `fn` logs each file
+   * change in `undo`. If it throws, they are taken back and the error is passed
+   * on. Nothing has been committed by then, since callers commit afterwards.
+   *
+   * Undoing can itself fail, most likely where the first failure came from:
+   * another program holding a file open on Windows. The rest is still undone,
+   * and the error names each path that was not and what that means. By what
+   * could not be undone, this is left:
+   *
+   * - The old project file: the whole rename stands. Nothing more is undone,
+   *   since the items would go back to a project that does not exist. The new
+   *   project is complete, but the counter is still the old key's, so numbers
+   *   of items deleted earlier can be handed out again under the new key.
+   * - An item's old file: the item stays under its new key, with its attachment
+   *   folder and, in a rename, the new project file. Everything else is back
+   *   under its old key, so references between that item and the others name
+   *   keys that no longer exist, in both directions.
+   * - An item's new file: the item is there twice, and the new copy, which can
+   *   be deleted, names attachments and items by keys that are gone. A rename
+   *   keeps the new project file for it. If the attachment folder could not be
+   *   moved back either, it is the item's only one and has to be moved back
+   *   first, since deleting the new copy takes the folder with it.
+   * - An attachment folder: the item is back under its old key, but its files
+   *   are in the folder named after the new one.
+   * - An item that refers to a re-keyed one: it still names the new key.
+   *
+   * No item or attachment is lost in any of these. The index is read again
+   * from disk, so it shows what is there. The next write in the vault commits
+   * whatever was left.
+   *
+   * A process killed partway undoes nothing. `rekeyItems` removes old files
+   * only after every new one is written, so that leaves duplicates at worst.
+   */
+  private async allOrNothing(fn: (undo: UndoLog) => Promise<void>): Promise<void> {
+    const items = new Map(this.items);
+    const projects = new Map(this.projects);
+    const undo = new UndoLog(this.root);
+    try {
+      await fn(undo);
+    } catch (err) {
+      const left = await undo.unwind();
+      if (!left.length) {
+        this.items = items;
+        this.projects = projects;
+        throw err;
+      }
+      this.swapIndex(await this.readIndex());
+      const message = err instanceof Error ? err.message : String(err);
+      throw new VaultError(
+        `${message}\nHowever, undoing the change failed in part, so check these by hand: ${left.join("; ")}.`,
+      );
+    }
+  }
+
+  /**
    * Rewrite item keys and every reference to them, in one pass.
    *
    * Shared by renameProject and moveItemsToProject, which both have to fix the
@@ -3060,9 +3134,13 @@ export class Vault {
    * `overrides` are keyed by the OLD key and applied as the item is rewritten —
    * needed because some changes cannot be made before or after. Clearing a
    * subtask's parent in a separate write would fail validation on its own.
+   *
+   * Every file change goes in `undo`, and the caller runs this inside
+   * `allOrNothing`, which takes them back if any step here throws.
    */
   private async rekeyItems(
     mapping: Map<string, string>,
+    undo: UndoLog,
     overrides: Map<string, Partial<Item>> = new Map(),
   ): Promise<void> {
     if (!mapping.size && !overrides.size) return;
@@ -3078,7 +3156,9 @@ export class Vault {
     const rewritten: Item[] = [];
     const arriving = new Set<string>();
     const vacated: string[] = [];
-    const attachMoves: Array<{ from: string; to: string }> = [];
+    /** Where each re-keyed item came from, by its new key. */
+    const homeOf = new Map<string, { oldKey: string; oldPath: string }>();
+    const attachMoves: Array<{ from: string; to: string; oldPath: string }> = [];
 
     for (const item of this.items.values()) {
       const newKey = mapping.get(item.key) ?? item.key;
@@ -3116,10 +3196,13 @@ export class Vault {
 
       if (keyChanged) {
         arriving.add(newKey);
-        vacated.push(this.itemPath(item.key));
+        const oldPath = this.itemPath(item.key);
+        homeOf.set(newKey, { oldKey: item.key, oldPath });
+        vacated.push(oldPath);
         attachMoves.push({
           from: this.attachmentDir(item.key),
           to: this.attachmentDir(newKey),
+          oldPath,
         });
       }
 
@@ -3139,48 +3222,68 @@ export class Vault {
     // Claim every new home before touching anything else, by creating its file
     // exclusively, as createItem does. A file already there belongs to another
     // process or is a hand-edit that will not parse, and a replacing write would
-    // destroy either. Claiming first is what makes that recoverable: if one
-    // claim fails, the only changes so far are the files this call just created,
-    // so removing them puts the vault back exactly as it was. A key that some
-    // other item in this mapping is vacating (a chain like A→B, B→C) is already
-    // ours, and keeps the replacing write.
+    // destroy either. Claiming first keeps the likeliest refusal the cheapest to
+    // undo: the only changes so far are files this call just created. A key that
+    // some other item in this mapping is vacating (a chain like A→B, B→C) is
+    // already ours, and keeps the replacing write.
     const vacatedPaths = new Set(vacated);
     const claims = rewritten.filter(
       (i) => arriving.has(i.key) && !vacatedPaths.has(this.itemPath(i.key)),
     );
-    const claimed: string[] = [];
+    const claimed = new Set<string>();
     for (const item of claims) {
       try {
         await this.writeAndIndex(item, true);
-        claimed.push(item.key);
       } catch (err) {
-        for (const key of claimed) {
-          await fs.rm(this.itemPath(key), { force: true });
-          this.items.delete(key);
-        }
         throw hasErrorCode(err, "EEXIST") ? new KeyTakenError(item.key) : err;
       }
+      const { oldKey, oldPath } = homeOf.get(item.key) as { oldKey: string; oldPath: string };
+      undo.created(this.itemPath(item.key), {
+        keepIfLeft: [oldPath],
+        kept:
+          `as the only copy of ${oldKey}: references between it and other items may name keys ` +
+          "that no longer exist",
+        stuck: (left) =>
+          left.has(this.attachmentDir(item.key))
+            ? `so it is a second copy of ${oldKey}, but do not delete it before moving attachments/${item.key} ` +
+              `back to attachments/${oldKey}: that folder is the only one, and would be deleted with it`
+            : `so it is a second copy of ${oldKey}, to be deleted`,
+      });
+      claimed.add(item.key);
     }
 
-    // Then the attachment folders, so the paths the claimed files record point
-    // at something real a moment later. Doing these first would mean undoing
-    // renames on a failed claim, and a rename back can itself fail on Windows.
+    for (const item of rewritten) {
+      if (claimed.has(item.key)) continue;
+      await undo.change(
+        this.itemPath(item.key),
+        async () => {
+          await this.writeAndIndex(item);
+        },
+        { stuck: "so it still names the new keys" },
+      );
+    }
+
+    // Then the attachment folders. After the writes, because a folder is the
+    // hardest thing here to put back: Windows refuses to rename one while any
+    // file in it is open, so the fewer steps left to fail after this the better.
     for (const move of attachMoves) {
       if (await pathExists(move.from)) {
         await fs.mkdir(path.dirname(move.to), { recursive: true });
         await fs.rename(move.from, move.to);
+        // The folder stays with whichever copy of the item is kept.
+        undo.moved(move.from, move.to, {
+          keepIfLeft: [move.oldPath],
+          kept: `with the attachments of ${path.basename(move.to)}`,
+          stuck: `where ${path.basename(move.from)} looks for its attachments`,
+        });
       }
     }
 
-    const claimedSet = new Set(claimed);
-    for (const item of rewritten) {
-      if (!claimedSet.has(item.key)) await this.writeAndIndex(item);
-    }
-
     // Drop the files left behind, but never one that is now someone's new home.
+    // Last, so that until every new file is in place the old ones still are.
     const live = new Set(rewritten.map((i) => this.itemPath(i.key)));
     for (const filePath of vacated) {
-      if (!live.has(filePath)) await fs.rm(filePath, { force: true });
+      if (!live.has(filePath)) await undo.change(filePath, () => fs.rm(filePath, { force: true }));
     }
     for (const from of mapping.keys()) {
       if (!rewritten.some((i) => i.key === from)) this.items.delete(from);
