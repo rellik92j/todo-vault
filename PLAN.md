@@ -4110,6 +4110,20 @@ a rename on Windows can fail with `EPERM` while something holds the folder open.
 A brief dangling path that fixes itself was judged better than a rollback
 that can strand the folder.
 
+**Revised by TV-92: later failures are now undone, folders included.** Claiming
+first covers a lost claim and nothing after it. An `EPERM` on a later step, a
+folder rename being the likeliest, left every item on disk under both keys,
+and the next write committed that. Stranding one folder in the rare case that
+its rename back fails too is the smaller harm, so `renameProject` and
+`moveItemsToProject` now run in `allOrNothing`, which logs each file change
+and takes them back newest first. The argument above still decides the order:
+folders move last but for removing the old files, so a lost claim or a failed
+reference rewrite never has a folder to rename back. When an undo step fails,
+a folder stays with whichever copy of its item is kept. If the old project
+file is what cannot be restored, the undoing stops there and the rename
+stands, since items without a project are worse than a finished rename that
+reported an error. The error names what was left.
+
 **Each key floors the next.** The subtree used to call `allocateKey(target)`
 once per member with no floor. `allocateKey` counts on `.counters.json`
 advancing between calls, and since the create fix that write is allowed to fail

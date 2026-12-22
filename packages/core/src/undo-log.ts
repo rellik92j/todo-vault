@@ -3,13 +3,22 @@ import path from "node:path";
 
 import { hasErrorCode, renameWithRetry, retryTransient, writeFileAtomic } from "./util.js";
 
-interface Step {
-  /** The path that stays wrong if this step cannot be undone. */
+/** What to do, and tell the user, when a change cannot be undone. */
+export interface Leftover {
+  /** Do not undo this change if any of these paths could not be put back. */
+  keepIfLeft?: readonly string[];
+  /** Said after "X was kept", in that case. */
+  kept?: string;
+  /** Said after "X could not be put back (EPERM)" or the like. */
+  stuck?: string;
+  /** If this change cannot be undone, undo none of the ones before it either. */
+  stop?: boolean;
+}
+
+interface Step extends Leftover {
+  /** The path that stays changed if this step is not undone. */
   path: string;
-  /** What to tell the user in that case, after the path. */
   failure: string;
-  /** Leave this step alone if any of these paths could not be put back. */
-  keepIfLeft: readonly string[];
   undo: () => Promise<void>;
 }
 
@@ -23,10 +32,11 @@ interface Step {
  *
  * Undoing can fail too, usually because another program holds a file open on
  * Windows. Each undo is retried as an ordinary write is, and one that still
- * fails does not stop the rest, so as much as possible is put back. What is
- * left is returned for the caller to name. The one thing that is not undone on
- * purpose is a new file whose old copy could not be put back (`keepIfLeft`),
- * since that would delete the only copy.
+ * fails does not stop the rest, so as much as possible is put back, with two
+ * exceptions the caller asks for. A change can depend on others being undone
+ * (`keepIfLeft`): removing a new file whose old copy could not be put back
+ * would delete the only copy. And a change can be one the rest is no use
+ * without (`stop`). What is left is returned for the caller to name.
  */
 export class UndoLog {
   private readonly steps: Step[] = [];
@@ -34,11 +44,11 @@ export class UndoLog {
   constructor(private readonly root: string) {}
 
   /** `filePath` did not exist and now does. */
-  created(filePath: string, keepIfLeft: readonly string[] = []): void {
+  created(filePath: string, leftover: Leftover = {}): void {
     this.steps.push({
+      ...leftover,
       path: filePath,
       failure: "could not be removed",
-      keepIfLeft,
       undo: () => retryTransient(() => fs.rm(filePath, { force: true })),
     });
   }
@@ -48,7 +58,7 @@ export class UndoLog {
    * had. A file that cannot be read is an error before anything is changed,
    * since it could not be put back.
    */
-  async change(filePath: string, change: () => Promise<void>): Promise<void> {
+  async change(filePath: string, change: () => Promise<void>, leftover: Leftover = {}): Promise<void> {
     let before: Buffer | undefined;
     try {
       before = await fs.readFile(filePath);
@@ -62,19 +72,19 @@ export class UndoLog {
     }
     const bytes = before;
     this.steps.push({
+      ...leftover,
       path: filePath,
       failure: "could not be put back",
-      keepIfLeft: [],
       undo: () => writeFileAtomic(filePath, bytes),
     });
   }
 
   /** `from` was renamed to `to`. */
-  moved(from: string, to: string): void {
+  moved(from: string, to: string, leftover: Leftover = {}): void {
     this.steps.push({
+      ...leftover,
       path: to,
       failure: `could not be moved back to ${this.relative(from)}`,
-      keepIfLeft: [],
       undo: () => renameWithRetry(to, from),
     });
   }
@@ -84,10 +94,9 @@ export class UndoLog {
     const left = new Set<string>();
     const report: string[] = [];
     for (const step of this.steps.splice(0).reverse()) {
-      const because = step.keepIfLeft.find((p) => left.has(p));
-      if (because) {
+      if (step.keepIfLeft?.some((p) => left.has(p))) {
         left.add(step.path);
-        report.push(`${this.relative(step.path)} was kept because of ${this.relative(because)}`);
+        report.push(`${this.relative(step.path)} was kept${step.kept ? `, ${step.kept}` : ""}`);
         continue;
       }
       try {
@@ -95,7 +104,10 @@ export class UndoLog {
       } catch (err) {
         left.add(step.path);
         const why = (err as NodeJS.ErrnoException).code ?? String(err);
-        report.push(`${this.relative(step.path)} ${step.failure} (${why})`);
+        report.push(
+          `${this.relative(step.path)} ${step.failure} (${why})${step.stuck ? `, ${step.stuck}` : ""}`,
+        );
+        if (step.stop) break;
       }
     }
     return report;

@@ -412,7 +412,9 @@ export class Vault {
    * entry that is no longer the object it was when the read began is one a
    * write touched. Neither the read's copy of such an entry nor the write's
    * is sure to be the newer, since another process may have written it in
-   * between; the file under the lock is. Every other entry, including one
+   * between; the file under the lock is. The same goes for an item the read
+   * found and the index lacks, which may be a file a failed write has since
+   * taken back (TV-92). Every other entry, including one
    * another process changed, comes from the read. So the index left behind
    * is never staler than a plain read would leave it. A load inside a write
    * (which holds the lock) swaps at once, since waiting there would wait on
@@ -444,7 +446,15 @@ export class Vault {
         // Checked in the same synchronous run as the swap, so no write's fn
         // is left walking a map the swap replaced.
         while (this.activeWrites > 0) await this.writesSettled();
-        const itemKeys = replacedKeys(before.items, this.items);
+        // And any key the read has that the index does not: a re-key that
+        // failed and was undone during the read (TV-92) is in neither copy of
+        // the index, but the read may have seen its files.
+        const itemKeys = [
+          ...new Set([
+            ...replacedKeys(before.items, this.items),
+            ...[...read.items.keys()].filter((key) => !this.items.has(key)),
+          ]),
+        ];
         const projectsReplaced = replacedKeys(before.projects, this.projects).length > 0;
         this.swapIndex(read);
         if (itemKeys.length || projectsReplaced) {
@@ -2799,15 +2809,23 @@ export class Vault {
         }
         // If undoing has to keep an item under the new key, it keeps the
         // project file with it, so the item is not left without a project.
-        undo.created(this.projectPath(newKey), [
-          this.projectPath(oldKey),
-          ...[...mapping.values()].map((k) => this.itemPath(k)),
-        ]);
+        undo.created(this.projectPath(newKey), {
+          keepIfLeft: [...mapping.values()].map((k) => this.itemPath(k)),
+          kept: "as the project of what is still in it",
+        });
 
         await this.rekeyItems(mapping, undo);
 
         const oldPath = this.projectPath(oldKey);
-        await undo.change(oldPath, () => fs.rm(oldPath, { force: true }));
+        // Everything is under the new key by now. If a failure after this
+        // cannot bring the old project back, the items stay where they are,
+        // rather than go back to a project that no longer exists.
+        await undo.change(oldPath, () => fs.rm(oldPath, { force: true }), {
+          stop: true,
+          stuck:
+            `so nothing else was undone: project ${newKey} holds every item, reference and attachment, ` +
+            `and only .counters.json still counts under ${oldKey}`,
+        });
         this.projects.delete(oldKey);
         this.projects.set(newKey, renamed);
 
@@ -3064,13 +3082,27 @@ export class Vault {
    * on. Nothing has been committed by then, since callers commit afterwards.
    *
    * Undoing can itself fail, most likely where the first failure came from:
-   * another program holding a file open on Windows. Then everything that could
-   * be put back has been, and the error names each path that was not. That can
-   * be a new file beside its old copy (the same item under both keys), an
-   * attachment folder still under the new key, or an item still pointing at a
-   * new key. No item is lost: a new file is kept if its old copy could not be
-   * restored. The index is read again from disk, so it shows what is there.
-   * The next write in the vault commits whatever was left.
+   * another program holding a file open on Windows. The rest is still undone,
+   * and the error names each path that was not and what that means. By what
+   * could not be undone, this is left:
+   *
+   * - The old project file: the whole rename stands. Nothing more is undone,
+   *   since the items would go back to a project that does not exist. The new
+   *   project is complete, but the counter is still the old key's.
+   * - An item's old file: the item stays under its new key, with its attachment
+   *   folder and, in a rename, the new project file. Everything else is back
+   *   under its old key, so references between that item and the others name
+   *   keys that no longer exist, in both directions.
+   * - An item's new file: the item is there twice, and the new copy, which can
+   *   be deleted, names attachments and items by keys that are gone. A rename
+   *   keeps the new project file for it.
+   * - An attachment folder: the item is back under its old key, but its files
+   *   are in the folder named after the new one.
+   * - An item that refers to a re-keyed one: it still names the new key.
+   *
+   * No item or attachment is lost in any of these. The index is read again
+   * from disk, so it shows what is there. The next write in the vault commits
+   * whatever was left.
    *
    * A process killed partway undoes nothing. `rekeyItems` removes old files
    * only after every new one is written, so that leaves duplicates at worst.
@@ -3130,8 +3162,9 @@ export class Vault {
     const rewritten: Item[] = [];
     const arriving = new Set<string>();
     const vacated: string[] = [];
-    const oldPathOf = new Map<string, string>();
-    const attachMoves: Array<{ from: string; to: string }> = [];
+    /** Where each re-keyed item came from, by its new key. */
+    const homeOf = new Map<string, { oldKey: string; oldPath: string }>();
+    const attachMoves: Array<{ from: string; to: string; oldPath: string }> = [];
 
     for (const item of this.items.values()) {
       const newKey = mapping.get(item.key) ?? item.key;
@@ -3169,11 +3202,13 @@ export class Vault {
 
       if (keyChanged) {
         arriving.add(newKey);
-        oldPathOf.set(newKey, this.itemPath(item.key));
-        vacated.push(this.itemPath(item.key));
+        const oldPath = this.itemPath(item.key);
+        homeOf.set(newKey, { oldKey: item.key, oldPath });
+        vacated.push(oldPath);
         attachMoves.push({
           from: this.attachmentDir(item.key),
           to: this.attachmentDir(newKey),
+          oldPath,
         });
       }
 
@@ -3208,15 +3243,26 @@ export class Vault {
       } catch (err) {
         throw hasErrorCode(err, "EEXIST") ? new KeyTakenError(item.key) : err;
       }
-      undo.created(this.itemPath(item.key), [oldPathOf.get(item.key) as string]);
+      const { oldKey, oldPath } = homeOf.get(item.key) as { oldKey: string; oldPath: string };
+      undo.created(this.itemPath(item.key), {
+        keepIfLeft: [oldPath],
+        kept:
+          `as the only copy of ${oldKey}: references between it and other items may name keys ` +
+          "that no longer exist",
+        stuck: `so it is a second copy of ${oldKey}, to be deleted`,
+      });
       claimed.add(item.key);
     }
 
     for (const item of rewritten) {
       if (claimed.has(item.key)) continue;
-      await undo.change(this.itemPath(item.key), async () => {
-        await this.writeAndIndex(item);
-      });
+      await undo.change(
+        this.itemPath(item.key),
+        async () => {
+          await this.writeAndIndex(item);
+        },
+        { stuck: "so it still names the new keys" },
+      );
     }
 
     // Then the attachment folders. After the writes, because a folder is the
@@ -3226,7 +3272,12 @@ export class Vault {
       if (await pathExists(move.from)) {
         await fs.mkdir(path.dirname(move.to), { recursive: true });
         await fs.rename(move.from, move.to);
-        undo.moved(move.from, move.to);
+        // The folder stays with whichever copy of the item is kept.
+        undo.moved(move.from, move.to, {
+          keepIfLeft: [move.oldPath],
+          kept: `with the attachments of ${path.basename(move.to)}`,
+          stuck: `where ${path.basename(move.from)} looks for its attachments`,
+        });
       }
     }
 

@@ -78,6 +78,13 @@ const indexed = (vault: Vault) => ({
     .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
 });
 
+/** Every attachment an item records is a file on disk. */
+async function assertAttachmentsExist(vault: Vault): Promise<void> {
+  const paths = vault.listItems({ limit: 500 }).items.flatMap((i) => i.attachments.map((a) => a.path));
+  assert.equal(paths.length, 2);
+  for (const p of paths) await fs.access(path.join(vault.root, p));
+}
+
 /**
  * Fail `fs[op]` with EPERM on the vault path `rel`: the destination of a
  * rename, or the target of an rm. Returns the item and project files that were
@@ -172,7 +179,7 @@ test("a new item file that cannot be removed again is named, and keeps its proje
     assert.match(err.message, /attachments.NEW-2/, "the first failure is still there");
     assert.match(
       err.message,
-      /check these by hand: items\/NEW-1\.md could not be removed \(EPERM\); projects\/NEW\.md was kept because of items\/NEW-1\.md\.$/,
+      /check these by hand: items\/NEW-1\.md could not be removed \(EPERM\), so it is a second copy of ACME-1, to be deleted; projects\/NEW\.md was kept, as the project of what is still in it\.$/,
     );
     return true;
   });
@@ -183,18 +190,106 @@ test("a new item file that cannot be removed again is named, and keeps its proje
   assert.deepEqual(indexed(vault).projects.sort(), ["ACME", "NEW", "OPS"]);
 });
 
-test("an old item file that cannot be put back leaves the new one, never neither", async (t) => {
+test("an old item file that cannot be put back leaves the new one, with its attachments", async (t) => {
   const vault = await vaultToRekey();
   failOn(t, vault.root, "rm", "items/ACME-3.md");
   failOn(t, vault.root, "rename", "items/ACME-1.md");
 
   await assert.rejects(
     vault.renameProject("ACME", "NEW"),
-    /items\/ACME-1\.md could not be put back \(EPERM\); items\/NEW-1\.md was kept because of items\/ACME-1\.md; projects\/NEW\.md was kept/,
+    /by hand: items\/ACME-1\.md could not be put back \(EPERM\); attachments\/NEW-1 was kept, with the attachments of NEW-1; items\/NEW-1\.md was kept, as the only copy of ACME-1: references between it and other items may name keys that no longer exist; projects\/NEW\.md was kept, as the project of what is still in it\.$/,
   );
   const fresh = await Vault.open(vault.root);
   assert.deepEqual(indexed(fresh).items.map((i) => i[0]), ["ACME-2", "ACME-3", "NEW-1", "OPS-1"]);
   assert.equal(fresh.getItem("NEW-1").summary, "Story");
+  assert.deepEqual(fresh.listProjects().map((p) => p.key).sort(), ["ACME", "NEW", "OPS"]);
+  await assertAttachmentsExist(fresh);
+});
+
+test("an old project file that cannot be put back leaves the new project whole", async (t) => {
+  const vault = await vaultToRekey();
+  failOn(t, vault.root, "rename", ".counters.json");
+  failOn(t, vault.root, "rename", "projects/ACME.md");
+
+  await assert.rejects(
+    vault.renameProject("ACME", "NEW"),
+    /by hand: projects\/ACME\.md could not be put back \(EPERM\), so nothing else was undone: project NEW holds every item, reference and attachment, and only \.counters\.json still counts under ACME\.$/,
+  );
+
+  const fresh = await Vault.open(vault.root);
+  assert.deepEqual(indexed(vault), indexed(fresh), "the index shows what is on disk");
+  assert.deepEqual(indexed(fresh), {
+    projects: ["NEW", "OPS"],
+    items: [
+      ["NEW-1", "NEW", undefined, [], []],
+      ["NEW-2", "NEW", "NEW-1", [], []],
+      ["NEW-3", "NEW", undefined, ["NEW-1"], []],
+      ["OPS-1", "OPS", undefined, [], ["NEW-1"]],
+    ],
+  });
+  await assertAttachmentsExist(fresh);
+  const counters = JSON.parse(await fs.readFile(path.join(vault.root, ".counters.json"), "utf8"));
+  assert.deepEqual([counters.ACME, counters.NEW], [3, undefined], "the counter is what the error says it is");
+});
+
+test("an attachment folder that cannot be moved back is named, with the item that wants it", async (t) => {
+  const vault = await vaultToRekey();
+  failOn(t, vault.root, "rename", "attachments/NEW-2");
+  failOn(t, vault.root, "rename", "attachments/ACME-1");
+
+  await assert.rejects(
+    vault.renameProject("ACME", "NEW"),
+    /by hand: attachments\/NEW-1 could not be moved back to attachments\/ACME-1 \(EPERM\), where ACME-1 looks for its attachments\.$/,
+  );
+  assert.deepEqual(indexed(vault).items.map((i) => i[0]), ["ACME-1", "ACME-2", "ACME-3", "OPS-1"]);
+  assert.deepEqual(indexed(vault).projects, ["ACME", "OPS"]);
+  assert.ok((await fs.readdir(path.join(vault.root, "attachments", "NEW-1"))).includes("note.txt"));
+});
+
+// The load gives up on a clean read after three, each overlapped by a write.
+// The third overlaps a rename that is failing, so the read holds the NEW files
+// that the undo then removes, and neither copy of the index has them.
+test("a load that read a re-key's files before they were taken back does not keep them", async (t) => {
+  const vault = await vaultToRekey();
+  const patched = vault as unknown as {
+    readIndex: (...args: unknown[]) => Promise<{ items: Map<string, unknown> }>;
+  };
+  const readIndex = patched.readIndex.bind(vault);
+  const realRename = fs.rename.bind(fs);
+  let reads = 0;
+  let sawNew = false;
+  patched.readIndex = async (...args) => {
+    const attempt = ++reads;
+    if (attempt < 3) {
+      const read = await readIndex(...args);
+      patchedOff();
+      await vault.updateItem("OPS-1", { summary: `Written during read ${attempt}` });
+      patchedOn();
+      return read;
+    }
+    patchedOff();
+    let read: { items: Map<string, unknown> } | undefined;
+    const rename = mock.method(fs, "rename", async (...a: Parameters<typeof fs.rename>) => {
+      if (String(a[1]) !== path.join(vault.root, "attachments", "NEW-2")) return realRename(...a);
+      read = await readIndex();
+      throw Object.assign(new Error("EPERM: injected"), { code: "EPERM" });
+    });
+    t.after(() => rename.mock.restore());
+    await assert.rejects(vault.renameProject("ACME", "NEW"), { code: "EPERM" });
+    rename.mock.restore();
+    assert.ok(read);
+    sawNew = read.items.has("NEW-1");
+    return read;
+  };
+  const wrapped = patched.readIndex;
+  const patchedOff = () => void (patched.readIndex = readIndex);
+  const patchedOn = () => void (patched.readIndex = wrapped);
+
+  await vault.load();
+  assert.equal(reads, 3, "every read was overlapped");
+  assert.ok(sawNew, "the last read held the files the undo removed");
+  assert.deepEqual(indexed(vault), indexed(await Vault.open(vault.root)));
+  assert.deepEqual(indexed(vault).items.map((i) => i[0]), ["ACME-1", "ACME-2", "ACME-3", "OPS-1"]);
 });
 
 test("a create or rename onto a project file that declares another key names both", async () => {
