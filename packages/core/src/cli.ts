@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { Vault, VaultError } from "./vault.js";
 import { additionsByProject, formatLinkImportPlan, planLinkImport } from "./deps-import.js";
+import { listEveryItem } from "./every-item.js";
 import { buildPushPlan, loadJiraMap, toJiraCsv } from "./jira.js";
 import { discoverJiraMap } from "./jira-discover.js";
 import {
@@ -181,24 +182,6 @@ function fieldPatch(flags: Args["flags"]): Record<string, unknown> {
   const estimate = str(flags, "estimate");
   if (estimate !== undefined) patch.estimate = Number(estimate);
   return patch;
-}
-
-/**
- * Every matching item, not the first page of them.
- *
- * ItemFilter caps `limit` at 500, so a bulk export cannot simply ask for all of
- * them — and asking for 500 and taking what comes back is how you get a partial
- * import that looks complete. Page instead: `listItems` reports `total`
- * alongside the page, so there is something to page against.
- */
-function listEveryItem(vault: Vault, filter: { project?: string; open?: boolean }): Item[] {
-  const page = 500;
-  const collected: Item[] = [];
-  for (let offset = 0; ; offset += page) {
-    const { items, total } = vault.listItems({ ...filter, limit: page, offset });
-    collected.push(...items);
-    if (collected.length >= total || items.length === 0) return collected;
-  }
 }
 
 /**

@@ -1,5 +1,6 @@
+import { listEveryItem } from "./every-item.js";
 import { isHandoff } from "./handoff.js";
-import type { Comment, Item, ItemFilter } from "./schema.js";
+import type { Comment, Item } from "./schema.js";
 import type { Vault } from "./vault.js";
 
 /**
@@ -131,17 +132,6 @@ export function isFrictionNote(text: string): boolean {
   return /^friction:/i.test(text.trimStart());
 }
 
-/** Every item a filter matches, past listItems' page size, in its order. */
-function allItems(vault: Vault, filter: Partial<ItemFilter>): Item[] {
-  const page = 500;
-  const out: Item[] = [];
-  for (let offset = 0; ; offset += page) {
-    const { total, items } = vault.listItems({ ...filter, limit: page, offset });
-    out.push(...items);
-    if (offset + page >= total) return out;
-  }
-}
-
 /**
  * Collect a session start. The vault must already be loaded; reload it first
  * if anything else may have written since.
@@ -151,7 +141,7 @@ export async function sessionStart(vault: Vault, opts: SessionStartOptions): Pro
   vault.getProject(project);
 
   const held: HeldItem[] = [];
-  for (const item of allItems(vault, { project, open: true })) {
+  for (const item of listEveryItem(vault, { project, open: true })) {
     const match = agentMatches(item.assignee, agent);
     if (match) held.push({ item, match, ...latestHandoff(item) });
   }
@@ -162,15 +152,15 @@ export async function sessionStart(vault: Vault, opts: SessionStartOptions): Pro
     opts.category === undefined
       ? undefined
       : new Set(Array.isArray(opts.category) ? opts.category : [opts.category]);
-  const ready = allItems(vault, { project, ready: true }).filter(
+  const ready = listEveryItem(vault, { project, ready: true }).filter(
     (item) => !categories || (item.category !== undefined && categories.has(item.category)),
   );
 
-  const needsUser = allItems(vault, { project, label: NEEDS_USER_LABEL, open: true });
+  const needsUser = listEveryItem(vault, { project, label: NEEDS_USER_LABEL, open: true });
 
   // Every project but this one: an item here carrying its own review label
   // already reaches this project through held, ready and needsUser.
-  const reviewRequests: ReviewRequest[] = allItems(vault, { open: true })
+  const reviewRequests: ReviewRequest[] = listEveryItem(vault, { open: true })
     .filter((item) => item.project !== project && item.labels.some((l) => isReviewLabelFor(l, project)))
     .map((item) => ({ item, lastComment: item.comments.at(-1) ?? null }));
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -24,6 +25,44 @@ test("projects carry open and total counts, and hidden for an archived one", asy
     assert.equal(snap.root, f.dir);
     assert.ok(snap.git, "git status is on the snapshot");
     assert.ok(!Number.isNaN(Date.parse(snap.loadedAt)));
+  } finally {
+    await finish(f);
+  }
+});
+
+test("a snapshot holds every item once, in work order, past listItems' page size (TV-102)", async () => {
+  const f = await fixture();
+  try {
+    await f.svc.stopWatching();
+    // Copies of the seed item's file, since 1,000 createItem calls would each
+    // take the write lock. Priorities and closed statuses are mixed in so work
+    // order differs from key order across all three pages.
+    const seed = await fs.readFile(path.join(f.dir, "items", `${f.key}.md`), "utf8");
+    const priorities = ["highest", "high", "medium", "low", "lowest"];
+    const total = 1203;
+    for (let n = 2; n <= total; n += 1) {
+      const text = seed
+        .replace(/^key: .*$/m, `key: ACME-${n}`)
+        .replace(/^id: .*$/m, `id: ${randomUUID()}`)
+        .replace(/^summary: .*$/m, `summary: Item ${n}`)
+        .replace(/^priority: .*$/m, `priority: ${priorities[n % 5]}`)
+        .replace(/^status: .*$/m, `status: ${n % 2 ? "done" : "todo"}`);
+      await fs.writeFile(path.join(f.dir, "items", `ACME-${n}.md`), text);
+    }
+
+    const snap = await f.svc.snapshot();
+    assert.equal(snap.errors[0], undefined);
+    assert.equal(snap.items.length, total);
+    assert.equal(new Set(snap.items.map((i) => i.key)).size, total, "no item appears twice");
+    assert.equal(snap.projects.find((p) => p.key === "ACME")?.totalItems, total);
+
+    // The order is listItems' own: page by page, the same rows.
+    for (let offset = 0; offset < total; offset += 500) {
+      assert.deepEqual(
+        snap.items.slice(offset, offset + 500).map((i) => i.key),
+        f.svc.listItems({ limit: 500, offset }).items.map((i) => i.key),
+      );
+    }
   } finally {
     await finish(f);
   }
