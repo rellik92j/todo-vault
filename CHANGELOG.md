@@ -9,6 +9,50 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Until 1.0.0
 the version is pre-1.0 semver: 1.0.0 is reserved for freezing the vault file
 format (`SCHEMA.md`) and the MCP tool names and shapes.
 
+## [0.13.1] - 2026-12-21
+
+The desktop app now receives every item in the vault, and so does an embedder
+such as SessionsAI once it takes this build. Before this, a vault with more
+than 500 items lost the rest from view, with no warning. A project rename, or
+a move of items to another project, that fails partway is now undone. No MCP
+tool's name or inputs, and nothing in the `VaultService` API, changes.
+
+### Fixed
+
+- **Every item reaches the desktop app and embedders, not only the first
+  500.** `VaultService.snapshot()` returned at most 500 items, so in a larger
+  vault the app and SessionsAI were missing every item past the 500th, with no
+  warning. No item was lost on disk, and the MCP server's and CLI's listings
+  reported the full total all along. The snapshot's shape and order are
+  unchanged, but `items` can now hold more than 500, so in a large vault it is
+  bigger and takes somewhat longer to produce. (#191)
+- **`vault_plan_jira_push` plans every matching item.** It had the same fault,
+  and planned from the first 500 matches without saying it had left any out.
+  The CLI's Jira commands already read them all. (#191)
+- **A project rename or move that fails partway is undone.** A failure such as
+  Windows refusing to rename an attachment folder that is in use could leave
+  the same items under both the old and the new keys, and the next write
+  committed that. The vault's files are now put back as they were and nothing
+  is committed; after a failed move, the numbers it had reserved in the target
+  project are skipped. If something cannot be put back either, the error names
+  each path left and what that means. A process killed partway still undoes
+  nothing. (#190)
+- **A project file that declares another key is named in the refusal.**
+  Creating a project, or renaming one, onto a key whose file declares a
+  different key said the project already existed, though no view showed it. The
+  message now names the file and the key it declares. (#190)
+- **A load no longer hides an unexpected error.** When writes in the same
+  process keep overlapping a `load()`, it finishes by re-reading what they
+  changed, under the write lock. If that re-read failed for an unexpected
+  reason, the error was swallowed. Now the load fails with it, so an MCP tool
+  call reports it. Only an MCP client sending calls in parallel could hit this.
+  If the lock stays taken for the whole wait, or permissions forbid creating
+  it, the load still succeeds, and `load()` now returns a notice of what may be
+  out of date. Nothing shows that notice to a user yet. (#187)
+- **A write's lock heartbeat ends before the write does.** The timer that keeps
+  `.write-lock/` fresh could still have an update running just after a write,
+  or `VaultService.close()`, finished. Both now wait for it. (#187)
+
 ## [0.13.0] - 2026-12-17
 
 The write lock now covers every write, including projects, scratch notes,
