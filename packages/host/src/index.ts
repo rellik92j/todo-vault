@@ -8,7 +8,7 @@
  * re-exported, so there is one spelling of each.
  */
 export { VaultService } from "./vault-service.js";
-export type { AttachPathsResult, RelatedItems, VaultServiceOptions } from "./vault-service.js";
+export type { AttachPathsResult, RefreshResult, RelatedItems, VaultServiceOptions } from "./vault-service.js";
 export type { AgendaScope, AgendaView, ProjectSummary, VaultSnapshot } from "./snapshot.js";
 export type { LinkRow } from "todo-vault/link-rows";
 // Named by VaultService.prime's signature (TV-74), so re-exported the way LinkRow is.
