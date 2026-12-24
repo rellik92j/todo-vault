@@ -12,7 +12,7 @@ import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
-import type { FileChange, HistoryPage } from "../src/history.js";
+import { parseGitLog, parseRawLog, type FileChange, type HistoryPage } from "../src/history.js";
 import { Vault } from "../src/vault.js";
 
 const execFileAsync = promisify(execFile);
@@ -419,7 +419,184 @@ test("an item in the repository's first commit starts there, whatever log.* says
   assert.deepEqual(await historyOf(vault, "SA-1"), ["added SA-1"]);
 });
 
+test("a merged edit is listed when the clock that dated it was behind", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Shared", description: CHECKLIST });
+  const main = (await git(vault.root, "branch", "--show-current")).trim();
+  await git(vault.root, "switch", "-qc", "side");
+  const text = await readItem(vault, "SA-1");
+  await writeItem(vault, "SA-1", text.replace("step 7", "step seven"));
+  await git(vault.root, "add", "-A");
+  const saved = process.env.GIT_COMMITTER_DATE;
+  process.env.GIT_COMMITTER_DATE = "2020-01-01T00:00:00Z";
+  try {
+    await git(vault.root, "commit", "-qm", "Side edit, dated before the item");
+  } finally {
+    if (saved === undefined) delete process.env.GIT_COMMITTER_DATE;
+    else process.env.GIT_COMMITTER_DATE = saved;
+  }
+  await git(vault.root, "switch", "-q", main);
+  await writeItem(vault, "SA-1", text.replace("summary: Shared", "summary: Renamed"));
+  await commitAll(vault.root, "Main edit");
+  await git(vault.root, "merge", "-q", "side", "-m", "Merge");
+
+  const history = await historyOf(vault, "SA-1", [1, 2]);
+  assert.deepEqual([...history].sort(), [
+    "added SA-1",
+    "modified SA-1 body",
+    "modified SA-1 summary=Renamed",
+  ]);
+  assert.equal(history.at(-1), "added SA-1", "the creation is the oldest entry");
+});
+
+// ------------------------------------------------ large files and odd names
+
+test("an item with a large attachment keeps its history in the trash and out of it", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Heavy" });
+  const source = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "vault-large-")), "large.bin");
+  await fs.writeFile(source, Buffer.alloc(33 * 1024 * 1024));
+  await vault.addAttachment("SA-1", source);
+  const [{ trashedTo }] = await vault.deleteItem("SA-1");
+  const trashed = ["trashed SA-1 > trash/SA-1", "modified SA-1 attachments=1", "added SA-1"];
+  assert.deepEqual(await historyOf(vault, "SA-1"), trashed);
+
+  await vault.restoreItem(path.posix.basename(trashedTo));
+  assert.match((await historyOf(vault, "SA-1"))[0]!, /^restored trash\/SA-1 > SA-1/);
+  assert.deepEqual((await historyOf(vault, "SA-1")).slice(1), trashed);
+});
+
+test("many large items re-keyed together each keep their history", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Large" });
+  const text = await readItem(vault, "SA-1");
+  // 36 MB together, more than one git run may print by any fixed limit here.
+  const body = `${"x".repeat(99)}\n`.repeat(30_000);
+  const as = (key: string, id: number) =>
+    `${text.replace("key: SA-1", `key: ${key}`).replace(/^id: .*$/m, `id: item-${id}`)}${body}`;
+  for (let i = 1; i <= 12; i++) await writeItem(vault, `SA-${i}`, as(`SA-${i}`, i));
+  await commitAll(vault.root, "Large");
+  for (let i = 1; i <= 12; i++) {
+    await fs.rm(itemFile(vault, `SA-${i}`));
+    await writeItem(vault, `NEW-${i}`, as(`NEW-${i}`, i));
+  }
+  await commitAll(vault.root, "Re-key");
+
+  const history = lines(await vault.history({ key: "NEW-12" }));
+  assert.deepEqual(history, ["renamed SA-12 > NEW-12 key=NEW-12", "added SA-12"]);
+});
+
+test("an item is followed out of a folder whose name git would quote", async () => {
+  // Built from git objects, since Windows cannot hold such a folder. It can
+  // read one, except for a backslash, which its git takes for a separator.
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Odd" });
+  const odd = `a "b"\tc\nd é${process.platform === "win32" ? "" : "\\e"}`;
+  const tree = async (...entries: Array<[mode: string, type: string, hash: string, name: string]>) => {
+    const running = execFileAsync("git", ["mktree", "-z"], { cwd: vault.root });
+    running.child.stdin!.end(entries.map(([m, t, h, n]) => `${m} ${t} ${h}\t${n}\0`).join(""));
+    return (await running).stdout.trim();
+  };
+  const hash = async (text: string) => {
+    const running = execFileAsync("git", ["hash-object", "-w", "--stdin"], { cwd: vault.root });
+    running.child.stdin!.end(text);
+    return (await running).stdout.trim();
+  };
+  const inOddFolder = async (text: string) => {
+    const items = await tree(["100644", "blob", await hash(text), "SA-1.md"]);
+    return tree(["040000", "tree", await tree(["040000", "tree", items, "items"]), odd]);
+  };
+  const text = await readItem(vault, "SA-1");
+  const now = (await git(vault.root, "rev-parse", "HEAD^{tree}")).trim();
+  const commit = async (treeHash: string, message: string, ...parents: string[]) =>
+    (
+      await git(vault.root, "commit-tree", treeHash, "-m", message, ...parents.flatMap((p) => ["-p", p]))
+    ).trim();
+  const one = await commit(await inOddFolder(text), "One");
+  const edited = text.replace("priority: medium", "priority: high");
+  const two = await commit(await inOddFolder(edited), "Two", one);
+  await git(vault.root, "update-ref", "HEAD", await commit(now, "Moved", two));
+
+  assert.deepEqual(await historyOf(vault, "SA-1"), [
+    `renamed ${odd}/items/SA-1 > SA-1 priority=medium`,
+    "modified SA-1 priority=high",
+    "added SA-1",
+  ]);
+});
+
+test("paths git quotes are read as they are, in lists and in patches", () => {
+  const [a, b, hash] = ["1".repeat(40), "2".repeat(40), "c".repeat(40)];
+  const names = ['we"ird.md', "tab\there.md", "new\nline.md", "back\\slash.md", "d".repeat(40)];
+  assert.deepEqual(
+    parseRawLog(
+      `\0${hash}\0\n${names.map((n) => `:100644 100644 ${a} ${b} M\0items/${n}\0`).join("")}`,
+    ),
+    names.map((n) => ({ hash, status: "M", before: a, after: b, path: `items/${n}` })),
+  );
+
+  const patch = (from: string, to: string) =>
+    `\0${hash}\0Test\x002026-08-04T09:50:00+01:00\0Subject\n${[
+      `diff --git ${from.replace("^", "a/")} ${to.replace("^", "b/")}`,
+      "old mode 100644",
+      "new mode 100755",
+      ...(from === to ? [] : [`rename from ${from.replace("^", "")}`, `rename to ${to.replace("^", "")}`]),
+      "",
+    ].join("\n")}`;
+  const read = (from: string, to: string) => {
+    const { path: p, fromPath } = parseGitLog(patch(from, to))[0]!.files[0]!;
+    return [fromPath, p];
+  };
+  assert.deepEqual(read('"^items/we\\"ird.md"', "^items/A-1.md"), ['items/we"ird.md', "items/A-1.md"]);
+  assert.deepEqual(read('"^items/a\\tb\\nc.md"', '"^items/d\\\\101.md"'), [
+    "items/a\tb\nc.md",
+    "items/d\\101.md",
+  ]);
+  assert.deepEqual(read('"^items/\\303\\251\\001.md"', '"^items/\\303\\251\\001.md"'), [
+    undefined,
+    "items/é\x01.md",
+  ]);
+});
+
 // ------------------------------------------- a vault inside a larger repository
+
+for (const [name, before, after] of [
+  ["renamed inside its repository", "notes/vault", "kept/my tasks [x]"],
+  ["moved from the top of its repository into a folder", "", "vault"],
+  ["moved from a folder to the top of its repository", "vault", ""],
+] as const) {
+  test(`a vault ${name} keeps its items' history`, async () => {
+    const top = await repo();
+    await fs.writeFile(path.join(top, "NOTES.txt"), "Unrelated\n");
+    await commitAll(top, "Unrelated notes");
+    const old = await Vault.init(path.join(top, before), { git: true });
+    await old.createProject({ key: "SA", name: "Sessions" });
+    // Near-identical, so that only the id says which file became which.
+    await old.createItem({ project: "SA", summary: "Release", description: CHECKLIST });
+    await old.createItem({ project: "SA", summary: "Release", description: CHECKLIST });
+    await old.updateItem("SA-2", { priority: "high" });
+    await old.renameProject("SA", "NEW");
+
+    await fs.mkdir(path.join(top, after), { recursive: true });
+    for (const entry of await fs.readdir(old.root)) {
+      if ([".git", "NOTES.txt", after.split("/")[0]].includes(entry)) continue;
+      await fs.rename(path.join(old.root, entry), path.join(top, after, entry));
+    }
+    await commitAll(top, "Move the vault");
+    const vault = await Vault.open(path.join(top, after), { git: true });
+    await vault.updateItem("NEW-2", { priority: "low" });
+
+    const from = { "notes/vault": "../../notes/vault/items", "": "../items", vault: "vault/items" }[
+      before
+    ];
+    assert.deepEqual(await historyOf(vault, "NEW-2"), [
+      "modified NEW-2 priority=low",
+      `renamed ${from}/NEW-2 > NEW-2`,
+      "renamed SA-2 > NEW-2 key=NEW-2 project=NEW",
+      "modified SA-2 priority=high",
+      "added SA-2",
+    ]);
+  });
+}
 
 /** The same writes in any vault, so what its history says can be compared. */
 async function everyKindOfChange(vault: Vault): Promise<void> {
@@ -476,6 +653,7 @@ test("the user's diff settings do not hide what changed, and are left as they ar
     { "diff.noprefix": "true" },
     { "diff.mnemonicPrefix": "true" },
     { "diff.relative": "false" },
+    { "diff.relative": "true" },
   ]) {
     for (const [name, value] of Object.entries(settings)) await git(vault.root, "config", name, value);
     const config = await git(vault.root, "config", "--local", "--list");

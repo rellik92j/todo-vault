@@ -1372,8 +1372,32 @@ out, not reported: its first entry is `added`, like any other item's.
 It costs more git runs, by design: three for an item that was never re-keyed,
 and three more for each re-key the page reaches, plus one for every further 100
 item files deleted in the same commit. Any of them failing fails the whole read.
-A short list would claim that the item starts where the reading stopped. Two
-limits remain. A re-key split over two commits by hand (new file first, old one
+A short list would claim that the item starts where the reading stopped.
+
+Four things the first build of this got wrong, each found in review by comparing
+with `--follow`. An attachment in the trash is under `.trash/items/` too, so only
+the `.md` files directly in the two item folders are read. There is no limit on
+the output of that reading, because a hundred large items passed any fixed one,
+and the failed read emptied the page. The commits come in `--topo-order`: by
+date, git's default, one slow clock among merged branches put an edit after the
+item's creation, where the walk stops. It costs a walk of the whole log for a
+page that would have ended sooner, about 250 ms at 9,000 commits. And the vault's
+own folder can move inside its repository, so the `id` is looked for among the
+item files deleted anywhere in the commit, those in the same folder first. The
+walk keeps its paths from the top of the repository for that, and makes them the
+vault's own only when it reads the patches.
+
+**What `--follow` showed and this does not**, both accepted on purpose:
+
+- An edit made under the old key on another branch, and merged after the re-key
+  (or after a trash and restore). The walk goes on from the commit that moved the
+  file. The vault commits on one branch, and finding these would mean walking
+  every side branch.
+- The older changes of an item, when one commit made by hand both re-keyed it and
+  put another item at its old key. Its history starts at that commit, and the
+  other item's history goes on into its changes. Core never makes such a commit.
+
+Two more limits: a re-key split over two commits by hand (new file first, old one
 deleted later) looks like a copy, and an item with no readable `id` is not
 followed past a re-key.
 
@@ -1387,8 +1411,10 @@ not appear.
 prints them from the top of the repository, so in that nested vault every entry
 came back as some other file, with no key, fields or description change. The
 same happened with a `diff.srcPrefix`, `diff.dstPrefix` or `diff.noprefix` in the
-user's git config. `--relative` and fixed `--src-prefix`/`--dst-prefix` on each
-call settle both, and the user's config is not written to.
+user's git config. `--relative` and fixed `--src-prefix`/`--dst-prefix` settle
+both, and the user's config is not written to. One item's history leaves out
+`--relative` and takes the folder off itself, because an older change can be in
+the folder the vault was in before.
 
 **Everything degrades rather than throws.** Binary blocks, multi-hunk patches
 and unclosed frontmatter each produce a coarser answer with an `unparsed`
