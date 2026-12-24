@@ -1270,6 +1270,8 @@ server.registerTool(
 
 This is the one operation that changes item keys, which are otherwise issued once and never reused. Item numbers and every item's stable 'id' are preserved, and sync.jiraKey is untouched. Anything OUTSIDE the vault that quoted an old key — an email, a Jira issue, a document — will not be updated. Say so when reporting the result.
 
+Refused, with nothing changed, while the project has an item file that cannot be read. The error names each file; fix those first.
+
 Args:
   - from (string, required): current project key
   - to (string, required): new key, 2-10 uppercase letters/digits

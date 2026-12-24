@@ -471,7 +471,12 @@ other projects.
 
 **`renameProject(old, new)`** re-keys the whole project, preserving numbers:
 `ACME-42` becomes `NEW-42`. The counter moves across, so numbers are not
-reissued under the new key either.
+reissued under the new key either. It refuses, before changing anything, while
+`items/` holds an `ACME-*.md` file (in any case) that does not itself read as
+the item its name gives: one that cannot be read or parsed, that declares another
+key, or whose key another file supplied with different content. The error names
+these files. Renaming anyway would leave such a file under a project that no
+longer exists, or delete it.
 
 **`moveItemsToProject(key, target)`** moves an item and its subtree into another
 project, issuing fresh keys there, the way Jira's Move does — a key belongs to a

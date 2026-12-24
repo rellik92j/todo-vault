@@ -4124,6 +4124,18 @@ file is what cannot be restored, the undoing stops there and the rename
 stands, since items without a project are worse than a finished rename that
 reported an error. The error names what was left.
 
+**A rename refuses while it cannot see every item (TV-101).** An item file that
+will not read or parse is not in the index, so a rename used to pass over it and
+leave it under the old key, in a project that was gone. It now refuses before
+writing anything and names the files. Going ahead with a warning was the
+alternative, but the caller would then have to re-key the stray file and every
+reference to it by hand, while fixing the file first costs one edit. The check
+lists the folder rather than reusing the load's errors, so a file that failed to
+open only for a moment is caught too. It reads each file again and compares it
+with the index, because a key in the index does not say which file it came from:
+with a readable `Copy of ACME-2.md` beside a broken `ACME-2.md`, the rename wrote
+the copy's text and deleted the broken file.
+
 **Each key floors the next.** The subtree used to call `allocateKey(target)`
 once per member with no floor. `allocateKey` counts on `.counters.json`
 advancing between calls, and since the create fix that write is allowed to fail
