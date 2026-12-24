@@ -497,12 +497,21 @@ that cannot be read could be a child of an item that moves: it names one as its
 told. (Nothing can be under a subtask, so only the first applies to one.) It also
 refuses while an item that moves has a second file.
 
+Both also refuse, before changing anything, when an item whose references need
+updating was loaded from a file that is not named for it (`Copy of OPS-1.md`
+declaring `OPS-1`), since the update would be written over `OPS-1.md`. And both
+compare each file they replace or remove with what they read under the lock. If
+one was edited in between, the edit is kept, everything else is undone, and the
+error says to try again.
+
 An unreadable file these do not refuse for keeps whatever it says, including a
-`parent`, `dependsOn` or item link that names an old key. Each one that mentions
-an old key, cannot be opened, or does not show which project it is in is named in
-`passedOver` in the move's result, and given to a rename's `onPassedOver`.
-`deleteProject` has a `passedOver` too, with only the files that do not show
-which project they are in.
+`parent`, `dependsOn` or item link that names an old key. It is named, in
+`passedOver` in the move's result or to a rename's `onPassedOver`, if it mentions
+an old key or cannot show that it does not refer to one: it cannot be opened, has
+no complete frontmatter, does not say clearly whether it has a parent, or shows
+no project. A file shows its project by a filename that is a whole key, or by a
+well-formed `key` or `project` in it, when the vault has that project.
+`deleteProject` has a `passedOver` too, with only the files that show no project.
 
 Both preserve every `id`, which is the point of having one: identity survives
 even though the human-facing key does not. `sync.jiraKey` is left alone, because

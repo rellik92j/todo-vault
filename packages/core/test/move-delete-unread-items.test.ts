@@ -266,6 +266,145 @@ test("a rename reports the unreadable files that may still hold an old key", asy
   ]);
 });
 
+// ------------------------------------------------------ from the review of it
+
+/** Run `then` just after the first read of `name`, which is the one under the lock. */
+function afterFirstRead(t: TestContext, vault: Vault, name: string, then: () => Promise<void>): void {
+  const real = fs.readFile.bind(fs) as (...args: unknown[]) => Promise<unknown>;
+  let done = false;
+  const mocked = mock.method(fs, "readFile", async (...args: unknown[]) => {
+    const result = await real(...args);
+    if (String(args[0]) === itemFile(vault, name) && !done) {
+      done = true;
+      await then();
+    }
+    return result;
+  });
+  t.after(() => mocked.mock.restore());
+}
+
+const names = (files: string[] | undefined) => files?.map((line) => line.split(":")[0]).sort();
+
+test("a child in another project that shows no whole frontmatter is named, by a move and a rename", async () => {
+  const shapes: Array<[string, (text: string) => string | Buffer]> = [
+    ["UTF-16", (text) => Buffer.from("\uFEFF" + text, "utf16le")],
+    ["empty", () => ""],
+    ["NULs", (text) => Buffer.alloc(text.length)],
+    ["cut off", (text) => text.slice(0, text.indexOf("parent:"))],
+  ];
+  for (const [shape, change] of shapes) {
+    for (const op of ["move", "rename"]) {
+      const vault = await twoProjects();
+      await vault.createItem({ project: "OPS", summary: "Child", parent: "ACME-1" });
+      const file = itemFile(vault, "OPS-2.md");
+      await fs.writeFile(file, change(await fs.readFile(file, "utf8")));
+      let files: string[] | undefined;
+      if (op === "move") files = (await vault.moveItemsToProject("ACME-1", "OPS")).passedOver;
+      else await vault.renameProject("ACME", "NEW", { onPassedOver: (f) => (files = f) });
+      assert.deepEqual(names(files), ["items/OPS-2.md"], `${op}, ${shape}`);
+    }
+  }
+});
+
+test("a child in another project whose parent is malformed is named", async () => {
+  const vault = await twoProjects();
+  await vault.createItem({ project: "OPS", summary: "Child", parent: "ACME-1" });
+  await edit(vault, "OPS-2.md", "parent: ACME-1", "parent: the epic");
+  const { passedOver } = await vault.moveItemsToProject("ACME-1", "OPS");
+  assert.deepEqual(names(passedOver), ["items/OPS-2.md"]);
+});
+
+test("a file is not placed by something that only looks like a key or a project", async (t) => {
+  const item = (fields: string) => `---\n${fields}\nsummary: Lost\n---\n`;
+  const cases: Array<[string, string, boolean?]> = [
+    ["my note.md", item("key: ACME_9")],
+    ["my note.md", item("key: ACME_9\nthis: [is not valid")],
+    ["my note.md", item("key: TBD\nproject: Acme Corp")],
+    ["my note.md", item("key: TBD\nproject: Acme Corp\nthis: [is not valid")],
+    ["my note.md", item('key: ""')],
+    ["my note.md", item("key: GONE-4")],
+    ["Backup-2 of ACME-2.md", BROKEN],
+    ["Backup-2 of ACME-2.md", BROKEN, true],
+  ];
+  for (const [name, text, unopenable] of cases) {
+    const vault = await twoProjects();
+    await fs.writeFile(itemFile(vault, name), text);
+    const stop = unopenable ? deny(t, vault, name) : () => {};
+    const { passedOver } = await vault.deleteProject("ACME", { cascade: true });
+    stop();
+    assert.deepEqual(names(passedOver), [`items/${name}`], text);
+  }
+
+  const vault = await twoProjects();
+  await fs.writeFile(itemFile(vault, "my note.md"), item("key: ACME_9"));
+  let files: string[] | undefined;
+  await vault.renameProject("ACME", "NEW", { onPassedOver: (f) => (files = f) });
+  assert.deepEqual(names(files), ["items/my note.md"]);
+});
+
+test("a move and a rename refuse rather than write a copy's text over a file that cannot be read", async () => {
+  const vault = await twoProjects();
+  await vault.updateItem("OPS-1", { dependsOn: ["ACME-1"] });
+  await fs.copyFile(itemFile(vault, "OPS-1.md"), itemFile(vault, "Copy of OPS-1.md"));
+  await fs.writeFile(itemFile(vault, "OPS-1.md"), BROKEN);
+  const expected = [
+    /^items\/Copy of OPS-1\.md: it declares key: OPS-1, so it would be written over items\/OPS-1\.md$/m,
+    /^items\/OPS-1\.md: Frontmatter is not valid YAML/m,
+  ];
+  await refuses(vault, () => vault.moveItemsToProject("ACME-1", "OPS"), ...expected);
+  await refuses(vault, () => vault.renameProject("ACME", "NEW"), ...expected);
+  // Nothing in OPS-1 refers to this one.
+  await vault.moveItemsToProject("ACME-3", "OPS");
+});
+
+test("a hand edit made after the locked read is kept, and the re-key undone", async (t) => {
+  for (const name of ["ACME-2.md", "OPS-1.md"]) {
+    for (const op of ["move", "rename"]) {
+      const vault = await twoProjects();
+      await vault.updateItem("OPS-1", { dependsOn: ["ACME-1"] });
+      const before = await filesOf(vault);
+      afterFirstRead(t, vault, name, () => edit(vault, name, "status: todo", "status: blocked"));
+      await assert.rejects(
+        op === "move" ? vault.moveItemsToProject("ACME-1", "OPS") : vault.renameProject("ACME", "NEW"),
+        new RegExp(`items/${name} was changed by something else.*Try again`),
+      );
+      const key = path.join("items", name);
+      const after = await filesOf(vault);
+      assert.match(after[key], /status: blocked/);
+      // Only the edit, and a move's reserved numbers, differ.
+      for (const files of [before, after]) for (const k of [key, ".counters.json"]) delete files[k];
+      assert.deepEqual(after, before);
+      mock.restoreAll();
+
+      if (op === "move") await vault.moveItemsToProject("ACME-1", "OPS");
+      else await vault.renameProject("ACME", "NEW");
+    }
+  }
+});
+
+test("a rename refuses for an item file that appeared after the locked read", async (t) => {
+  const vault = await twoProjects();
+  afterFirstRead(t, vault, "ACME-2.md", () => fs.writeFile(itemFile(vault, "ACME-9.md"), BROKEN));
+  await assert.rejects(vault.renameProject("ACME", "NEW"), /^items\/ACME-9\.md: it appeared just now/m);
+});
+
+test("a move refuses while a healthy file that refers to the item failed to open for a moment", async (t) => {
+  const vault = await twoProjects();
+  await vault.updateItem("OPS-1", { dependsOn: ["ACME-1"] });
+  const before = await filesOf(vault);
+  deny(t, vault, "OPS-1.md", 1);
+  await assert.rejects(vault.moveItemsToProject("ACME-1", "OPS"), /^items\/OPS-1\.md: .*so try again$/m);
+  assert.deepEqual(await filesOf(vault), before);
+});
+
+test("a plain-text file named for the project is refused by name, with one short reason", async () => {
+  const vault = await twoProjects();
+  await fs.writeFile(itemFile(vault, "ACME-notes.md"), "Just some notes\n");
+  const line = /^items\/ACME-notes\.md: it has no frontmatter that can be read$/m;
+  await refuses(vault, () => vault.moveItemsToProject("ACME-1", "OPS"), line);
+  await refuses(vault, () => vault.deleteProject("ACME", { cascade: true }), line);
+});
+
 // --------------------------------------------------------------------- MCP
 
 test("the MCP tools pass on what was passed over", async (t) => {

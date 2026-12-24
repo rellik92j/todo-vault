@@ -59,15 +59,21 @@ export class UndoLog {
   /**
    * Run `change`, which replaces or removes `filePath`, keeping the bytes it
    * had. A file that cannot be read is an error before anything is changed,
-   * since it could not be put back.
+   * since it could not be put back. `check` is given those bytes, and throws to
+   * stop the change if they are not what the caller started from.
    */
-  async change(filePath: string, change: () => Promise<void>, leftover: Leftover = {}): Promise<void> {
+  async change(
+    filePath: string,
+    change: () => Promise<void>,
+    { check, ...leftover }: Leftover & { check?: (before: Buffer) => void } = {},
+  ): Promise<void> {
     let before: Buffer | undefined;
     try {
       before = await fs.readFile(filePath);
     } catch (err) {
       if (!hasErrorCode(err, "ENOENT")) throw err;
     }
+    if (before) check?.(before);
     await change();
     if (before === undefined) {
       this.created(filePath);
