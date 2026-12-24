@@ -35,13 +35,13 @@ function later(t: TestContext, byMs = HOUR): void {
   t.after(() => now.mock.restore());
 }
 
-/** The names of the item files read since the last call. */
-function countReads(t: TestContext, vault: Vault): () => string[] {
+/** The names of the item files (or those in `dir`) read since the last call. */
+function countReads(t: TestContext, vault: Vault, dir = vault.itemsDir): () => string[] {
   let names: string[] = [];
   const real = fs.readFile.bind(fs) as (...args: unknown[]) => Promise<unknown>;
   const read = mock.method(fs, "readFile", async (...args: unknown[]) => {
     const file = String(args[0]);
-    if (path.dirname(file) === vault.itemsDir) names.push(path.basename(file));
+    if (path.dirname(file) === dir) names.push(path.basename(file));
     return real(...args);
   });
   t.after(() => read.mock.restore());
@@ -203,8 +203,11 @@ test("a file dated in the future is read every time", async (t) => {
   assert.deepEqual(reads(), ["ACME-2.md", "ACME-2.md"]);
 });
 
-for (const missing of [{ ino: 0n }, { ctimeNs: 0n }]) {
-  test(`a file whose stat has no ${Object.keys(missing)[0]} is read every time`, async (t) => {
+// 1601 is where Windows counts from, so a time it does not have can come out as that.
+const YEAR_1601_NS = -11_644_473_600_000_000_000n;
+for (const missing of [{ ino: 0n }, { ctimeNs: 0n }, { ctimeNs: YEAR_1601_NS }]) {
+  const [field, value] = Object.entries(missing)[0];
+  test(`a file whose stat has no ${field} (${value}) is read every time`, async (t) => {
     const vault = await vaultOf(2);
     later(t);
     replaceStat(t, vault.itemPath("ACME-1"), (stat) => statWith(stat, missing));
@@ -245,6 +248,42 @@ test("a vault on a network path reads every file on every load", async (t) => {
   const reads = countReads(t, vault);
   await vault.load();
   assert.deepEqual(reads(), ["ACME-1.md", "ACME-2.md"]);
+});
+
+for (const folder of ["items", "projects"] as const) {
+  test(`a ${folder}/ that is a link to a network path is read in full on every load`, async (t) => {
+    const vault = await vaultOf(2);
+    later(t);
+    await vault.load();
+    const linked = folder === "items" ? vault.itemsDir : vault.projectsDir;
+    const real = fs.realpath.bind(fs) as (...args: unknown[]) => Promise<string>;
+    const realpath = mock.method(fs, "realpath", async (...args: unknown[]) =>
+      String(args[0]) === linked ? `\\\\server\\share\\${folder}` : real(...args),
+    );
+    t.after(() => realpath.mock.restore());
+    const itemReads = countReads(t, vault);
+    const projectReads = countReads(t, vault, vault.projectsDir);
+    await vault.load();
+    // The other folder is on this machine, so its files still go by their stat.
+    assert.deepEqual(itemReads(), folder === "items" ? ["ACME-1.md", "ACME-2.md"] : []);
+    assert.deepEqual(projectReads(), folder === "projects" ? ["ACME.md"] : []);
+  });
+}
+
+test("a folder that was missing at the first load does not leave every later one reading everything", async (t) => {
+  const { root, projectsDir } = await vaultOf(2);
+  const aside = `${projectsDir}-aside`;
+  await fs.rename(projectsDir, aside);
+  later(t);
+  const vault = await Vault.open(root);
+  assert.deepEqual([vault.lastLoad.items, vault.lastLoad.projects, vault.lastLoad.errors], [2, 0, []]);
+  await fs.rename(aside, projectsDir);
+  const itemReads = countReads(t, vault);
+  const projectReads = countReads(t, vault, projectsDir);
+  await vault.load();
+  assert.deepEqual([itemReads(), projectReads()], [[], ["ACME.md"]]);
+  await vault.load();
+  assert.deepEqual([itemReads(), projectReads()], [[], []]);
 });
 
 test("a file that will not parse is reported by every load, and never shown as it was before", async (t) => {
@@ -358,7 +397,7 @@ for (const folder of ["items", "projects"] as const) {
 
     const found = await vault.load();
     assert.equal(found.errors.length, 1);
-    assert.match(found.errors[0], new RegExp(`^${folder}: the folder could not be listed.*EACCES`));
+    assert.match(found.errors[0], new RegExp(`^${folder}: the folder could not be listed.*still stands.*EACCES`));
     assert.deepEqual([found.items, found.projects], [2, 1]);
     assert.equal(vault.getItem("ACME-1").summary, "Item 1");
     assert.equal(vault.getProject("ACME").name, "Acme");
@@ -375,7 +414,9 @@ test("a vault opened while items/ cannot be listed says so, rather than looking 
   const { root, itemsDir } = await vaultOf(2);
   const stop = denyListing(t, itemsDir);
   const vault = await Vault.open(root);
-  assert.match(vault.lastLoad.errors[0], /^items: the folder could not be listed/);
+  assert.match(vault.lastLoad.errors[0], /^items: the folder could not be listed.*EACCES/);
+  assert.doesNotMatch(vault.lastLoad.errors[0], /still stands/, "nothing was loaded before");
+  assert.doesNotMatch((await vault.load()).errors[0], /still stands/, "nor by the load that failed");
   stop();
   await vault.load();
   assert.equal(vault.lastLoad.items, 2);

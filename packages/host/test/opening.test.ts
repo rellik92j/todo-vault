@@ -131,6 +131,151 @@ test("a change made after the opening load and before the watcher starts is repo
   }
 });
 
+test("a change shown by a snapshot and undone before the watcher is ready is reported", async (t) => {
+  for (const how of ["snapshot", "reload", "changed event"] as const) {
+    await t.test(how, async () => {
+      const { dir, outside } = await seeded(2);
+      const svc = new VaultService();
+      try {
+        const startWatcher = holdWatcher(svc);
+        const seen: VaultSnapshot[] = [];
+        svc.onChanged((snap) => seen.push(snap));
+        await svc.open(dir);
+
+        const file = path.join(dir, "items", "ACME-2.md");
+        const before = await fs.readFile(file, "utf8");
+        await outside.updateItem("ACME-2", { summary: "Soon undone" });
+        const shown =
+          how === "snapshot" ? await svc.snapshot()
+          : how === "reload" ? await svc.reload()
+          : (await internals(svc).emitSnapshot(), seen[0]);
+        assert.ok(shown.items.some((i) => i.summary === "Soon undone"));
+        seen.length = 0;
+        await fs.writeFile(file, before);
+
+        // The disk is now as open() found it, but not as the host last saw it.
+        startWatcher();
+        await until(() => seen.length > 0, "an event for the undone change", 30_000);
+        assert.ok(!seen[0].items.some((i) => i.summary === "Soon undone"));
+      } finally {
+        await finish({ svc, dir });
+      }
+    });
+  }
+});
+
+test("a change that only one caller was shown is still sent to every listener", { timeout: 60_000 }, async () => {
+  const { dir, outside } = await seeded(2);
+  const svc = new VaultService();
+  try {
+    const startWatcher = holdWatcher(svc);
+    const checked = checkDone(svc);
+    const seen: VaultSnapshot[] = [];
+    svc.onChanged((snap) => seen.push(snap));
+    await svc.open(dir);
+    await outside.updateItem("ACME-2", { summary: "Changed while opening" });
+    // A view fed by open() and by events has not heard of what this returned.
+    await svc.snapshot();
+    startWatcher();
+    await checked;
+    assert.equal(seen.length, 1);
+    assert.ok(seen[0].items.some((i) => i.summary === "Changed while opening"));
+  } finally {
+    await finish({ svc, dir });
+  }
+});
+
+test("a change already sent as an event is not sent again when the watcher is ready", { timeout: 60_000 }, async () => {
+  const { dir, outside } = await seeded(2);
+  const svc = new VaultService();
+  try {
+    const startWatcher = holdWatcher(svc);
+    const checked = checkDone(svc);
+    let events = 0;
+    svc.onChanged(() => events++);
+    await svc.open(dir);
+    await outside.updateItem("ACME-2", { summary: "Changed while opening" });
+    await internals(svc).emitSnapshot();
+    assert.equal(events, 1);
+    startWatcher();
+    await checked;
+    assert.equal(events, 1);
+  } finally {
+    await finish({ svc, dir });
+  }
+});
+
+/** Make the next listing of the scratch pad fail, as a folder another program holds does. */
+function failScratchOnce(t: TestContext): void {
+  const real = Vault.prototype.listScratch;
+  let failed = false;
+  const list = mock.method(Vault.prototype, "listScratch", async function (this: Vault, ...args: Parameters<typeof real>) {
+    if (failed) return real.apply(this, args);
+    failed = true;
+    throw Object.assign(new Error("EBUSY: resource busy"), { code: "EBUSY" });
+  });
+  t.after(() => list.mock.restore());
+}
+
+test("a vault whose opening snapshot fails is still watched", async (t) => {
+  const { dir, outside } = await seeded(2);
+  const svc = new VaultService();
+  try {
+    failScratchOnce(t);
+    let ready = false;
+    void checkDone(svc).then(() => (ready = true));
+    const seen: VaultSnapshot[] = [];
+    svc.onChanged((snap) => seen.push(snap));
+    await assert.rejects(svc.open(dir), /EBUSY/);
+
+    // What the desktop app does next: the vault is open, so its page asks for it.
+    assert.equal(svc.isOpen, true);
+    assert.equal((await svc.snapshot()).items.length, 2);
+    await until(() => ready, "the watcher to be ready", 30_000);
+    assert.equal(seen.length, 0, "the snapshot since then was current");
+    await outside.updateItem("ACME-2", { summary: "Changed later" });
+    await until(() => seen.length > 0, "an event for the change", 30_000);
+    assert.ok(seen[0].items.some((i) => i.summary === "Changed later"));
+  } finally {
+    await finish({ svc, dir });
+  }
+});
+
+test("a vault whose opening snapshot fails is sent once the watcher is ready, if nobody has asked for it", async (t) => {
+  const { dir } = await seeded(2);
+  const svc = new VaultService();
+  try {
+    failScratchOnce(t);
+    const seen: VaultSnapshot[] = [];
+    svc.onChanged((snap) => seen.push(snap));
+    await assert.rejects(svc.open(dir), /EBUSY/);
+    await until(() => seen.length > 0, "the vault", 30_000);
+    assert.equal(seen[0].items.length, 2);
+  } finally {
+    await finish({ svc, dir });
+  }
+});
+
+test("closing while the opening snapshot is failing starts no watcher", async (t) => {
+  const { dir } = await seeded(1);
+  const svc = new VaultService();
+  try {
+    const start = mock.method(internals(svc), "startWatching");
+    let closing: Promise<void> | undefined;
+    const list = mock.method(Vault.prototype, "listScratch", async () => {
+      closing = svc.close();
+      throw new Error("EBUSY: resource busy");
+    });
+    t.after(() => list.mock.restore());
+    await assert.rejects(svc.open(dir), /EBUSY/);
+    await closing;
+    assert.equal(start.mock.callCount(), 0);
+    assert.equal(internals(svc).watcher, undefined);
+  } finally {
+    await finish({ svc, dir });
+  }
+});
+
 test("open() reports a file that will not parse, from the one load it makes", async () => {
   const { dir } = await seeded(1);
   const svc = new VaultService();

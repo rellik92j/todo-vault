@@ -312,8 +312,6 @@ export class Vault {
    */
   private keptItems: ReadonlyMap<string, Kept<ParsedFile<Item>>> = new Map();
   private keptProjects: ReadonlyMap<string, Kept<ParsedFile<Project>>> = new Map();
-  /** Whether `load()` may go by a file's stat in this vault. Worked out once, by the first load. */
-  private statsTrusted?: Promise<boolean>;
   private lastCommitError?: string;
   /** Set inside freshWrite, so a nested write knows the lock is already held. */
   private readonly writing = new AsyncLocalStorage<true>();
@@ -583,14 +581,19 @@ export class Vault {
     options: { projectsOnly?: boolean; from?: "disk" | "changed" | "disk, keeping" } = {},
   ): Promise<IndexRead> {
     const from = options.from ?? "disk";
-    const keep = from !== "disk" && (await (this.statsTrusted ??= statsAreTrusted(this.root)));
-    const reuse = <T>(kept: ReadonlyMap<string, Kept<T>>) =>
-      keep ? (from === "changed" ? kept : new Map<string, Kept<T>>()) : undefined;
+    const reuse = async <T>(dir: string, kept: ReadonlyMap<string, Kept<T>>) => {
+      if (from === "disk" || !(await statsAreTrusted(dir))) return undefined;
+      return from === "changed" ? kept : new Map<string, Kept<T>>();
+    };
 
-    const projectFiles = await readFolder(this.projectsDir, parseProjectFile, reuse(this.keptProjects));
+    const projectFiles = await readFolder(
+      this.projectsDir,
+      parseProjectFile,
+      await reuse(this.projectsDir, this.keptProjects),
+    );
     const itemFiles: FolderRead<ParsedFile<Item>> = options.projectsOnly
       ? { files: [], kept: new Map() }
-      : await readFolder(this.itemsDir, parseItemFile, reuse(this.keptItems));
+      : await readFolder(this.itemsDir, parseItemFile, await reuse(this.itemsDir, this.keptItems));
     if (from !== "disk") {
       if (!projectFiles.unlisted) this.keptProjects = projectFiles.kept;
       if (!itemFiles.unlisted) this.keptItems = itemFiles.kept;
@@ -612,7 +615,8 @@ export class Vault {
     if (found.unlisted !== undefined) {
       const reason = formatZodError(found.unlisted);
       read.unlisted[folder] = reason;
-      read.errors.push(`${folder}: the folder could not be listed, so what was loaded from it before still stands: ${reason}`);
+      const left = this[folder].size ? "what was loaded from it before still stands" : "nothing in it is loaded";
+      read.errors.push(`${folder}: the folder could not be listed, so ${left}: ${reason}`);
     }
     // In folder order, so that of two files declaring one key the same one wins every time.
     for (const file of found.files) {

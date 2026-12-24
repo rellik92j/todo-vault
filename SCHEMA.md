@@ -740,7 +740,8 @@ extension, and the CLI. The defences:
   from its last load. A file whose mtime or ctime is less than 3 seconds old,
   or in the future, is read every time, because two writes within one tick of
   the file system's clock leave the same stat. So is every file where there is
-  no inode or ctime to go by, and in a vault on a Windows network path. This is
+  no inode or ctime to go by, and in an `items/` or `projects/` that is on a
+  Windows network path or links to one. This is
   each process's own memory, and nothing about it is on disk. Any writer is
   noticed that leaves its file with a different stat, which a build of any age
   does, since it replaces the file. If a tool ever changed a file and left all
@@ -749,7 +750,7 @@ extension, and the CLI. The defences:
   not written back: everything under the write lock is read from disk.
 - **A folder that cannot be listed is not an empty one.** If `items/` or
   `projects/` exists and cannot be read, `load()` says so in its `errors` and
-  keeps what it had loaded from it. A write that has to re-read that whole
+  keeps what it had loaded from it, if anything. A write that has to re-read that whole
   folder is refused.
 - **A write lock, and a fresh read under it.** Every write to an existing
   item rewrites the whole file, so it must start from the file as it is now.

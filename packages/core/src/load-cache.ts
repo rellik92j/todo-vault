@@ -49,16 +49,17 @@ export interface FolderRead<T> {
  * stat cannot promise that, which then has to be read.
  *
  * Every doubt ends in reading. A file system that gives no inode or no ctime
- * is not trusted. Nor is a file dated in the future, whether by a wrong clock,
- * a sync client or a hand: `nowMs` minus its time is negative, so it counts as
- * recent until the clock passes it.
+ * is not trusted; Windows counts from 1601, so a ctime it does not have may
+ * come out as a time before 1970 rather than as 0. Nor is a file dated in the
+ * future, whether by a wrong clock, a sync client or a hand: `nowMs` minus its
+ * time is negative, so it counts as recent until the clock passes it.
  *
  * ctime is what catches a tool that puts the mtime back after changing a file,
  * and the inode what catches a file replaced by a rename, as every write by the
  * vault is.
  */
 export function stampOf(stat: BigIntStats, nowMs: number): string | undefined {
-  if (stat.ino === 0n || stat.ctimeNs === 0n) return undefined;
+  if (stat.ino === 0n || stat.ctimeNs <= 0n) return undefined;
   const settledBefore = BigInt(nowMs - RECENT_MS) * 1_000_000n;
   if (stat.mtimeNs > settledBefore || stat.ctimeNs > settledBefore) return undefined;
   return `${stat.ino}/${stat.size}/${stat.mtimeNs}/${stat.ctimeNs}`;
@@ -126,19 +127,22 @@ export async function readFolder<T>(
 }
 
 /**
- * Whether files under `root` can be told unchanged by their stat at all.
+ * Whether the files in `dir` can be told unchanged by their stat at all.
  *
  * Not on a Windows network path. The client answers a stat there from its own
  * cache for some seconds, so another machine's change could look like none.
  * `realpath` also turns a mapped drive letter into its `\\server\share` path.
- * A root that cannot be resolved is not trusted either.
+ * Asked of `items/` and `projects/` rather than of the vault, since either may
+ * itself be a link to somewhere else, and asked on every load, since either may
+ * be missing now and there later. A folder that cannot be resolved is not
+ * trusted for that load.
  *
  * A network mount on macOS or Linux is not recognised. `load({ full: true })`
  * reads everything there, as everywhere.
  */
-export async function statsAreTrusted(root: string): Promise<boolean> {
+export async function statsAreTrusted(dir: string): Promise<boolean> {
   try {
-    return !isNetworkPath(await fs.realpath(root));
+    return !isNetworkPath(await fs.realpath(dir));
   } catch {
     return false;
   }

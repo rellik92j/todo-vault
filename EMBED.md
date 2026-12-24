@@ -126,9 +126,14 @@ From the release after v0.13.1 (TV-105):
   starts from the file. The `items` array itself is new each time.
 - **`open()` and `init()` may be followed by one `changed` event.** They
   return as soon as the vault is read, before the watcher is ready. Once it is,
-  the service looks again, and sends `changed` if anything differs from what it
-  returned. Before this, a change made in that time was not reported at all.
-  Subscribe before you open.
+  the service looks again, and sends `changed` if anything differs from what
+  they returned, or from a snapshot you were given since. Before this, a change
+  made in that time was not reported at all. Subscribe before you open.
+- **If `open()` rejects while making its snapshot, the vault is still open**, as
+  before, and it is watched. That can happen when another program holds
+  `scratch/` for a moment. `root` says which vault is open, and `snapshot()`
+  tries again. If you have asked for no snapshot by the time the watcher is ready, a
+  `changed` event brings one.
 - **One `changed` event can carry several changes.** Changes that arrive close
   together, or while a write holds the queue, share one reload. Compare
   snapshots rather than counting events.

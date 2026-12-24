@@ -5942,7 +5942,12 @@ The watcher starts after it, since its first scan slowed a second load to second
 at 2,000 items even when that load read nothing. That made an old gap matter: a
 change made while the watcher starts, 1.3 s or more at 600 items, was never
 reported, because `ignoreInitial` takes it for how things were. When the watcher
-is ready the service looks once more, and sends `changed` if anything differs.
+is ready the service looks once more, and sends `changed` if anything differs from
+what a host may be showing: the last snapshot sent to every listener, and the last
+one handed to any caller. Comparing with `open()`'s alone missed a change that a
+later snapshot showed and that was then undone. The watcher starts even when the
+opening snapshot fails, since the vault is open by then and a host may go on
+with it.
 
 **One object per unchanged item.** Loaded items are shared between loads, so one
 changed in place would stay wrong until its file changed. Core does not do that,
