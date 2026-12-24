@@ -502,7 +502,8 @@ updating was loaded from a file that is not named for it (`Copy of OPS-1.md`
 declaring `OPS-1`), since the update would be written over `OPS-1.md`. And both
 compare each file they replace or remove with what they read under the lock. If
 one was edited in between, the edit is kept, everything else is undone, and the
-error says to try again.
+error says to try again. Undoing, for this or any other failure, also leaves a
+file that was edited after the operation wrote it, and the error names it.
 
 An unreadable file these do not refuse for keeps whatever it says, including a
 `parent`, `dependsOn` or item link that names an old key. It is named, in

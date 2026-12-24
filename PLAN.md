@@ -4241,7 +4241,9 @@ catches a readable copy whatever it is called, and names it. A file edited by
 hand after that read is caught later and better: `UndoLog.change` reads each file
 just before replacing or removing it anyway, so a re-key compares that with what
 it started from, and undoes everything if they differ. The old check looked once,
-before the first write, and an edit made during the writes was lost.
+before the first write, and an edit made during the writes was lost. The undo
+has the same rule: it leaves a file that no longer holds what the re-key wrote,
+and names it, since putting the old bytes back would lose that edit instead.
 
 **A move or a project delete refuses as well (TV-119).** A delete uses the
 rename's check. A move asks for less, or one broken file would stop every move

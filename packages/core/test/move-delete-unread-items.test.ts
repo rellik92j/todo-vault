@@ -314,6 +314,77 @@ test("a child in another project whose parent is malformed is named", async () =
   assert.deepEqual(names(passedOver), ["items/OPS-2.md"]);
 });
 
+test("a child in another project with broken YAML and no clear parent is named", async () => {
+  const shapes: Array<[string, string[]?]> = [
+    ["parent: ACME_1"],
+    ["parent: the epic"],
+    ["  parent: ACME_1"],
+    ["parent:\n  ACME_1"],
+    ["type: subtask"],
+    // These say there is no parent, or another one.
+    ["parent:", []],
+    ["parent: # none", []],
+    ["parent: OPS-1", []],
+  ];
+  for (const [line, expected = ["items/OPS-2.md"]] of shapes) {
+    for (const op of ["move", "rename"]) {
+      const vault = await twoProjects();
+      await fs.writeFile(itemFile(vault, "OPS-2.md"), `---\nkey: OPS-2\n${line}\nlabels: [is not valid\n---\n`);
+      let files: string[] | undefined;
+      if (op === "move") files = (await vault.moveItemsToProject("ACME-1", "OPS")).passedOver;
+      else await vault.renameProject("ACME", "NEW", { onPassedOver: (f) => (files = f) });
+      assert.deepEqual(names(files) ?? [], expected, `${op}, ${line}`);
+    }
+  }
+});
+
+test("undoing a re-key leaves a file edited after the re-key wrote it, and names it", async (t) => {
+  for (const op of ["move", "rename"]) {
+    const created = op === "move" ? "OPS-2.md" : "NEW-1.md";
+    for (const edited of ["OPS-1.md", created]) {
+      const vault = await twoProjects();
+      await vault.updateItem("OPS-1", { dependsOn: ["ACME-1"] });
+      const before = await filesOf(vault);
+      // The re-key removes ACME-1.md once every new file is written. Edit one of
+      // those then, and ACME-2.md, whose edit is what stops the re-key.
+      const real = fs.rm.bind(fs) as (...args: unknown[]) => Promise<void>;
+      let done = false;
+      mock.method(fs, "rm", async (...args: unknown[]) => {
+        await real(...args);
+        if (String(args[0]) !== itemFile(vault, "ACME-1.md") || done) return;
+        done = true;
+        await edit(vault, edited, "status: todo", "status: blocked");
+        await edit(vault, "ACME-2.md", "status: todo", "status: blocked");
+      });
+      await assert.rejects(
+        op === "move" ? vault.moveItemsToProject("ACME-1", "OPS") : vault.renameProject("ACME", "NEW"),
+        (err: Error) => {
+          assert.match(err.message, /items\/ACME-2\.md was changed by something else/);
+          const advice =
+            edited === "OPS-1.md"
+              ? "so it still names the new keys"
+              : "so it is a second copy of ACME-1, to be deleted. Copy the edit into items/ACME-1.md first";
+          assert.ok(
+            err.message.includes(`check these by hand: items/${edited} was edited meanwhile and left as it is, ${advice}`),
+            err.message,
+          );
+          return true;
+        },
+      );
+      mock.restoreAll();
+
+      const after = await filesOf(vault);
+      assert.match(after[path.join("items", edited)], /status: blocked/, `${op}, ${edited}`);
+      assert.match(after[path.join("items", "ACME-2.md")], /status: blocked/);
+      for (const name of ["ACME-1.md", "ACME-3.md"]) {
+        assert.equal(after[path.join("items", name)], before[path.join("items", name)]);
+      }
+      // The project of a new file that stays is kept with it.
+      assert.equal(path.join("projects", "NEW.md") in after, edited === "NEW-1.md");
+    }
+  }
+});
+
 test("a file is not placed by something that only looks like a key or a project", async (t) => {
   const item = (fields: string) => `---\n${fields}\nsummary: Lost\n---\n`;
   const cases: Array<[string, string, boolean?]> = [
@@ -348,7 +419,7 @@ test("a move and a rename refuse rather than write a copy's text over a file tha
   await fs.copyFile(itemFile(vault, "OPS-1.md"), itemFile(vault, "Copy of OPS-1.md"));
   await fs.writeFile(itemFile(vault, "OPS-1.md"), BROKEN);
   const expected = [
-    /^items\/Copy of OPS-1\.md: it declares key: OPS-1, so it would be written over items\/OPS-1\.md$/m,
+    /^items\/Copy of OPS-1\.md: it declares key: OPS-1, so rename it to OPS-1\.md, or delete it if items\/OPS-1\.md is/m,
     /^items\/OPS-1\.md: Frontmatter is not valid YAML/m,
   ];
   await refuses(vault, () => vault.moveItemsToProject("ACME-1", "OPS"), ...expected);

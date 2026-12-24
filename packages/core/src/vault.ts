@@ -168,6 +168,8 @@ interface UnreadItem {
   data?: Record<string, unknown>;
   /** Whether its text has a whole frontmatter block, well-formed or not. */
   whole: boolean;
+  /** Whether its text leaves open whether the item has a parent, or which. */
+  parentUnclear: boolean;
   /** It failed when the index was read, but reads as an item now. */
   readableNow: boolean;
   /** What it gives for these fields, in upper case, as far as its text shows. */
@@ -3005,7 +3007,7 @@ export class Vault {
         }
         // If undoing has to keep an item under the new key, it keeps the
         // project file with it, so the item is not left without a project.
-        undo.created(this.projectPath(newKey), {
+        undo.created(this.projectPath(newKey), projectText(renamed), {
           keepIfLeft: [...mapping.values()].map((k) => this.itemPath(k)),
           kept: "as the project of what is still in it",
         });
@@ -3018,10 +3020,12 @@ export class Vault {
         // rather than go back to a project that no longer exists.
         await undo.change(oldPath, () => fs.rm(oldPath, { force: true }), {
           stop: true,
-          stuck:
-            `so nothing else was undone: project ${newKey} holds every item, reference and attachment, ` +
-            `and only .counters.json still counts under ${oldKey}, so numbers of items deleted earlier ` +
-            `can be handed out again under ${newKey}`,
+          stuck: (_left, edited) =>
+            edited
+              ? undefined
+              : `so nothing else was undone: project ${newKey} holds every item, reference and attachment, ` +
+                `and only .counters.json still counts under ${oldKey}, so numbers of items deleted earlier ` +
+                `can be handed out again under ${newKey}`,
         });
         this.projects.delete(oldKey);
         this.projects.set(newKey, renamed);
@@ -3126,7 +3130,7 @@ export class Vault {
         // Nothing goes under a subtask.
         subtree[0].type !== "subtask" &&
         [...projects].some((p) => belongsTo(p, unread)) &&
-        (!data || parentUnclear(data));
+        (!data || unread.parentUnclear);
       if (tied || couldBeChild) left.push(unread.line);
       else others.push(unread);
     }
@@ -3163,7 +3167,7 @@ export class Vault {
         item.links.some((l) => l.type === "item" && keys.has(l.target));
       const source = this.itemFiles.declaring.get(item.key)?.at(-1);
       if (!refers || source === undefined || fileKey(source) === item.key) continue;
-      left.push(`items/${source}: it declares key: ${item.key}, so it would be written over items/${item.key}.md`);
+      left.push(`items/${source}: it declares key: ${item.key}, so rename it to ${item.key}.md, or delete it if items/${item.key}.md is the one to keep`);
       left.push(...unread.filter((u) => fileKey(u.name) === item.key).map((u) => u.line));
     }
 
@@ -3484,6 +3488,10 @@ export class Vault {
    *   are in the folder named after the new one.
    * - An item that refers to a re-keyed one: it still names the new key.
    *
+   * The same is left, and named, by a file that was edited after `fn` wrote or
+   * removed it, since undoing would lose the edit. Only for the old project
+   * file is the rest still undone, as there is a project for the items then.
+   *
    * No item or attachment is lost in any of these. The index is read again
    * from disk, so it shows what is there. The next write in the vault commits
    * whatever was left.
@@ -3641,22 +3649,24 @@ export class Vault {
     );
     const claimed = new Set<string>();
     for (const item of claims) {
+      let written: Item;
       try {
-        await this.writeAndIndex(item, true);
+        written = await this.writeAndIndex(item, true);
       } catch (err) {
         throw hasErrorCode(err, "EEXIST") ? new KeyTakenError(item.key) : err;
       }
       const { oldKey, oldPath } = homeOf.get(item.key) as { oldKey: string; oldPath: string };
-      undo.created(this.itemPath(item.key), {
+      undo.created(this.itemPath(item.key), itemText(written), {
         keepIfLeft: [oldPath],
         kept:
           `as the only copy of ${oldKey}: references between it and other items may name keys ` +
           "that no longer exist",
-        stuck: (left) =>
-          left.has(this.attachmentDir(item.key))
+        stuck: (left, edited) =>
+          (left.has(this.attachmentDir(item.key))
             ? `so it is a second copy of ${oldKey}, but do not delete it before moving attachments/${item.key} ` +
               `back to attachments/${oldKey}: that folder is the only one, and would be deleted with it`
-            : `so it is a second copy of ${oldKey}, to be deleted`,
+            : `so it is a second copy of ${oldKey}, to be deleted`) +
+          (edited ? `. Copy the edit into items/${oldKey}.md first` : ""),
       });
       claimed.add(item.key);
     }
@@ -3665,9 +3675,7 @@ export class Vault {
       if (claimed.has(item.key)) continue;
       await undo.change(
         this.itemPath(item.key),
-        async () => {
-          await this.writeAndIndex(item);
-        },
+        async () => itemText(await this.writeAndIndex(item)),
         { stuck: "so it still names the new keys", check: check(this.itemPath(item.key)) },
       );
     }
@@ -4523,24 +4531,14 @@ export class Vault {
    * race for a key into a retry rather than an overwritten item.
    */
   private async writeItem(item: Item, exclusive = false): Promise<void> {
-    const { description, ...frontmatter } = item;
-    const text = serializeFrontmatter(
-      frontmatter as unknown as Record<string, unknown>,
-      description,
-      FRONTMATTER_ORDER,
-    );
+    const text = itemText(item);
     const target = this.itemPath(item.key);
     await (exclusive ? createFileExclusive(target, text) : writeFileAtomic(target, text));
   }
 
   /** `exclusive` refuses to replace a file already there, as for `writeItem`. */
   private async writeProject(project: Project, exclusive = false): Promise<void> {
-    const { description, ...frontmatter } = project;
-    const text = serializeFrontmatter(
-      frontmatter as unknown as Record<string, unknown>,
-      description,
-      PROJECT_FRONTMATTER_ORDER,
-    );
+    const text = projectText(project);
     const target = this.projectPath(project.key);
     await (exclusive ? createFileExclusive(target, text) : writeFileAtomic(target, text));
   }
@@ -4680,6 +4678,14 @@ function parseItemFile(raw: string): ParsedFile<Item> {
   return { value, unknown: unknownFrontmatterKeys("item", data) };
 }
 
+function itemText({ description, ...frontmatter }: Item): string {
+  return serializeFrontmatter(frontmatter as Record<string, unknown>, description, FRONTMATTER_ORDER);
+}
+
+function projectText({ description, ...frontmatter }: Project): string {
+  return serializeFrontmatter(frontmatter as Record<string, unknown>, description, PROJECT_FRONTMATTER_ORDER);
+}
+
 function parseProjectFile(raw: string): ParsedFile<Project> {
   const { data, body } = parseFrontmatter(raw);
   const value = { ...ProjectSchema.parse(data), description: body };
@@ -4712,16 +4718,28 @@ function isUnplaced({ name, says }: UnreadItem, projects: ReadonlyMap<string, Pr
 }
 
 /** Frontmatter that does not say whether the item has a parent, or which. */
-function parentUnclear(data: Record<string, unknown>): boolean {
+function leavesParentUnclear(data: Record<string, unknown>): boolean {
   if (data.parent === undefined || data.parent === null) return data.type === "subtask";
   return !ITEM_KEY_RE.test(String(data.parent));
 }
 
+/**
+ * The same for frontmatter whose YAML will not parse, by its lines. Indented
+ * ones count, since a wrong indent is one way to break it, and so does a value
+ * on the lines below.
+ */
+function linesLeaveParentUnclear(frontmatter: string): boolean {
+  const values = [...frontmatter.matchAll(/^[ \t]*["']?parent["']?[ \t]*:(.*(?:\r?\n[ \t]+(?![\w-]+[ \t]*:)\S.*)*)/gim)]
+    .map((match) => match[1].replace(/(^|\s)#.*/g, "").trim())
+    .filter((value) => value && !/^(?:null|~)$/i.test(value));
+  if (!values.length) return /^[ \t]*type[ \t]*:[ \t]*["']?subtask\b/im.test(frontmatter);
+  return values.some((value) => !/^["']?[A-Z][A-Z0-9]{1,9}-\d+\b/i.test(value));
+}
+
 /** Whether an unreadable file could refer to one of `keys`: it says so, or cannot show that it does not. */
 function mayName(unread: UnreadItem, keys: readonly string[], projects: ReadonlyMap<string, Project>): boolean {
-  const { text, whole, data } = unread;
-  if (text === undefined || !whole || isUnplaced(unread, projects)) return true;
-  if (data && parentUnclear(data)) return true;
+  const { text, whole, parentUnclear } = unread;
+  if (text === undefined || !whole || parentUnclear || isUnplaced(unread, projects)) return true;
   const named = new Set(text.toUpperCase().match(/(?<![A-Z0-9])[A-Z][A-Z0-9]{1,9}-\d+/g));
   return keys.some((key) => named.has(key));
 }
@@ -4736,10 +4754,10 @@ function noneIfMissing(err: unknown): string[] {
  * the YAML will not parse, the lines that look like those fields are used: they
  * can show that a file belongs somewhere, never that it does not.
  */
-function whatItSays(text: string | undefined): Pick<UnreadItem, "data" | "whole" | "says"> {
+function whatItSays(text: string | undefined): Pick<UnreadItem, "data" | "whole" | "parentUnclear" | "says"> {
   const says: UnreadItem["says"] = { key: [], project: [], parent: [] };
   const fields = ["key", "project", "parent"] as const;
-  if (text === undefined) return { whole: false, says };
+  if (text === undefined) return { whole: false, parentUnclear: true, says };
   let whole = false;
   try {
     const { data } = parseFrontmatter(text);
@@ -4749,7 +4767,7 @@ function whatItSays(text: string | undefined): Pick<UnreadItem, "data" | "whole"
         const value = data[field];
         if (typeof value === "string") says[field].push(value.trim().toUpperCase());
       }
-      return { data, whole: true, says };
+      return { data, whole: true, parentUnclear: leavesParentUnclear(data), says };
     }
   } catch {
     // Not YAML, so go by its lines.
@@ -4761,7 +4779,7 @@ function whatItSays(text: string | undefined): Pick<UnreadItem, "data" | "whole"
     const line = new RegExp(`^${field}[ \\t]*:[ \\t]*["']?(${value})`, "gim");
     for (const match of frontmatter.matchAll(line)) says[field].push(match[1].toUpperCase());
   }
-  return { whole, says };
+  return { whole, parentUnclear: linesLeaveParentUnclear(frontmatter), says };
 }
 
 /** At most MAX_FILES_NAMED of `lines`, then how many more there are. */
