@@ -279,8 +279,9 @@ export interface HistoryQuery {
    * One item's own changes, back to its creation. It is followed by its `id`
    * through key changes, the trash and restores, and a move of the vault's
    * folder inside its repository. An item it was copied from is not listed, nor
-   * one that had this key before, unless a single commit replaced that one's
-   * file with this one. Left out are changes made on a parallel branch while
+   * one that had this key before, unless a single commit, on any merged branch,
+   * replaced the one's file with the other's: that reads as an `id` edited by
+   * hand. Left out are changes made on a parallel branch while
    * the other one re-keyed, trashed and restored, or moved the item (its
    * vault's folder included), once the two are merged. Mutually exclusive with
    * project.
@@ -3717,8 +3718,9 @@ export class Vault {
             ? [{ blob: older.status === "D" ? older.before : older.after, path: at }]
             : []),
         ]);
+        // Two ids can be one item's, when one was edited by hand.
+        if (source?.path === at || (!source && older?.own)) continue;
         if (!source) return commits; // the item starts here
-        if (source.path === at) continue;
 
         commit.from = source.path;
         file = `:(top,literal)${source.path}`;
@@ -3736,6 +3738,8 @@ export class Vault {
    * had the same path. Two branches that each create an item can give both the
    * same key, and after a merge the log of that path holds both.
    *
+   * `own` is set on a commit whose file holds an `id` known to be the item's.
+   *
    * `tip` is the file's blob where the log starts. Not given for the first
    * path, where it is looked up, and stays undefined for a key that is not live.
    */
@@ -3744,7 +3748,7 @@ export class Vault {
     since: string[],
     tip: string | undefined,
     want: number,
-  ): Promise<ReturnType<typeof parseRawLog>> {
+  ): Promise<Array<RawChange & { hash: string; own?: boolean }>> {
     // The whole log is read only when some of its newest commits are left out,
     // so that a page never depends on how much was asked for.
     for (const limit of [["-n", String(want)], []]) {
@@ -3798,18 +3802,31 @@ export class Vault {
       const id = item === undefined ? idOf(newest) : ids.get(item);
       if (id === undefined) return log; // nothing to tell another item by
 
-      // An id edited by hand is the same item under both, so take the older ids
-      // of its commits too, until there are no more.
+      // An id edited by hand is the same item under both. So when a commit
+      // changed the id and one of the two is the item's, take the other as well,
+      // until there are no more. Both ways round, because the edit can be on a
+      // branch whose file the merge did not keep.
       const own = new Set([id]);
       for (let size = 0; size !== own.size; ) {
         size = own.size;
         for (const c of log) {
-          const was = ids.get(c.before);
-          if (c.status !== "D" && was !== undefined && own.has(ids.get(c.after) ?? "")) own.add(was);
+          const [was, is] = [ids.get(c.before), ids.get(c.after)];
+          if (was === undefined || is === undefined) continue;
+          if (own.has(was) || own.has(is)) own.add(was).add(is);
         }
       }
-      const mine = log.filter((c) => own.has(idOf(c) ?? id));
-      if (whole || mine.length === log.length) return mine;
+      const marked = log.map((c) => ({ ...c, own: own.has(idOf(c) ?? "") }));
+      const mine = marked.filter((c) => c.own || idOf(c) === undefined);
+      if (!whole) {
+        if (mine.length === log.length) return mine;
+        continue;
+      }
+      // An item starts where its file is added. When none of these commits does
+      // that, the id was edited in a merge, which is not in the log, and says
+      // nothing about the commits before it. So leave none of them out.
+      return mine.some((c) => c.status === "A")
+        ? mine
+        : log.map((c) => ({ ...c, own: idOf(c) !== undefined }));
     }
     return []; // not reached: the second round has the whole log
   }

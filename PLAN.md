@@ -1400,7 +1400,17 @@ log gives the blob before and after each commit, and while each one starts from
 what the next older one left, it is one line of changes to one file. Only a break
 in that line, a merge or a reused key, has the `id`s read. When commits are then
 left out, the whole log of the path is read, so that a page does not depend on
-how much was asked for. An `id` edited by hand counts as the same item under both.
+how much was asked for.
+
+An `id` edited by hand still means one item, which core never does but a person
+can. A commit that changed the `id` ties the two together, whichever of them the
+item has now, so an edit on a branch whose file the merge did not keep counts too.
+An `id` edited in a merge commit cannot be seen that way, because merges are not
+in the log. It shows as a history without a commit that added the file, and then
+nothing is left out. In both cases another item's changes can be listed, as
+`--follow` did: when one commit made by hand put another item in the file, also on
+a side branch, or when an item whose `id` was edited in a merge has a key that
+another one had. Other mixes of a hand-edited `id` and a merge are not chased.
 
 **What `--follow` showed and this does not**, both accepted on purpose:
 
@@ -1414,6 +1424,7 @@ how much was asked for. An `id` edited by hand counts as the same item under bot
 - The older changes of an item, when one commit made by hand both re-keyed it and
   put another item at its old key. Its history starts at that commit, and the
   other item's history goes on into its changes. Core never makes such a commit.
+  The same goes for one on a side branch, merged since.
 
 Two more limits: a re-key split over two commits by hand (new file first, old one
 deleted later) looks like a copy, and an item with no readable `id` is not

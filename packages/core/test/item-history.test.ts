@@ -565,6 +565,93 @@ test("an id edited by hand on one branch still lists the changes of both", async
   ]);
 });
 
+// An id edited by hand and a merge, in both parent orders: git lists the two
+// branches the other way round, and the walk meets them in that order.
+for (const into of ["trunk", "side"] as const) {
+  const from = into === "trunk" ? "side" : "trunk";
+  const editId = (text: string) => text.replace(/^id: .*$/m, "id: edited");
+  const rename = (text: string, to: string) => text.replace(/^summary: .*$/m, `summary: ${to}`);
+
+  /** Change SA-1 on the branch checked out, and commit it. */
+  const edit = async (vault: Vault, message: string, change: (text: string) => string) => {
+    await writeItem(vault, "SA-1", change(await readItem(vault, "SA-1")));
+    await commitAll(vault.root, message);
+  };
+  /** Merge, with this as SA-1 whatever git makes of the two sides. */
+  const mergeAs = async (vault: Vault, text: string) => {
+    await git(vault.root, "switch", "-q", into);
+    await git(vault.root, "merge", "-q", "--no-ff", "--no-commit", from).catch(() => undefined);
+    await writeItem(vault, "SA-1", text);
+    await commitAll(vault.root, "Merge");
+  };
+  const subjectsOf = async (vault: Vault) => {
+    await historyOf(vault, "SA-1", [1, 2]);
+    const { entries } = await vault.history({ key: "SA-1", limit: 100 });
+    return entries.map((e) => e.subject).sort();
+  };
+
+  test(`an id edited in the merge of ${from} into ${into} keeps the item's history`, async () => {
+    const vault = await gitVault();
+    await git(vault.root, "branch", "-m", "trunk");
+    await vault.createItem({ project: "SA", summary: "Shared", description: CHECKLIST });
+    await git(vault.root, "branch", "side");
+    await edit(vault, "Trunk edit", (text) => rename(text, "Renamed"));
+    const text = await readItem(vault, "SA-1");
+    await git(vault.root, "switch", "-q", "side");
+    await edit(vault, "Side edit", (t) => t.replace("step 7", "step seven"));
+    await mergeAs(vault, editId(text));
+
+    const older = ["Add SA-1: Shared", "Side edit", "Trunk edit"];
+    assert.deepEqual(await subjectsOf(vault), older);
+    await edit(vault, "A later edit", (t) => rename(t, "Later"));
+    assert.deepEqual(await subjectsOf(vault), ["A later edit", ...older]);
+  });
+
+  test(`an id edited on a side that a merge into ${into} did not keep lists that side`, async () => {
+    const vault = await gitVault();
+    await git(vault.root, "branch", "-m", "trunk");
+    await vault.createItem({ project: "SA", summary: "Shared", description: CHECKLIST });
+    await git(vault.root, "branch", "side");
+    await edit(vault, "Trunk edit", (text) => rename(text, "Renamed"));
+    const text = await readItem(vault, "SA-1");
+    await git(vault.root, "switch", "-q", "side");
+    await edit(vault, "Side id", editId);
+    await edit(vault, "Side edit", (t) => rename(t, "On the side"));
+    await mergeAs(vault, text);
+
+    assert.deepEqual(await subjectsOf(vault), [
+      "Add SA-1: Shared",
+      "Side edit",
+      "Side id",
+      "Trunk edit",
+    ]);
+  });
+
+  test(`an id edited after a cherry-picked creation, merged into ${into}, lists both`, async () => {
+    const vault = await gitVault();
+    await git(vault.root, "branch", "-m", "trunk");
+    await git(vault.root, "switch", "-qc", "side");
+    await vault.createItem({ project: "SA", summary: "Picked", description: CHECKLIST });
+    await git(vault.root, "switch", "-q", "trunk");
+    await fs.writeFile(path.join(vault.root, "NOTES.txt"), "Unrelated\n");
+    await commitAll(vault.root, "Unrelated");
+    await git(vault.root, "cherry-pick", "side");
+    await edit(vault, "Trunk edit", (text) => rename(text, "Renamed"));
+    await git(vault.root, "switch", "-q", "side");
+    await edit(vault, "Side id", editId);
+    await mergeAs(vault, rename(await readItem(vault, "SA-1"), "Renamed"));
+    await edit(vault, "A later edit", (text) => rename(text, "Later"));
+
+    assert.deepEqual(await subjectsOf(vault), [
+      "A later edit",
+      "Add SA-1: Picked",
+      "Add SA-1: Picked",
+      "Side id",
+      "Trunk edit",
+    ]);
+  });
+}
+
 // ------------------------------------------------ large files and odd names
 
 test("an item with a large attachment keeps its history in the trash and out of it", async () => {
