@@ -5994,3 +5994,58 @@ a link to itself, a link to nothing, a file whose read is denied while `stat`
 still works, a Windows-1252 file and a UTF-16 one; and a call that leaves the
 files, `HEAD` and `git status` as they were. The embed smoke test covers both
 halves in the bundled server.
+
+## A load reads only what changed ✅ built
+
+TV-105. At 600 items an edit in the desktop app took 2 to 4 s, and about 85% of
+it was reading every file in the vault, once before the write and once for the
+snapshot after it. The watcher then read them all twice more. Two PRs: the first
+gave a change one load instead of two and let at most one reload wait, and this
+one stopped a load from reading files that had not changed.
+
+**A stat, with a rule for when not to believe it.** `load()` keeps each file's
+inode, size, mtime and ctime with what it parsed to, and reads the file again
+when any of them differ. That alone is not safe: a same-size rewrite straight
+after a stat left all four identical in 1,583 of 2,000 tries on NTFS. So a file
+is only kept once both its times are 3 seconds old, as git treats its index.
+Every doubt ends in a read: a time in the future, a missing inode or ctime, a
+network path. The stat is taken before the read, so a write that lands between
+them is read next time rather than missed for good.
+
+**Never under the write lock.** What a write starts from is always read from the
+file. So the worst a wrong stat can do is show something old, and there is a way
+out: a refresh the user asks for reads everything.
+
+**Considered and not done.** Telling the vault which files the watcher saw change
+would save the stats too, but the watcher misses changes while it starts, and
+the MCP server has none. Parallel reads alone took an edit at 600 items from
+about 1.4 s to 0.5 s, without any of this risk, and are in as well; at 2,000
+items they still left it at 2.4 s. Having a write put its own result in the cache
+would save one read, and would have to be sure no one else wrote in between.
+
+**Opening.** The snapshot `open()` returns now comes from the one load it makes.
+The watcher starts after it, since its first scan slowed a second load to seconds
+at 2,000 items even when that load read nothing. That made an old gap matter: a
+change made while the watcher starts, 1.3 s or more at 600 items, was never
+reported, because `ignoreInitial` takes it for how things were. When the watcher
+is ready the service looks once more, and sends `changed` if anything differs from
+what a host may be showing: the last snapshot sent to every listener, and the last
+one handed to any caller. Comparing with `open()`'s alone missed a change that a
+later snapshot showed and that was then undone. The watcher starts even when the
+opening snapshot fails, since the vault is open by then and a host may go on
+with it.
+
+**One object per unchanged item.** Loaded items are shared between loads, so one
+changed in place would stay wrong until its file changed. Core does not do that,
+and tests run every write and read on frozen items to keep it so. They are not
+frozen in production, where it would turn an embedder's harmless sort into an
+exception.
+
+**A folder that cannot be listed** used to load as an empty one, so a host's
+check before a write saw every item as deleted. It is now an error, and what was
+loaded stays. A write that needs the whole folder is refused, since going ahead
+would mean deleting or re-keying by an index older than the lock.
+
+**Tests.** `load-cache.test.ts` in core and `opening.test.ts` in host count file
+reads, not time. The clock is moved forward rather than the files backward,
+because a ctime cannot be set.

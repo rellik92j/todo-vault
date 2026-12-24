@@ -8,6 +8,7 @@ export {
   SCRATCH_MAX_CHARS,
 } from "./vault.js";
 export { compareByManualRank } from "./ordering.js";
+export type { LoadResult } from "./vault.js";
 export type {
   VaultOptions,
   AgendaBand,

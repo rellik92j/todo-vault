@@ -35,8 +35,13 @@ re-exported here.
   debounced, including the service's own writes. Changes that arrive while a
   reload is still waiting its turn share that reload and its one event. A
   caller that writes gets the result back and asks for `snapshot()` itself.
+  Subscribe before `open`, which may be followed by one event for a change made
+  while the watcher was starting.
+- **Treat snapshots as read-only.** An unchanged item is the same object in each
+  one.
 - **Check before a write** with `refresh()`, then `read(fn)`. It re-reads the
-  vault without the git status a `snapshot()` also gathers.
+  vault without the git status a `snapshot()` also gathers. Both read only the
+  files that changed; `reload()` reads them all.
 - **Call `close()` when the host shuts down, and await it.** It stops the
   watcher, whose handles keep the process busy and, on Windows, hold the
   vault's folders open. It then waits for what is already running to finish:

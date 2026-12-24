@@ -18,6 +18,7 @@ import {
   type RawChange,
 } from "./history.js";
 import { syncedRootFor } from "./links.js";
+import { readFolder, statsAreTrusted, type FolderRead, type Kept } from "./load-cache.js";
 import { parseFrontmatter, serializeFrontmatter } from "./markdown.js";
 import { compareByManualRank } from "./ordering.js";
 import {
@@ -115,6 +116,31 @@ export interface VaultOptions {
    * in rather than the core going looking.
    */
   syncedRoots?: string[];
+}
+
+/** What `load()` found. */
+export interface LoadResult {
+  items: number;
+  projects: number;
+  /** Files that could not be read or parsed, and a folder that could not be listed. */
+  errors: string[];
+  notices: string[];
+}
+
+/** One file as `load()` parsed it. */
+interface ParsedFile<T> {
+  value: T;
+  /** Frontmatter keys this build does not know, kept with it so every load can say so. */
+  unknown: string[];
+}
+
+interface IndexRead {
+  items: Map<string, Item>;
+  projects: Map<string, Project>;
+  errors: string[];
+  notices: string[];
+  /** Folders that exist but could not be listed, with the reason. Their map above is empty and means nothing. */
+  unlisted: { items?: string; projects?: string };
 }
 
 interface Counters {
@@ -326,6 +352,14 @@ export class Vault {
   private items = new Map<string, Item>();
   private projects = new Map<string, Project>();
   private loaded = false;
+  private lastResult: LoadResult = { items: 0, projects: 0, errors: [], notices: [] };
+  /**
+   * What `load()` last parsed each file to, by filename, for the next one to
+   * reuse where the file's stat has not changed (load-cache.ts). The objects in
+   * it are the ones in the index, so nothing may change an item in place.
+   */
+  private keptItems: ReadonlyMap<string, Kept<ParsedFile<Item>>> = new Map();
+  private keptProjects: ReadonlyMap<string, Kept<ParsedFile<Project>>> = new Map();
   private lastCommitError?: string;
   /** Set inside freshWrite, so a nested write knows the lock is already held. */
   private readonly writing = new AsyncLocalStorage<true>();
@@ -440,6 +474,16 @@ export class Vault {
   /**
    * Rebuilds the in-memory index from disk. Cheap enough to call on any file change.
    *
+   * It lists both folders and stats every file, and reads the ones that are
+   * new or whose stat has changed since the last load (TV-105). load-cache.ts
+   * has the rules, which fall back to reading wherever a stat proves nothing.
+   * `full` reads every file whatever its stat says, for a refresh the user
+   * asked for. A load inside a write reads every file too.
+   *
+   * A folder that exists and cannot be listed is reported in `errors`, and the
+   * index keeps what it had from it. Emptying it would tell every caller that
+   * the items had been deleted.
+   *
    * Built into fresh maps and swapped in at the end, rather than clearing the
    * live ones first. Clearing up front left the vault genuinely empty across
    * every `await` in the read below, and a `load()` triggered by the file
@@ -469,14 +513,9 @@ export class Vault {
    * (which holds the lock) swaps at once, since waiting there would wait on
    * itself.
    */
-  async load(): Promise<{
-    items: number;
-    projects: number;
-    errors: string[];
-    notices: string[];
-  }> {
+  async load(options: { full?: boolean } = {}): Promise<LoadResult> {
     const nested = Boolean(this.writing.getStore());
-    let read: Awaited<ReturnType<Vault["readIndex"]>>;
+    let read: IndexRead;
     for (let attempt = 1; ; attempt++) {
       if (!nested) await this.writesSettled();
       const generation = this.writeGeneration;
@@ -486,7 +525,7 @@ export class Vault {
         !nested && attempt >= MAX_LOAD_ATTEMPTS
           ? { items: new Map(this.items), projects: new Map(this.projects) }
           : undefined;
-      read = await this.readIndex();
+      read = await this.readIndex({ from: nested ? "disk" : options.full ? "disk, keeping" : "changed" });
       if (nested || generation === this.writeGeneration) {
         this.swapIndex(read);
         break;
@@ -505,7 +544,18 @@ export class Vault {
         break;
       }
     }
-    return { items: this.items.size, projects: this.projects.size, errors: read.errors, notices: read.notices };
+    this.lastResult = {
+      items: this.items.size,
+      projects: this.projects.size,
+      errors: read.errors,
+      notices: read.notices,
+    };
+    return this.lastResult;
+  }
+
+  /** What the most recent `load()` returned, for a caller that was handed an open vault. */
+  get lastLoad(): LoadResult {
+    return this.lastResult;
   }
 
   /**
@@ -530,7 +580,9 @@ export class Vault {
   private async rereadReplaced(itemKeys: string[], projects: boolean): Promise<string | undefined> {
     try {
       await this.freshWrite(itemKeys, async () => {
-        if (projects) this.projects = (await this.readIndex(true)).projects;
+        if (!projects) return;
+        const read = await this.readIndex({ projectsOnly: true });
+        if (!read.unlisted.projects) this.projects = read.projects;
       });
       return undefined;
     } catch (err) {
@@ -550,63 +602,86 @@ export class Vault {
     while (this.activeWrites > 0 && this.writesIdle) await this.writesIdle.promise;
   }
 
-  /** Swapped in synchronously, so no `await` falls between it and a caller's next step. */
-  private swapIndex(read: { items: Map<string, Item>; projects: Map<string, Project> }): void {
-    this.items = read.items;
-    this.projects = read.projects;
+  /**
+   * Swapped in synchronously, so no `await` falls between it and a caller's
+   * next step. A folder that could not be listed leaves its half as it was.
+   */
+  private swapIndex(read: IndexRead): void {
+    if (!read.unlisted.items) this.items = read.items;
+    if (!read.unlisted.projects) this.projects = read.projects;
     this.loaded = true;
   }
 
-  /** `projectsOnly` skips the items folder, for a write that reads no item (freshWrite "projects"). */
-  private async readIndex(projectsOnly = false): Promise<{
-    items: Map<string, Item>;
-    projects: Map<string, Project>;
-    errors: string[];
-    notices: string[];
-  }> {
-    const errors: string[] = [];
-    // Loaded, but carrying frontmatter keys this build does not know. Kept and
-    // written back (see ItemFrontmatterSchema), so not errors. `vault doctor`
-    // lists them so that a typo in a hand edit is not ignored forever.
-    const notices: string[] = [];
-    const items = new Map<string, Item>();
-    const projects = new Map<string, Project>();
+  /**
+   * Every item and project on disk.
+   *
+   * `from` is where a file whose stat has not changed comes from. `"disk"`, the
+   * default, reads every file and is what everything under the write lock uses:
+   * a write must not start from what an earlier load saw, however sure the stat
+   * is. Only `load()` passes the others, which keep what they read for the next
+   * load: `"changed"` reuses what the last one kept, and `"disk, keeping"` does
+   * not.
+   *
+   * `projectsOnly` skips the items folder, for a write that reads no item
+   * (freshWrite "projects").
+   */
+  private async readIndex(
+    options: { projectsOnly?: boolean; from?: "disk" | "changed" | "disk, keeping" } = {},
+  ): Promise<IndexRead> {
+    const from = options.from ?? "disk";
+    const reuse = async <T>(dir: string, kept: ReadonlyMap<string, Kept<T>>) => {
+      if (from === "disk" || !(await statsAreTrusted(dir))) return undefined;
+      return from === "changed" ? kept : new Map<string, Kept<T>>();
+    };
 
-    const dirs: Array<readonly [string, boolean]> = [[this.projectsDir, true]];
-    if (!projectsOnly) dirs.push([this.itemsDir, false]);
-    for (const [dir, isProject] of dirs) {
-      let entries: string[] = [];
-      try {
-        entries = await fs.readdir(dir);
-      } catch {
-        continue;
-      }
-      for (const entry of entries) {
-        if (!entry.endsWith(".md")) continue;
-        const filePath = path.join(dir, entry);
-        try {
-          const raw = await fs.readFile(filePath, "utf8");
-          const { data, body } = parseFrontmatter(raw);
-          if (isProject) {
-            const parsed = ProjectSchema.parse(data);
-            projects.set(parsed.key, { ...parsed, description: body });
-          } else {
-            const parsed = ItemFrontmatterSchema.parse(data);
-            items.set(parsed.key, { ...parsed, description: body });
-          }
-          const unknown = unknownFrontmatterKeys(isProject ? "project" : "item", data);
-          if (unknown.length) {
-            notices.push(
-              `${path.relative(this.root, filePath)}: field(s) this build does not know: ${unknown.join(", ")}`,
-            );
-          }
-        } catch (err) {
-          errors.push(`${path.relative(this.root, filePath)}: ${formatZodError(err)}`);
-        }
-      }
+    const projectFiles = await readFolder(
+      this.projectsDir,
+      parseProjectFile,
+      await reuse(this.projectsDir, this.keptProjects),
+    );
+    const itemFiles: FolderRead<ParsedFile<Item>> = options.projectsOnly
+      ? { files: [], kept: new Map() }
+      : await readFolder(this.itemsDir, parseItemFile, await reuse(this.itemsDir, this.keptItems));
+    if (from !== "disk") {
+      if (!projectFiles.unlisted) this.keptProjects = projectFiles.kept;
+      if (!itemFiles.unlisted) this.keptItems = itemFiles.kept;
     }
 
-    return { items, projects, errors, notices };
+    const read: IndexRead = { items: new Map(), projects: new Map(), errors: [], notices: [], unlisted: {} };
+    this.collect("projects", projectFiles, read.projects, read);
+    this.collect("items", itemFiles, read.items, read);
+    return read;
+  }
+
+  /** One folder's files into `into`, by key, with its errors and notices added to `read`. */
+  private collect<T extends Item | Project>(
+    folder: "items" | "projects",
+    found: FolderRead<ParsedFile<T>>,
+    into: Map<string, T>,
+    read: IndexRead,
+  ): void {
+    if (found.unlisted !== undefined) {
+      const reason = formatZodError(found.unlisted);
+      read.unlisted[folder] = reason;
+      const left = this[folder].size ? "what was loaded from it before still stands" : "nothing in it is loaded";
+      read.errors.push(`${folder}: the folder could not be listed, so ${left}: ${reason}`);
+    }
+    // In folder order, so that of two files declaring one key the same one wins every time.
+    for (const file of found.files) {
+      const where = path.join(folder, file.name);
+      if ("error" in file) {
+        read.errors.push(`${where}: ${formatZodError(file.error)}`);
+        continue;
+      }
+      const { value, unknown } = file.parsed;
+      into.set(value.key, value);
+      // Loaded, but carrying frontmatter keys this build does not know. Kept and
+      // written back (see ItemFrontmatterSchema), so not errors. `vault doctor`
+      // lists them so that a typo in a hand edit is not ignored forever.
+      if (unknown.length) {
+        read.notices.push(`${where}: field(s) this build does not know: ${unknown.join(", ")}`);
+      }
+    }
   }
 
   /**
@@ -615,9 +690,9 @@ export class Vault {
    *
    * Every item write builds the whole item from the copy in `this.items` and
    * writes all of it back. That copy is as old as this process's last
-   * `load()`: the MCP server reloads before each call, but a full load reads
-   * every file in the vault, and on a vault of a few hundred items that takes
-   * long enough for another process to write one of them after it was read.
+   * `load()`: the MCP server reloads before each call, but a load goes through
+   * every file in the vault, which leaves time for another process to write
+   * one of them after it was looked at.
    * The write then put back the old values of every field it did not mean to
    * touch. That is how a comment on SA-436 undid a claim made 0.3s earlier.
    *
@@ -638,6 +713,8 @@ export class Vault {
    * backlinks or a project's open work and rewrite whatever references it.
    * `"projects"` re-reads only the project files, for a write that touches
    * projects and reads no item (update, unhide, reorder, restore a project).
+   * Both refuse the write if a folder they need cannot be listed, since the
+   * index would then be older than the lock, or empty.
    * An empty list takes the lock and re-reads nothing, for the scratch pad,
    * whose writes read their note from disk already and need only to not
    * interleave with each other.
@@ -664,7 +741,13 @@ export class Vault {
       }
       try {
         if (keys === "all" || keys === "projects") {
-          const read = await this.readIndex(keys === "projects");
+          const read = await this.readIndex({ projectsOnly: keys === "projects" });
+          for (const folder of ["items", "projects"] as const) {
+            const reason = read.unlisted[folder];
+            if (reason) {
+              throw new VaultError(`Nothing was changed: the ${folder} folder could not be listed (${reason}).`);
+            }
+          }
           // Swapped and then fn started with no await between, as below.
           if (keys === "all") this.swapIndex(read);
           else this.projects = read.projects;
@@ -4385,10 +4468,24 @@ const MAX_KEY_ATTEMPTS = 20;
  */
 const MAX_LOAD_ATTEMPTS = 3;
 
+function parseItemFile(raw: string): ParsedFile<Item> {
+  const { data, body } = parseFrontmatter(raw);
+  const value = { ...ItemFrontmatterSchema.parse(data), description: body };
+  return { value, unknown: unknownFrontmatterKeys("item", data) };
+}
+
+function parseProjectFile(raw: string): ParsedFile<Project> {
+  const { data, body } = parseFrontmatter(raw);
+  const value = { ...ProjectSchema.parse(data), description: body };
+  return { value, unknown: unknownFrontmatterKeys("project", data) };
+}
+
 /**
  * The keys where `now` holds a different object than `before` did: entries a
  * write in this process replaced, added or removed since `before` was copied.
- * Used by load()'s last attempt.
+ * Used by load()'s last attempt. A load that reuses an unchanged file's object
+ * does not hide a write from this: a write always puts in an object read under
+ * the lock or built from one, never a kept one.
  */
 function replacedKeys<V>(before: Map<string, V>, now: Map<string, V>): string[] {
   const keys: string[] = [];

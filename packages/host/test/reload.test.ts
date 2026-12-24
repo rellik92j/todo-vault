@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { VaultService, VaultSnapshot } from "../src/index.js";
-import { finish, fixture, type Fixture } from "./helpers.js";
+import { finish, fixture, stopWatchingFully, type Fixture } from "./helpers.js";
 
 /**
  * How many times a change makes the service read the whole vault (TV-105).
@@ -24,7 +24,7 @@ interface Watched extends Fixture {
 
 async function watched(): Promise<Watched> {
   const f = await fixture();
-  await f.svc.stopWatching();
+  await stopWatchingFully(f.svc);
   const seen: VaultSnapshot[] = [];
   f.svc.onChanged((snap) => seen.push(snap));
   let loads = 0;
