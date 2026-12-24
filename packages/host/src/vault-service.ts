@@ -65,6 +65,9 @@ export interface VaultServiceOptions {
   log?: (message: string, err: unknown) => void;
 }
 
+/** What `refresh` reports back: core's own answer from `Vault.load()`. */
+export type RefreshResult = Awaited<ReturnType<Vault["load"]>>;
+
 /** What every entry point of a closed VaultService refuses with. */
 function closedError(): VaultError {
   return new VaultError("This VaultService is closed; create a new one to open a vault.");
@@ -227,6 +230,23 @@ export class VaultService extends EventEmitter {
     return this.snapshot();
   }
 
+  /**
+   * Bring the in-memory vault up to date with the disk, and nothing more: no
+   * git status and no snapshot (TV-105). It is for a host that checks an item
+   * just before it writes, and then reads the item with `read()`. `snapshot()`
+   * does that too, but runs four `git` commands the check has no use for.
+   *
+   * Queued like a snapshot, so it waits for writes already queued. It sends no
+   * `changed` event. The watcher still sends one for whatever this picked up,
+   * so views fed by `onChanged` are not left behind.
+   *
+   * Resolves to what core's `load()` found: how many items and projects, the
+   * files that would not parse (`errors`), and `notices`.
+   */
+  refresh(): Promise<RefreshResult> {
+    return this.serialize(async () => this.requireVault().load());
+  }
+
   private requireVault(): Vault {
     if (!this.vault) throw new Error("No vault is open");
     return this.vault;
@@ -345,13 +365,24 @@ export class VaultService extends EventEmitter {
     });
   }
 
+  /**
+   * Set while a watcher reload is queued and has not begun reading (TV-105).
+   *
+   * Changes arriving then need no reload of their own, since that one reads
+   * after them. Each used to queue one, and every write waited behind them all.
+   */
+  private reloadWaiting = false;
+
+  /** Reload and send `changed`. At most one of these runs while one more waits. */
   private async emitSnapshot(): Promise<void> {
-    if (!this.vault || this.closed) return;
+    if (!this.vault || this.closed || this.reloadWaiting) return;
+    this.reloadWaiting = true;
     try {
-      // One queue slot for the whole thing, not one per step: `readSnapshot`
-      // reloads for itself, and re-entering `serialize` here would deadlock.
-      const snapshot = await this.serialize(async () => {
-        await this.requireVault().load();
+      // `readSnapshot` loads the vault itself, so nothing here does.
+      const snapshot = await this.serialize(() => {
+        // Before the first read, not after the last: a change that lands while
+        // this is reading may be missed by it, and has to queue another.
+        this.reloadWaiting = false;
         return this.readSnapshot();
       });
       // A reload that was running when close() came still finishes, inside

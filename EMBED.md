@@ -89,8 +89,8 @@ typed list of its members; by name, they are:
 - `new VaultService(options?)`, where `options` is `{ log?: (message, err) => void }`.
 - static `looksLikeVault(root)` and `isEmptyish(root)`.
 - the vault: `root`, `isOpen` (getters), `open`, `init`, `reload`, `snapshot`,
-  `onChanged(listener)` (returns an unsubscribe function), `close` (below),
-  `stopWatching`,
+  `refresh` (below), `onChanged(listener)` (returns an unsubscribe function),
+  `close` (below), `stopWatching`,
   `useSyncedRoots`, `syncedRootFor`, `read(fn)` (runs `fn` against the open
   core `Vault`).
 - agent sessions: `prime(opts)`, below.
@@ -108,10 +108,38 @@ typed list of its members; by name, they are:
 
 The source also exports these types, which `host.d.cts` carries:
 `VaultServiceOptions`, `VaultSnapshot`, `ProjectSummary`, `AgendaView`,
-`AgendaScope`, `AttachPathsResult`, `RelatedItems`, `LinkRow`, and, for
-`prime`, `SessionStart`, `SessionStartOptions`, `HeldItem`, `ReviewRequest`
-and `AgentMatch`, and, for `getDependencies`, `ItemDependencies` and
-`DependencyRow`.
+`AgendaScope`, `AttachPathsResult`, `RefreshResult`, `RelatedItems`,
+`LinkRow`, and, for `prime`, `SessionStart`, `SessionStartOptions`,
+`HeldItem`, `ReviewRequest` and `AgentMatch`, and, for `getDependencies`,
+`ItemDependencies` and `DependencyRow`.
+
+#### `refresh()`
+
+`refresh(): Promise<RefreshResult>` re-reads the vault from disk into memory,
+and does nothing else (TV-105). Use it to check an item just before a write,
+then read the item with `read(fn)`. `snapshot()` also gives a fresh read, but
+it runs four `git` commands and lists the trash and the scratch pad as well.
+
+```ts
+await service.refresh();
+const item = service.read((v) => (v.hasItem(key) ? v.getItem(key) : undefined));
+```
+
+It resolves to `{ items, projects, errors, notices }`: two counts, the files
+that would not parse, and core's notices. It runs inside the service's queue,
+so it waits for writes already queued. It writes nothing and sends no
+`changed` event; the watcher still sends one for a change it picked up.
+
+It is only a check. Another process can write between it and your write. The
+write re-reads the item under the vault's lock, so a field you do not set is
+safe, but a field you do set replaces whatever was put there meanwhile.
+
+`refresh` first ships in the release after v0.13.1. An older `host.cjs` has no
+such method, so fall back to `snapshot()`:
+
+```ts
+await (typeof service.refresh === "function" ? service.refresh() : service.snapshot());
+```
 
 #### `prime(opts)`
 
@@ -185,9 +213,9 @@ interface ItemDependencies {
 It is synchronous and reads the in-memory vault, the one the watcher keeps
 current, without reloading first. A dependency an MCP server changed within
 the watcher's debounce window can still show its old status. A caller that
-needs it current as of now awaits `snapshot()` or `reload()` first, both of
-which re-read every file, and calls `getDependencies` after. It writes
-nothing and emits no `changed` event.
+needs it current as of now awaits `refresh()`, `snapshot()` or `reload()`
+first, all of which re-read every file, and calls `getDependencies` after.
+It writes nothing and emits no `changed` event.
 
 `getDependencies` first ships in the release after v0.12.0. An older
 `host.cjs` has no such method, so check before calling, and keep reading
@@ -211,9 +239,9 @@ still running in the folder makes removing it fail with `EPERM`. In order:
 2. It stops the watcher and cancels a pending reload, as `stopWatching()`
    does.
 3. It waits for the work already started: every queued write, reload,
-   snapshot, `prime` and scratch read, with their `git` calls, and the work
-   that runs outside the queue: `getHistory`'s `git log`, and an `open` or
-   `init` part-way through.
+   snapshot, `refresh`, `prime` and scratch read, with their `git` calls, and
+   the work that runs outside the queue: `getHistory`'s `git log`, and an
+   `open` or `init` part-way through.
 4. It drops the vault, so `isOpen` is `false` and `root` is `undefined`.
 
 After it resolves, no `git` child of the service is running and no `changed`

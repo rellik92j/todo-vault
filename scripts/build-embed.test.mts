@@ -68,6 +68,7 @@ interface HostModule {
     createProject(input: { key: string; name: string }): Promise<unknown>;
     createItem(input: { project: string; summary: string }): Promise<{ key: string }>;
     snapshot(): Promise<{ items: { key: string; summary: string }[] }>;
+    refresh(): Promise<{ items: number; errors: string[] }>;
     prime(opts: { project: string; agent: string }): Promise<{ ready: { total: number; items: { key: string }[] } }>;
     updateItem(key: string, patch: { addDependsOn: string[] }): Promise<unknown>;
     getDependencies(key: string): { dependencies: { key: string }[]; dependents: string[] };
@@ -151,6 +152,9 @@ test("host.cjs exports VaultService, which opens a vault, writes an item and rea
     const item = await svc.createItem({ project: "ACME", summary: "Written through host.cjs" });
     const snap = await svc.snapshot();
     assert.ok(snap.items.some((i) => i.key === item.key && i.summary === "Written through host.cjs"));
+    // TV-105: so does the re-read a host makes before a write.
+    const found = await svc.refresh();
+    assert.deepEqual([found.items, found.errors], [1, []]);
     // TV-74: the session-start view runs in the bundle too.
     const start = await svc.prime({ project: "ACME", agent: "core-worker" });
     assert.deepEqual(start.ready.items.map((i) => i.key), [item.key]);
@@ -258,9 +262,9 @@ test("host.d.cts and rules.d.cts type a consumer with no todo-vault or zod on th
   // The IsAny lines do the same for core's types imported by name (TV-66).
   const { status, output } = typecheckConsumer(
     "consumer-host",
-    `import { VaultService, type VaultSnapshot, type Item, type Project, type SessionStart, type HeldItem, type ItemDependencies, type DependencyRow } from "../dist-embed/host.cjs";
+    `import { VaultService, type VaultSnapshot, type Item, type Project, type SessionStart, type HeldItem, type ItemDependencies, type DependencyRow, type RefreshResult } from "../dist-embed/host.cjs";
 import { boardColumns, classifyOpen, type Status } from "../dist-embed/rules.cjs";
-${IS_ANY}${notAnyChecks("Host", "../dist-embed/host.cjs", [...NAMED_CORE_TYPES, "SessionStart", "HeldItem", "ItemDependencies", "DependencyRow"])}${notAnyChecks("Rules", "../dist-embed/rules.cjs", NAMED_CORE_TYPES)}
+${IS_ANY}${notAnyChecks("Host", "../dist-embed/host.cjs", [...NAMED_CORE_TYPES, "SessionStart", "HeldItem", "ItemDependencies", "DependencyRow", "RefreshResult"])}${notAnyChecks("Rules", "../dist-embed/rules.cjs", NAMED_CORE_TYPES)}
 export async function resumable(svc: VaultService): Promise<Item[]> {
   const start: SessionStart = await svc.prime({ project: "TV", agent: "core-worker@x", readyLimit: 5 });
   const mine: HeldItem[] = start.held.filter((h) => h.match === "exact");
@@ -291,6 +295,17 @@ export function unmet(svc: VaultService, key: string): string[] {
   return dependencies
     .filter((d: DependencyRow) => "missing" in d || (d.status !== "done" && d.status !== "disregard"))
     .map((d) => d.key);
+}
+
+export async function beforeWrite(svc: VaultService, key: string): Promise<Item | undefined> {
+  // TV-105: refresh() takes nothing, and the item is then read from memory.
+  const found: RefreshResult = await svc.refresh();
+  const errors: string[] = found.errors;
+  void errors;
+  // @ts-expect-error found.items is a count, not the items
+  const wrong: Item[] = found.items;
+  void wrong;
+  return svc.read((v) => (v.hasItem(key) ? v.getItem(key) : undefined));
 }
 
 export async function shutDown(svc: VaultService): Promise<void> {
@@ -415,7 +430,7 @@ const CORE_TYPES = [
 
 /** host.d.cts's types from host's source, which EMBED.md lists under host.cjs. */
 const HOST_SOURCE_TYPES = [
-  "AgendaScope", "AgendaView", "AttachPathsResult", "LinkRow", "ProjectSummary", "RelatedItems", "VaultServiceOptions",
+  "AgendaScope", "AgendaView", "AttachPathsResult", "LinkRow", "ProjectSummary", "RefreshResult", "RelatedItems", "VaultServiceOptions",
   "VaultSnapshot", "AgentMatch", "HeldItem", "ReviewRequest", "SessionStart", "SessionStartOptions", "DependencyRow",
   "ItemDependencies",
 ];

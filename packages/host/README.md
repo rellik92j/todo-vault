@@ -15,8 +15,8 @@ One entry, `@todo-vault/host` (ESM, `dist/index.js`):
 
 - `VaultService`, the class.
 - Types: `VaultSnapshot`, `ProjectSummary`, `AgendaView`, `AgendaScope`,
-  `AttachPathsResult`, `RelatedItems`, `VaultServiceOptions`, and `LinkRow`
-  (re-exported from `todo-vault/link-rows`).
+  `AttachPathsResult`, `RefreshResult`, `RelatedItems`, `VaultServiceOptions`,
+  and `LinkRow` (re-exported from `todo-vault/link-rows`).
 
 Core's own types (`Item`, `Status`, ...) come from `todo-vault`; they are not
 re-exported here.
@@ -32,8 +32,11 @@ re-exported here.
   instead of linking it where it lives.
 - **Listen** with `onChanged(snapshot => ...)`, which returns an unsubscribe
   function, or `on("changed", ...)`. It fires for changes the watcher sees,
-  debounced, including the service's own writes. A caller that writes gets the
-  result back and asks for `snapshot()` itself.
+  debounced, including the service's own writes. Changes that arrive while a
+  reload is still waiting its turn share that reload and its one event. A
+  caller that writes gets the result back and asks for `snapshot()` itself.
+- **Check before a write** with `refresh()`, then `read(fn)`. It re-reads the
+  vault without the git status a `snapshot()` also gathers.
 - **Call `close()` when the host shuts down, and await it.** It stops the
   watcher, whose handles keep the process busy and, on Windows, hold the
   vault's folders open. It then waits for what is already running to finish:

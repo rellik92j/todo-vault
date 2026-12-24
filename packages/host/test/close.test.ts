@@ -184,6 +184,7 @@ test("after close() every entry point refuses, and close() and stopWatching() st
 
     await assert.rejects(f.svc.snapshot(), isClosedError);
     await assert.rejects(f.svc.reload(), isClosedError);
+    await assert.rejects(f.svc.refresh(), isClosedError);
     await assert.rejects(f.svc.createItem({ project: "ACME", summary: "Too late" }), isClosedError);
     await assert.rejects(f.svc.listScratch(), isClosedError);
     await assert.rejects(f.svc.prime({ project: "ACME", agent: "core-worker" }), isClosedError);
