@@ -90,8 +90,9 @@ typed list of its members; by name, they are:
 - `new VaultService(options?)`, where `options` is `{ log?: (message, err) => void }`.
 - static `looksLikeVault(root)` and `isEmptyish(root)`.
 - the vault: `root`, `isOpen` (getters), `open`, `init`, `reload`, `snapshot`,
-  `refresh` (below), `onChanged(listener)` (returns an unsubscribe function),
-  `close` (below), `stopWatching`,
+  `refresh` (below), `onChanged(listener)` (returns an unsubscribe function;
+  see [Snapshots and changes](#snapshots-and-changes)), `close` (below),
+  `stopWatching`,
   `useSyncedRoots`, `syncedRootFor`, `read(fn)` (runs `fn` against the open
   core `Vault`).
 - agent sessions: `prime(opts)`, below.
@@ -114,10 +115,37 @@ The source also exports these types, which `host.d.cts` carries:
 `HeldItem`, `ReviewRequest` and `AgentMatch`, and, for `getDependencies`,
 `ItemDependencies` and `DependencyRow`.
 
+#### Snapshots and changes
+
+From the release after v0.13.1 (TV-105):
+
+- **Treat everything in a snapshot as read-only.** An item whose file has not
+  changed is the same object in one snapshot as in the last, and the one
+  `read(fn)` gives. Sorting its labels in place, say, would show in every later
+  snapshot until the file changes. Nothing written would be wrong, since a write
+  starts from the file. The `items` array itself is new each time.
+- **`open()` and `init()` may be followed by one `changed` event.** They
+  return as soon as the vault is read, before the watcher is ready. Once it is,
+  the service looks again, and sends `changed` if anything differs from what
+  they returned, or from a snapshot you were given since. Before this, a change
+  made in that time was not reported at all. Subscribe before you open.
+- **If `open()` rejects while making its snapshot, the vault is still open**, as
+  before, and it is watched. That can happen when another program holds
+  `scratch/` for a moment. `root` says which vault is open, and `snapshot()`
+  tries again. If you have asked for no snapshot by the time the watcher is ready, a
+  `changed` event brings one.
+- **One `changed` event can carry several changes.** Changes that arrive close
+  together, or while a write holds the queue, share one reload. Compare
+  snapshots rather than counting events.
+- **`snapshot()`, `refresh()` and every write read only the files that
+  changed**, going by each file's stat ([SCHEMA.md](SCHEMA.md#concurrency) has
+  the rules). `reload()` reads every file, so use it for a refresh the user
+  asks for.
+
 #### `refresh()`
 
-`refresh(): Promise<RefreshResult>` re-reads the vault from disk into memory,
-and does nothing else (TV-105). Use it to check an item just before a write,
+`refresh(): Promise<RefreshResult>` brings the vault in memory up to date with
+the disk, and does nothing else (TV-105). Use it to check an item just before a write,
 then read the item with `read(fn)`. `snapshot()` also gives a fresh read, but
 it runs four `git` commands and lists the trash and the scratch pad as well.
 
@@ -126,10 +154,18 @@ await service.refresh();
 const item = service.read((v) => (v.hasItem(key) ? v.getItem(key) : undefined));
 ```
 
-It resolves to `{ items, projects, errors, notices }`: two counts, the files
-that would not parse, and core's notices. It runs inside the service's queue,
-so it waits for writes already queued. It writes nothing and sends no
-`changed` event; the watcher still sends one for a change it picked up.
+It resolves to `{ items, projects, errors, notices }`: two counts, a line for
+each file that could not be read or would not parse, and core's notices. It runs
+inside the service's queue, so it waits for writes already queued. It writes
+nothing and sends no `changed` event; the watcher still sends one for a change
+it picked up.
+
+**When something is wrong, it usually resolves and says so in `errors`.** An
+item whose own file failed is missing from memory, so before you take a missing
+item for a deleted one, look for its file there. If the whole `items/` or
+`projects/` folder could not be listed, `errors` has a line starting `items:` or
+`projects:`, and what was in memory stays, which may be out of date. It rejects
+if no vault is open, or after `close()`.
 
 It is only a check. Another process can write between it and your write. The
 write re-reads the item under the vault's lock, so a field you do not set is
@@ -214,8 +250,8 @@ interface ItemDependencies {
 It is synchronous and reads the in-memory vault, the one the watcher keeps
 current, without reloading first. A dependency an MCP server changed within
 the watcher's debounce window can still show its old status. A caller that
-needs it current as of now awaits `refresh()`, `snapshot()` or `reload()`
-first, all of which re-read every file, and calls `getDependencies` after.
+needs it current as of now awaits `refresh()` first, and calls
+`getDependencies` after.
 It writes nothing and emits no `changed` event.
 
 `getDependencies` first ships in the release after v0.12.0. An older

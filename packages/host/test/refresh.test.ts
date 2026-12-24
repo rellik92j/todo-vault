@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { VaultSnapshot } from "../src/index.js";
-import { finish, fixture, until, watcherSettles } from "./helpers.js";
+import { finish, fixture, stopWatchingFully, until, watcherSettles } from "./helpers.js";
 
 test("refresh() picks up another process's change without asking git anything (TV-105)", async () => {
   const f = await fixture();
   try {
     // So that only refresh() can bring the change in.
-    await f.svc.stopWatching();
+    await stopWatchingFully(f.svc);
     let gitCalls = 0;
     f.svc.read((v) => {
       v.gitStatus = async () => {

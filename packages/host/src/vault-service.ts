@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { EventEmitter } from "node:events";
+import { isDeepStrictEqual } from "node:util";
 
 import chokidar, { type FSWatcher } from "chokidar";
 import { SCRATCH_DIR } from "todo-vault/constants";
@@ -204,30 +205,56 @@ export class VaultService extends EventEmitter {
     return this.track(
       (async () => {
         const vault = await load();
-        await this.attach(vault);
-        return this.snapshot();
+        return this.attach(vault);
       })(),
     );
   }
 
-  private async attach(vault: Vault): Promise<void> {
+  /**
+   * Make `vault` the open one, and answer with a snapshot of what its own load
+   * just read, rather than loading again (TV-105). The watcher starts last: its
+   * first scan competes with anything else reading the folder, and at 2,000
+   * items made even a load that read no file take seconds. `checkOnceWatching`
+   * covers what changed in between.
+   *
+   * It starts even if the snapshot fails, as when another program holds
+   * `scratch/` for a moment. The vault is open by then and `snapshot()` may
+   * well work next time, so a host could go on with a vault that never
+   * reported a change.
+   */
+  private async attach(vault: Vault): Promise<VaultSnapshot> {
     await this.stopWatching();
     // Checked after every await, so a close() that landed meanwhile leaves no
     // watcher behind. The vault itself is dropped by close() once this settles.
     this.assertOpen();
     this.vault = vault;
-    // Before the watcher, not after: chokidar's behaviour on a path that does
-    // not exist yet is unverified, and a vault made before the pad has no
-    // scratch/ folder. Watching a missing one could mean notes added over MCP
-    // never reach the sidebar until a restart.
-    await vault.ensureScratchDir();
+    let snapshot: VaultSnapshot;
+    try {
+      // Before the watcher, not after: chokidar's behaviour on a path that does
+      // not exist yet is unverified, and a vault made before the pad has no
+      // scratch/ folder. Watching a missing one could mean notes added over MCP
+      // never reach the sidebar until a restart.
+      await vault.ensureScratchDir();
+      snapshot = await this.serialize(async () => {
+        const opened = await this.snapshotOf(vault, vault.lastLoad.errors);
+        this.sentToAll = this.lastShown = opened;
+        return opened;
+      });
+    } finally {
+      // Another open() may have replaced this vault while the snapshot was made.
+      // The watcher is then that one's to start, and this one would leak.
+      if (!this.closed && this.vault === vault) this.startWatching(vault.root);
+    }
     this.assertOpen();
-    this.startWatching(vault.root);
+    return snapshot;
   }
 
-  /** Manual refresh. `snapshot()` re-reads from disk itself. */
+  /**
+   * Manual refresh. Reads every file, where `snapshot()` goes by each file's
+   * stat, so that there is always a way to see the disk as it is.
+   */
   async reload(): Promise<VaultSnapshot> {
-    return this.snapshot();
+    return this.serialize(async () => (this.lastShown = await this.readSnapshot({ full: true })));
   }
 
   /**
@@ -316,6 +343,7 @@ export class VaultService extends EventEmitter {
     // called but after the stop above began.
     await this.stopQuietly();
     this.vault = undefined;
+    this.sentToAll = this.lastShown = undefined;
   }
 
   private async stopQuietly(): Promise<void> {
@@ -340,7 +368,7 @@ export class VaultService extends EventEmitter {
    * add plus unlink plus change in quick succession.
    */
   private startWatching(root: string): void {
-    this.watcher = chokidar.watch(
+    const watcher = chokidar.watch(
       [path.join(root, "items"), path.join(root, "projects"), path.join(root, SCRATCH_DIR)],
       {
         ignoreInitial: true,
@@ -357,12 +385,66 @@ export class VaultService extends EventEmitter {
       }, 150);
     };
 
-    this.watcher.on("add", onChange);
-    this.watcher.on("change", onChange);
-    this.watcher.on("unlink", onChange);
-    this.watcher.on("error", (err) => {
+    this.watcher = watcher;
+    watcher.on("add", onChange);
+    watcher.on("change", onChange);
+    watcher.on("unlink", onChange);
+    watcher.on("error", (err) => {
       this.log("[vault-service] watcher error:", err);
     });
+    watcher.once("ready", () => {
+      void this.checkOnceWatching(watcher);
+    });
+  }
+
+  /**
+   * What a host may be showing, for `checkOnceWatching` to compare with: the
+   * last snapshot that went to every listener (or that `open()` returned), and
+   * the last one handed to anyone, `snapshot()` and `reload()` included. Both
+   * count, since a view fed by events has not heard of what one caller of
+   * `snapshot()` was given. Set inside the queue, so they are in step with it.
+   */
+  private sentToAll?: VaultSnapshot;
+  private lastShown?: VaultSnapshot;
+
+  /**
+   * Read the vault once more when the watcher is ready, and send `changed` if
+   * a host may be showing it otherwise (TV-105).
+   *
+   * Until then the watcher reports nothing: with `ignoreInitial`, a change made
+   * during its first scan is taken for the way things were. That scan took 1.3 s
+   * or more at 600 items and 5 to 13 s at 2,000, on a busy machine, and a change
+   * made meanwhile stayed unseen until the next one. `open()` does not wait for
+   * it, so this looks afterwards.
+   *
+   * Comparing with what `open()` returned would not do. A change that a later
+   * snapshot showed, and that was undone before the watcher was ready, leaves
+   * the disk as `open()` found it and the host showing the change. If no
+   * snapshot has been handed out at all, because the opening one failed, there
+   * is nothing to compare with and this one is sent.
+   *
+   * The git part is compared too. A commit that lands after `open()` asked git
+   * changes no file the watcher looks at.
+   */
+  private async checkOnceWatching(watcher: FSWatcher): Promise<void> {
+    // Closed, stopped, or watching another vault by now.
+    const stale = (): boolean => this.closed || this.watcher !== watcher;
+    if (stale()) return;
+    try {
+      const now = await this.serialize(async () => {
+        if (stale()) return undefined;
+        const found = await this.readSnapshot();
+        const shown = [this.sentToAll, this.lastShown].filter((snap) => snap !== undefined);
+        const same = (snap: VaultSnapshot): boolean => isDeepStrictEqual({ ...found, loadedAt: snap.loadedAt }, snap);
+        if (stale() || (shown.length > 0 && shown.every(same))) return undefined;
+        this.sentToAll = this.lastShown = found;
+        return found;
+      });
+      if (!now || stale()) return;
+      this.emit("changed", now);
+    } catch (err) {
+      this.log("[vault-service] the check after opening failed:", err);
+    }
   }
 
   /**
@@ -379,11 +461,11 @@ export class VaultService extends EventEmitter {
     this.reloadWaiting = true;
     try {
       // `readSnapshot` loads the vault itself, so nothing here does.
-      const snapshot = await this.serialize(() => {
+      const snapshot = await this.serialize(async () => {
         // Before the first read, not after the last: a change that lands while
         // this is reading may be missed by it, and has to queue another.
         this.reloadWaiting = false;
-        return this.readSnapshot();
+        return (this.sentToAll = this.lastShown = await this.readSnapshot());
       });
       // A reload that was running when close() came still finishes, inside
       // close's wait, but a closed service sends no more events.
@@ -415,14 +497,18 @@ export class VaultService extends EventEmitter {
    * snapshot can never be read out of the middle of a half-finished write.
    */
   async snapshot(): Promise<VaultSnapshot> {
-    return this.serialize(() => this.readSnapshot());
+    return this.serialize(async () => (this.lastShown = await this.readSnapshot()));
   }
 
   /** The body of `snapshot`, for callers that already hold the queue slot. */
-  private async readSnapshot(): Promise<VaultSnapshot> {
+  private async readSnapshot(options: { full?: boolean } = {}): Promise<VaultSnapshot> {
     const vault = this.requireVault();
-    const { errors } = await vault.load();
+    const { errors } = await vault.load(options);
+    return this.snapshotOf(vault, errors);
+  }
 
+  /** A snapshot of `vault` as it is in memory, with `errors` from the load that put it there. */
+  private async snapshotOf(vault: Vault, errors: readonly string[]): Promise<VaultSnapshot> {
     // listProjects() is unfiltered by design, so hidden projects arrive here
     // like any other. `hidden` is decoded once, here, and the UI works
     // from that — nothing over the boundary needs to know that "archived" is

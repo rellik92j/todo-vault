@@ -52,6 +52,16 @@ export function watcherSettles(): Promise<void> {
   return sleep(600);
 }
 
+/**
+ * Stop the watcher, and wait out the check the service makes when it is first
+ * ready (TV-105), which may be running already. After this nothing reads the
+ * vault but what the test does.
+ */
+export async function stopWatchingFully(svc: VaultService): Promise<void> {
+  await svc.stopWatching();
+  await svc.snapshot();
+}
+
 /** Poll until `check` holds, or fail after `timeoutMs`. Steadier on CI than a fixed sleep. */
 export async function until(check: () => boolean, what: string, timeoutMs = 5000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
