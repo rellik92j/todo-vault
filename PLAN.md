@@ -6090,3 +6090,62 @@ would mean deleting or re-keying by an index older than the lock.
 **Tests.** `load-cache.test.ts` in core and `opening.test.ts` in host count file
 reads, not time. The clock is moved forward rather than the files backward,
 because a ctime cannot be set.
+
+## A ranking writes only what it needs ✅ built
+
+TV-116. `moveItem` numbered a whole project again whenever any item in it had no
+rank, and new items never have one. So in a vault agents use, nearly every drag
+did it: with 526 items, 276 of them ranked, one drag wrote 525 files, gave each a
+new `updated` and held the write lock for seconds while other writers waited.
+
+**What a place needs.** An unranked item sorts after every ranked one, so an item
+dropped below unranked ones can only stay there if they are ranked too. Nothing
+else is needed. `planRanking` in `ranking.ts` works out the ranks from the
+project's items before anything is written, as a pure function, so it can be tried
+against thousands of random projects. Dropped between ranked cards that is one
+file, and at the end of To Do in the same project 42 the first time, then one.
+
+**One side only.** Closed items always follow open ones, so a place among the open
+ones never needs a closed one ranked, nor the other way round. A closed item
+dropped below unranked closed ones does need those: about 200 files for the very
+end of Done in that project, once.
+
+**A neighbour on the other side** can't be next to the item yet, but an agent may
+place an item after a closed one and then close it. The first version dropped such
+a neighbour and put the item at the nearest end, so closing it left it in the wrong
+place, where the old code had it right. Found in review. The item now gets the rank
+next to that neighbour, and the listing on its own side shows it wherever that
+falls, rather than writing more files for a place it is about to leave. With a
+neighbour named on each side, the one on its own side decides, since a caller who
+says "before 6" should not find the item below 6.
+
+**`updated` stays on items nobody moved.** It is what lists of recent work sort
+by, and a rank given in passing is not work on the item. The cost is that the same
+`updated` no longer means the same file, which `EMBED.md` says. The desktop's item
+panel reads history again only when `updated` changes, so it can miss a rank line
+until it is reopened (TV-124). The Jira push goes by a hash of the fields it sends,
+and `rank` is not one, so neither half of this reaches it.
+
+**When a gap closes,** the few ranked items after the drop are spread out, not the
+project. The run is the shortest that leaves 32 between ranks. Because it is the
+shortest, its ranks only go up, so writing the last one first never puts two items
+in the wrong order, even if a write fails halfway. Ranks near 2^53, which only a
+hand edit makes, still renumber every ranked item, and there a failure partway can
+leave some out of order.
+
+**Considered and not done.** Ranking new items when they are created would have
+made every drag cheap, but an older build creates them without one, and it would
+write a rank on items in projects nobody orders by hand. Ranking only the moved
+item's status column would write a few files fewer, but an item in another column
+would then change place in the project's order without being touched.
+
+**What an older build does.** The ranks are the same integers in the same field,
+so it reads them alike. When it moves an item itself it still rewrites the project
+and every `updated`, so the gain is full only once every program that ranks in a
+vault has this.
+
+**Tests.** `ranking.test.ts`: each rule, and seeded random projects compared with
+taking the item out and putting it back in, after every single write.
+`ranking-writes.test.ts`: which files change and that the rest are the same bytes,
+`updated`, commits, a write that fails partway, and the Jira plan.
+`concurrent-writes.test.ts`: another process's items.

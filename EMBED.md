@@ -135,6 +135,10 @@ From the release after v0.13.1 (TV-105):
   tries again. If you have asked for no snapshot by the time the watcher is ready, a
   `changed` event brings one, unless the last snapshot this service gave out is
   still right.
+- **A changed item can have the same `updated` as before**, from the release
+  after v0.14.0 (TV-116). Moving one item can give others a `rank`, and that
+  leaves their `updated` alone, since nobody moved them. So the same `updated`
+  does not mean the same item. The same object does, as above.
 - **One `changed` event can carry several changes.** Changes that arrive close
   together, or while a write holds the queue, share one reload. Compare
   snapshots rather than counting events.
