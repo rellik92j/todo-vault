@@ -801,6 +801,19 @@ extension, and the CLI. The defences:
   `projects/` exists and cannot be read, `load()` says so in its `errors` and
   keeps what it had loaded from it, if anything. A write that has to re-read that whole
   folder is refused.
+- **A write never replaces a file it could not read (TV-127).** If an item's
+  own file is there but cannot be opened, will not parse, or declares another
+  key, a write to that item is refused. The file stays as it is, and the error
+  names it and the reason. A file another program holds open is tried again for
+  under a second first. A bulk update skips such an item with that reason and
+  writes the rest. A comment on several items adds none. Restoring an item from
+  the trash is refused when a file that cannot be read has its place.
+  A file the write only reads does not stop it: a link's target, a neighbour in
+  the manual ordering and the other ranked items count as they were last
+  loaded. An ordering is refused, with nothing written, only if such an item
+  needs a new rank. A target, neighbour or parent that never loaded is refused,
+  as one that does not exist is, and the error names its file.
+  Builds up to v0.14.0 wrote the copy they had in memory over the file.
 - **A write lock, and a fresh read under it.** Every write to an existing
   item rewrites the whole file, so it must start from the file as it is now.
   A reload is not enough for that: it goes through every file in the vault, and

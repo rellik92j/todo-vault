@@ -113,11 +113,10 @@ export async function renameWithRetry(from: string, to: string): Promise<void> {
 }
 
 /** Run `op`, retrying a transient file lock on the budget described above. */
-export async function retryTransient(op: () => Promise<void>): Promise<void> {
+export async function retryTransient<T>(op: () => Promise<T>): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
-      await op();
-      return;
+      return await op();
     } catch (err) {
       if (attempt >= RENAME_RETRY_DELAYS_MS.length || !isTransientRenameError(err)) throw err;
       await delay(RENAME_RETRY_DELAYS_MS[attempt]);
