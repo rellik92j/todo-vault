@@ -185,9 +185,11 @@ export function ItemDetail({
   }, [item.key, item.updated]);
 
   // Another item's log, or one just opened, starts from "Reading the git log…".
+  // By `id` as well as key: after a switch of vault, the same key can be
+  // another item, and the panel stays open on it.
   useEffect(() => {
     setHistory(null);
-  }, [item.key, showHistory]);
+  }, [item.id, item.key, showHistory]);
 
   /*
     `item.updated` and `item.rank`, never `item`.
@@ -214,7 +216,7 @@ export function ItemDetail({
     return () => {
       live = false;
     };
-  }, [item.key, item.updated, item.rank, showHistory]);
+  }, [item.id, item.key, item.updated, item.rank, showHistory]);
 
   // Keyed on the item alone, not on `updated`: another item's description is a
   // different document, so the field closes, but a write landing while you type

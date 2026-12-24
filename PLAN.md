@@ -6123,8 +6123,11 @@ says "before 6" should not find the item below 6.
 by, and a rank given in passing is not work on the item. The cost is that the same
 `updated` no longer means the same file, which `EMBED.md` says. The desktop's item
 panel read history again only when `updated` changed, so it missed a rank line until
-it was reopened. It now goes by `rank` as well (TV-124). The Jira push goes by a hash of the fields it sends,
-and `rank` is not one, so neither half of this reaches it.
+it was reopened. It now goes by `rank` as well (TV-124). A change made by another
+process can still be missed: if its commit lands after the app has read the log, the
+line is not shown until the item changes again or is reopened (TV-126). The Jira
+push goes by a hash of the fields it sends, and `rank` is not one, so neither half
+of this reaches it.
 
 **When a gap closes,** the few ranked items after the drop are spread out, not the
 project. The run is the shortest that leaves 32 between ranks. Because it is the
