@@ -118,7 +118,7 @@ export function ItemDetail({
     becomes per-item.
   */
   const [showHistory, setShowHistory] = useState(false);
-  /** null while a page is in flight — distinct from an item with no history. */
+  /** null until the first page arrives — distinct from an item with no history. */
   const [history, setHistory] = useState<HistoryEntry[] | null>(null);
   const [comment, setComment] = useState("");
   // Bumped after a successful post, to remount the editor — RichEditor takes
@@ -184,27 +184,39 @@ export function ItemDetail({
     };
   }, [item.key, item.updated]);
 
+  // Another item's log, or one just opened, starts from "Reading the git log…".
+  // By `id` as well as key: after a switch of vault, the same key can be
+  // another item, and the panel stays open on it.
+  useEffect(() => {
+    setHistory(null);
+  }, [item.id, item.key, showHistory]);
+
   /*
-    `item.updated`, never `item`.
+    `item.updated` and `item.rank`, never `item`.
 
     This component re-renders on every keystroke — it holds the comment box and
     the inline editors — and `git log` is the most expensive call in the app.
-    `updated` is the ISO stamp the core rewrites on every save, so it means
-    exactly "this item has been committed since we last looked"; typing in the
-    comment box does not touch it. Same trick as the global view's dependency on
-    lastCommit.hash, for the same reason.
+    `updated` is the ISO stamp the core rewrites when someone changes this item,
+    and typing in the comment box does not touch it. Same trick as the global
+    view's dependency on lastCommit.hash, for the same reason.
+
+    `rank` is there because one commit leaves `updated` alone: moving another
+    item can give this one a rank, and nobody changed this one (TV-116).
+
+    The list on screen stays while the same item is read again. Blanking it
+    makes the panel shorter for a moment, which scrolls the comment box out
+    from under someone typing in it, now even when they moved nothing.
   */
   useEffect(() => {
     if (!showHistory) return;
     let live = true;
-    setHistory(null);
     void window.vault.getHistory({ key: item.key, limit: 10 }).then((result) => {
       if (live && result.ok) setHistory(result.value.entries);
     });
     return () => {
       live = false;
     };
-  }, [item.key, item.updated, showHistory]);
+  }, [item.id, item.key, item.updated, item.rank, showHistory]);
 
   // Keyed on the item alone, not on `updated`: another item's description is a
   // different document, so the field closes, but a write landing while you type
