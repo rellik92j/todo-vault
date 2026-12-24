@@ -157,7 +157,8 @@ the release after v0.14.0 (TV-128):
   could be written to the next vault's item with the same key. This holds for
   every write, and for `listTrash`, `listScratch`, `listTrashedScratch` and
   `prime`. The write resolves with the item from its own vault, though that
-  vault is no longer open.
+  vault is no longer open. If you opened the same folder again, `read()` and the
+  other readers have the write once it has resolved.
 - **`snapshot()`, `reload()` and `refresh()` are of the vault open when their
   turn comes.** So a snapshot you ask for once a write has finished may be of
   the next vault, not of the one you wrote to. A `changed` event for the last
@@ -176,7 +177,8 @@ shows with `root` in the same tick as you call the write.
 
 An older `host.cjs` sends no `opening`, so `snapshot.opening` is `undefined`
 there, and a queued write can still go to the wrong vault. With one of those,
-wait for your writes to finish before you call `open()`.
+wait for your writes to finish before you call `open()`, and start none until it
+resolves.
 
 #### `refresh()`
 
