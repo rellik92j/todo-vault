@@ -133,8 +133,7 @@ From the release after v0.13.1 (TV-105):
   before, and it is watched. That can happen when another program holds
   `scratch/` for a moment. `root` says which vault is open, and `snapshot()`
   tries again. If you have asked for no snapshot by the time the watcher is ready, a
-  `changed` event brings one, unless the last snapshot this service gave out is
-  still right.
+  `changed` event brings one.
 - **A changed item can have the same `updated` as before**, from the release
   after v0.14.0 (TV-116). Moving one item can give others a `rank`, and that
   leaves their `updated` alone, since nobody moved them. So the same `updated`
@@ -146,6 +145,40 @@ From the release after v0.13.1 (TV-105):
   changed**, going by each file's stat ([SCHEMA.md](SCHEMA.md#concurrency) has
   the rules). `reload()` reads every file, so use it for a refresh the user
   asks for.
+
+#### Opening another vault
+
+One service can open vault after vault. `open()` does not wait for the queue, so
+work for the last vault may still be waiting when the next one takes over. From
+the release after v0.14.0 (TV-128):
+
+- **A write goes to the vault that was open when you called it.** Before, it
+  went to whichever was open when its turn came: a comment queued for one vault
+  could be written to the next vault's item with the same key. This holds for
+  every write, and for `listTrash`, `listScratch`, `listTrashedScratch` and
+  `prime`. The write resolves with the item from its own vault, though that
+  vault is no longer open. If you opened the same folder again, `read()` and the
+  other readers have the write once it has resolved.
+- **`snapshot()`, `reload()` and `refresh()` are of the vault open when their
+  turn comes.** So a snapshot you ask for once a write has finished may be of
+  the next vault, not of the one you wrote to. A `changed` event for the last
+  vault can also still arrive after the next one has taken over.
+- **`opening` on a snapshot says which one it is of.** It is 1 for the first
+  vault a service opens and higher each time it opens one, the same folder again
+  included. Every snapshot of one opening has the same number. Compare it with
+  the last one you showed, and drop a snapshot whose number is lower. A number
+  can be missing from what you see, when an `open()` failed part-way.
+- **With no vault open, a write rejects**, even if you call `open()` right after
+  it. Wait for `open()` first.
+
+The service cannot know which vault a person was looking at when they pressed a
+button. If your UI can show one vault while another is open, compare the root it
+shows with `root` in the same tick as you call the write.
+
+An older `host.cjs` sends no `opening`, so `snapshot.opening` is `undefined`
+there, and a queued write can still go to the wrong vault. With one of those,
+wait for your writes to finish before you call `open()`, and start none until it
+resolves.
 
 #### `refresh()`
 

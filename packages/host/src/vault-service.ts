@@ -110,6 +110,26 @@ export class VaultService extends EventEmitter {
    */
   private readonly inflight = new Set<Promise<unknown>>();
 
+  /** How many times a vault has been made the open one. Never goes back. */
+  private openings = 0;
+  /**
+   * Which opening each vault came from, for `VaultSnapshot.opening`. Kept per
+   * Vault, since a snapshot of one that has been left can still be under way.
+   */
+  private readonly openingOf = new WeakMap<Vault, number>();
+  /**
+   * Writes finished, whichever vault they went to. One count and not one per
+   * folder, because a folder can be spelled several ways: another letter case,
+   * or a junction to it.
+   */
+  private writesDone = 0;
+  /** The value `writesDone` had when each vault last read its folder from outside a write of its own. */
+  private readonly caughtUpTo = new WeakMap<Vault, number>();
+  /** The end of each vault's last `catchUp`, so that they run one at a time. */
+  private readonly catchingUp = new WeakMap<Vault, Promise<void>>();
+  /** Vaults an `open()` has loaded and not yet answered with, taken over or not. */
+  private readonly arriving = new Set<Vault>();
+
   constructor(options: VaultServiceOptions = {}) {
     super();
     this.log = options.log ?? ((message, err) => console.error(message, err));
@@ -204,10 +224,41 @@ export class VaultService extends EventEmitter {
     if (this.closed) return Promise.reject(closedError());
     return this.track(
       (async () => {
+        const before = this.writesDone;
         const vault = await load();
-        return this.attach(vault);
+        this.caughtUpTo.set(vault, before);
+        // From here every write that finishes brings this vault up to date
+        // itself, so only one that finished during the load is left to read.
+        this.arriving.add(vault);
+        try {
+          // A failure is left for the opening snapshot, which tries again.
+          await this.catchUp(vault).catch(() => undefined);
+          return await this.attach(vault);
+        } finally {
+          this.arriving.delete(vault);
+        }
       })(),
     );
+  }
+
+  /**
+   * Load `vault` again if a write has finished since it last read its folder
+   * (TV-128). A write queued for a folder's last opening runs on that opening's
+   * Vault, so the next opening of the same folder does not have it. For another
+   * folder the load finds nothing new, and goes by each file's stat.
+   *
+   * One at a time per vault: of two loads at once, the one that read first can
+   * end last and put the older state back.
+   */
+  private catchUp(vault: Vault): Promise<void> {
+    const run = (this.catchingUp.get(vault) ?? Promise.resolve()).then(async () => {
+      const done = this.writesDone;
+      if (this.caughtUpTo.get(vault) === done) return;
+      await vault.load();
+      this.caughtUpTo.set(vault, done);
+    });
+    this.catchingUp.set(vault, run.catch(() => undefined));
+    return run;
   }
 
   /**
@@ -228,6 +279,7 @@ export class VaultService extends EventEmitter {
     // watcher behind. The vault itself is dropped by close() once this settles.
     this.assertOpen();
     this.vault = vault;
+    this.openingOf.set(vault, ++this.openings);
     let snapshot: VaultSnapshot;
     try {
       // Before the watcher, not after: chokidar's behaviour on a path that does
@@ -236,6 +288,9 @@ export class VaultService extends EventEmitter {
       // never reach the sidebar until a restart.
       await vault.ensureScratchDir();
       snapshot = await this.serialize(async () => {
+        // Every write for the last vault is ahead of this in the queue, and
+        // has brought this one up to date already unless a load failed.
+        await this.catchUp(vault);
         const opened = await this.snapshotOf(vault, vault.lastLoad.errors);
         this.sentToAll = this.lastShown = opened;
         return opened;
@@ -269,6 +324,9 @@ export class VaultService extends EventEmitter {
    *
    * Resolves to what core's `load()` found: how many items and projects, the
    * files that would not parse (`errors`), and `notices`.
+   *
+   * Like `snapshot()` and `reload()`, it is for whichever vault is open when
+   * its turn comes, since `read()` afterwards is too.
    */
   refresh(): Promise<RefreshResult> {
     return this.serialize(async () => this.requireVault().load());
@@ -281,12 +339,27 @@ export class VaultService extends EventEmitter {
 
   /**
    * `requireVault` for the public synchronous readers, which refuse once the
-   * service is closed. Queued work uses `requireVault` itself, since work
-   * accepted before `close()` still runs while close waits for it.
+   * service is closed, and for work about to be queued (`onOpenVault`). Work
+   * already accepted uses `requireVault` itself, since it still runs while
+   * `close()` waits for it.
    */
   private openVault(): Vault {
     this.assertOpen();
     return this.requireVault();
+  }
+
+  /**
+   * Queue `fn` for the vault that is open now, at the call, and not whichever
+   * is open when its turn comes. `open()` replaces the vault without waiting
+   * for the queue, so work that looked it up late ran in the wrong one: a
+   * comment queued for one vault was written to the next one's item with the
+   * same key (TV-128).
+   *
+   * `async`, so that no vault, or a closed service, rejects rather than throws.
+   */
+  private async onOpenVault<T>(fn: (vault: Vault) => Promise<T>): Promise<T> {
+    const vault = this.openVault();
+    return this.serialize(() => fn(vault));
   }
 
   private assertOpen(): void {
@@ -495,6 +568,9 @@ export class VaultService extends EventEmitter {
   /**
    * The queued entry point. Callers outside this class use this one, so a
    * snapshot can never be read out of the middle of a half-finished write.
+   *
+   * It is of the vault open when its turn comes, which after an `open()` is
+   * not the one a write before it went to. `root` and `opening` say which.
    */
   async snapshot(): Promise<VaultSnapshot> {
     return this.serialize(async () => (this.lastShown = await this.readSnapshot()));
@@ -527,6 +603,7 @@ export class VaultService extends EventEmitter {
 
     return {
       root: vault.root,
+      opening: this.openingOf.get(vault),
       projects,
       items,
       // A note that does not parse is reported beside an item that does not, the
@@ -658,8 +735,7 @@ export class VaultService extends EventEmitter {
     if (!Number.isInteger(readyLimit) || readyLimit < 1) {
       return Promise.reject(new RangeError(`readyLimit must be a whole number of 1 or more, not ${readyLimit}`));
     }
-    return this.serialize(async () => {
-      const vault = this.requireVault();
+    return this.onOpenVault(async (vault) => {
       await vault.load();
       return sessionStart(vault, { ...opts, readyLimit });
     });
@@ -674,12 +750,26 @@ export class VaultService extends EventEmitter {
    * may have changed a file since this process last read it, and writing back
    * stale state would clobber it. Last-write-wins is the accepted trade, but
    * only over state that was fresh a moment ago.
+   *
+   * It goes to the vault that was open when it was called, even if another has
+   * been opened by the time it runs (see `onOpenVault`). That one may be the
+   * same folder opened again, so before the write settles, the open vault and
+   * any that is about to take over read what it wrote. A `read()` after an
+   * awaited write then has it.
    */
-  private async write<T>(fn: (vault: Vault) => Promise<T>): Promise<T> {
-    return this.serialize(async () => {
-      const vault = this.requireVault();
+  private write<T>(fn: (vault: Vault) => Promise<T>): Promise<T> {
+    return this.onOpenVault(async (vault) => {
       await vault.load();
-      return fn(vault);
+      try {
+        return await fn(vault);
+      } finally {
+        // Even when it fails, since it may have written part of it. A load
+        // that fails must not make the write look as if it had.
+        this.writesDone++;
+        for (const other of new Set([...this.arriving, this.vault])) {
+          if (other && other !== vault) await this.catchUp(other).catch(() => undefined);
+        }
+      }
     });
   }
 
@@ -864,7 +954,7 @@ export class VaultService extends EventEmitter {
 
   /** Read from disk, queued so it never lands in the middle of a write. */
   listScratch(): Promise<{ notes: ScratchNote[]; errors: string[] }> {
-    return this.serialize(() => this.requireVault().listScratch());
+    return this.onOpenVault((v) => v.listScratch());
   }
 
   addScratch(text: string): Promise<ScratchNote> {
@@ -880,7 +970,7 @@ export class VaultService extends EventEmitter {
   }
 
   listTrashedScratch(): Promise<ScratchTrashEntry[]> {
-    return this.serialize(() => this.requireVault().listTrashedScratch());
+    return this.onOpenVault((v) => v.listTrashedScratch());
   }
 
   /** One commit: the item is written, then the note goes to the trash unless `keep`. */
