@@ -735,10 +735,26 @@ extension, and the CLI. The defences:
   is then renamed. A reader sees the old file or the new one, never a partial.
 - **Reload before write.** The MCP server reloads the vault before every
   mutation, so it never writes back stale state it read minutes ago.
+- **A reload reads what changed (TV-105).** `load()` stats every item and
+  project file and reads only those whose inode, size, mtime or ctime differ
+  from its last load. A file whose mtime or ctime is less than 3 seconds old,
+  or in the future, is read every time, because two writes within one tick of
+  the file system's clock leave the same stat. So is every file where there is
+  no inode or ctime to go by, and in a vault on a Windows network path. This is
+  each process's own memory, and nothing about it is on disk. Any writer is
+  noticed that leaves its file with a different stat, which a build of any age
+  does, since it replaces the file. If a tool ever changed a file and left all
+  four the same, `load({ full: true })` reads it (Refresh in the app does
+  that), as does a new process. Such a file could be shown out of date, but
+  not written back: everything under the write lock is read from disk.
+- **A folder that cannot be listed is not an empty one.** If `items/` or
+  `projects/` exists and cannot be read, `load()` says so in its `errors` and
+  keeps what it had loaded from it. A write that has to re-read that whole
+  folder is refused.
 - **A write lock, and a fresh read under it.** Every write to an existing
   item rewrites the whole file, so it must start from the file as it is now.
-  A reload is not enough for that: it reads every file in the vault, and on a
-  vault of a few hundred items another process can write one of them after
+  A reload is not enough for that: it goes through every file in the vault, and
+  another process can write one of them after
   it was read and before the write lands, which the write then reverts (TV-79:
   a comment on SA-436 undid a claim made 0.3 s before it). So each write to
   existing items takes `.write-lock/` at the vault root, re-reads the items it
