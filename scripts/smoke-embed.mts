@@ -21,8 +21,10 @@
  *   and a save keeps them as written (TV-70);
  * - rules.cjs loads and its rules answer;
  * - mcp-server.cjs, under this Node with VAULT_GIT=1 on that vault, answers
- *   `initialize` with the manifest's version, lists every tool the source
- *   registers, and lists the item from a `vault_ready` call.
+ *   `initialize` with the manifest's version and the path of the vault's
+ *   PROTOCOL.md, lists every tool the source registers, lists the item from a
+ *   `vault_ready` call, and returns PROTOCOL.md exactly from
+ *   `vault_get_protocol` (TV-108).
  */
 import { execFileSync, spawn } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -143,6 +145,8 @@ async function smokeServer(dir: string, vaultDir: string, version: string, itemK
   execFileSync("git", ["init", "-q"], { cwd: vaultDir });
   execFileSync("git", ["config", "user.name", "embed-smoke"], { cwd: vaultDir });
   execFileSync("git", ["config", "user.email", "embed-smoke@example.invalid"], { cwd: vaultDir });
+  const protocol = "# Rules\r\n\r\nRésumé, 日本語, 🚀.\n";
+  writeFileSync(path.join(vaultDir, "PROTOCOL.md"), protocol);
 
   const child = spawn(process.execPath, [path.join(dir, "mcp-server.cjs")], {
     cwd: os.tmpdir(),
@@ -196,6 +200,11 @@ async function smokeServer(dir: string, vaultDir: string, version: string, itemK
     });
     const served = (init.result?.serverInfo as { version?: string } | undefined)?.version;
     check(served === version, `initialize reports version ${String(served)}; the manifest says ${version}`);
+    const instructions = String(init.result?.instructions);
+    check(
+      instructions.includes(path.join(vaultDir, "PROTOCOL.md")),
+      `the instructions do not give the path of PROTOCOL.md: ${instructions}`,
+    );
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
 
     const list = await send("tools/list", {});
@@ -215,7 +224,16 @@ async function smokeServer(dir: string, vaultDir: string, version: string, itemK
     check(ready.error === undefined && ready.result?.isError !== true, `vault_ready failed: ${JSON.stringify(ready)}`);
     const text = (ready.result?.content as { text: string }[] | undefined)?.[0]?.text ?? "";
     check(text.includes(itemKey), `vault_ready does not list ${itemKey}: ${text}`);
-    console.log(`  mcp-server.cjs: initialize (version ${version}), tools/list (${names.length} tools), vault_ready lists ${itemKey}`);
+
+    const rules = await send("tools/call", { name: "vault_get_protocol", arguments: {} });
+    const returned = rules.result?.content as { text: string }[] | undefined;
+    check(
+      returned?.length === 1 && returned[0]!.text === protocol,
+      `vault_get_protocol did not return PROTOCOL.md exactly: ${JSON.stringify(rules)}`,
+    );
+    console.log(
+      `  mcp-server.cjs: initialize (version ${version}), tools/list (${names.length} tools), vault_ready lists ${itemKey}, vault_get_protocol returns PROTOCOL.md`,
+    );
   } finally {
     // On Windows a running server holds the vault open, and the caller's
     // rmSync would fail on it, so wait until it is gone.

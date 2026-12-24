@@ -55,7 +55,8 @@ jobs:
 
       # Runs the folder that would be shipped, copied away from node_modules:
       # host.cjs opens a temporary vault, and mcp-server.cjs answers
-      # initialize, tools/list and vault_ready on it with VAULT_GIT=1.
+      # initialize, tools/list, vault_ready and vault_get_protocol on it with
+      # VAULT_GIT=1.
       - run: npx tsx scripts/smoke-embed.mts dist-embed
 
       # The tag job's upload, in dry-run: the same checks (folder matches its
