@@ -3719,9 +3719,6 @@ export class Vault {
       // from the id, and only those paths are given, so a re-key that rewrote
       // most of the file still reads as one.
       "-M01%",
-      "--relative",
-      "--src-prefix=a/",
-      "--dst-prefix=b/",
       ...commits.map((c) => c.hash),
       "--",
       ...paths,
@@ -3752,6 +3749,13 @@ export class Vault {
       "--no-color",
       "--no-ext-diff",
       "--no-textconv",
+      // Paths from the vault's folder, not from the top of the repository it
+      // may be a folder in, and with the prefixes history.ts takes off again.
+      // Otherwise a nested vault, or a user's own diff.srcPrefix or
+      // diff.noprefix, turns every path into one that is not an item's.
+      "--relative",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
       // With this much context the single hunk spans the whole file, so
       // history.ts can rebuild both sides byte-for-byte and run the real
       // frontmatter parser over them. Exact for multi-line YAML and the nested

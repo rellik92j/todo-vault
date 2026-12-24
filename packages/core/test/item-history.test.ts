@@ -1,7 +1,8 @@
 // TV-112: `git log --follow` followed copies as well as renames, counted every
 // commit in the vault for `--skip`, and lost an item whose re-key rewrote most
-// of its file. One item's history is now found by its `id`, and all of it is
-// checked here against real git repositories.
+// of its file. One item's history is now found by its `id`. TV-113: in a vault
+// inside a larger repository, every entry lost its fields. All of it is checked
+// here against real git repositories.
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -416,6 +417,74 @@ test("an item in the repository's first commit starts there, whatever log.* says
   await git(root, "config", "log.showRoot", "false");
   await git(root, "config", "log.follow", "true");
   assert.deepEqual(await historyOf(vault, "SA-1"), ["added SA-1"]);
+});
+
+// ------------------------------------------- a vault inside a larger repository
+
+/** The same writes in any vault, so what its history says can be compared. */
+async function everyKindOfChange(vault: Vault): Promise<void> {
+  await vault.createItem({ project: "SA", summary: "Compared", description: CHECKLIST });
+  await vault.updateItem("SA-1", { priority: "high", labels: ["one", "two"] });
+  await vault.updateItem("SA-1", { description: `${CHECKLIST}\nAnd one more.` });
+  await vault.updateProject("SA", { name: "Sessions AI" });
+  const [{ trashedTo }] = await vault.deleteItem("SA-1");
+  await vault.restoreItem(path.posix.basename(trashedTo));
+  await vault.renameProject("SA", "NEW");
+  const note = await vault.addScratch("A thought\n");
+  await vault.removeScratch(note.id);
+}
+
+/** A page without what differs between two vaults: hashes, times and note ids. */
+function comparable(page: HistoryPage): HistoryPage {
+  const entries = page.entries.map(({ subject, files }) => ({ subject, files }));
+  return JSON.parse(
+    JSON.stringify({ entries, hasMore: page.hasMore })
+      .replace(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, "<note>")
+      .replace(/\d{4}-\d{2}-\d{2}T[\d-]+Z/g, "<stamp>"),
+  );
+}
+
+test("a nested vault's history says the same as a top-level one's, in every view", async () => {
+  const top = await gitVault();
+  const nested = await gitVault({ nested: true });
+  await everyKindOfChange(top);
+  await everyKindOfChange(nested);
+
+  for (const query of [{}, { project: "SA" }, { project: "NEW" }, { key: "NEW-1" }]) {
+    const expected = comparable(await top.history(query));
+    assert.ok(expected.entries.length > 0);
+    assert.deepEqual(comparable(await nested.history(query)), expected, JSON.stringify(query));
+  }
+  const files = (await nested.history()).entries.flatMap((e) => e.files);
+  assert.ok(files.some((f) => f.fields.some((c) => c.field === "priority")));
+  assert.ok(files.some((f) => f.bodyChanged && f.body));
+  assert.ok(files.some((f) => f.subject === "project" && f.fields.length > 0));
+  assert.ok(files.some((f) => f.kind === "restored"));
+  assert.equal(files.filter((f) => f.subject === "other").length, 0);
+});
+
+test("the user's diff settings do not hide what changed, and are left as they are", async () => {
+  const vault = await gitVault({ nested: true });
+  await vault.createItem({ project: "SA", summary: "Configured" });
+  await vault.updateItem("SA-1", { priority: "high" });
+  const queries = [{}, { project: "SA" }, { key: "SA-1" }];
+  const plain = await Promise.all(queries.map((query) => vault.history(query)));
+  assert.deepEqual(lines(plain[0]!)[0], "modified SA-1 priority=high");
+
+  for (const settings of [
+    { "diff.srcPrefix": "old/", "diff.dstPrefix": "new/" },
+    { "diff.noprefix": "true" },
+    { "diff.mnemonicPrefix": "true" },
+    { "diff.relative": "false" },
+  ]) {
+    for (const [name, value] of Object.entries(settings)) await git(vault.root, "config", name, value);
+    const config = await git(vault.root, "config", "--local", "--list");
+    for (const [i, query] of queries.entries()) {
+      assert.deepEqual(await vault.history(query), plain[i], JSON.stringify([settings, query]));
+    }
+    assert.equal(await git(vault.root, "config", "--local", "--list"), config);
+    for (const name of Object.keys(settings)) await git(vault.root, "config", "--unset", name);
+  }
 });
 
 // -------------------------------------------------------- failures and cost

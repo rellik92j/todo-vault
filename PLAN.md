@@ -1383,6 +1383,13 @@ pathspec, History would list that repo's unrelated commits. There is a test that
 puts a vault in a subdirectory of a repo with its own commit and asserts it does
 not appear.
 
+**Paths are asked for the way the parser reads them** (TV-113). By default git
+prints them from the top of the repository, so in that nested vault every entry
+came back as some other file, with no key, fields or description change. The
+same happened with a `diff.srcPrefix`, `diff.dstPrefix` or `diff.noprefix` in the
+user's git config. `--relative` and fixed `--src-prefix`/`--dst-prefix` on each
+call settle both, and the user's config is not written to.
+
 **Everything degrades rather than throws.** Binary blocks, multi-hunk patches
 and unclosed frontmatter each produce a coarser answer with an `unparsed`
 reason, never an exception. A history view that dies on one odd commit is worse
