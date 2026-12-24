@@ -501,3 +501,18 @@ vault, its writes can still revert fields; vendor a bundle with the lock
 before relying on it. No new export or file: the guard is inside core, and a
 write that cannot get the lock in 30 seconds rejects with a `VaultError` whose
 message names the lock.
+
+**A write to an item whose file cannot be read is refused**, from the release
+after v0.14.0 (TV-127). It rejects with core's `VaultError`, and nothing was
+changed: the file is byte for byte as it was. There is no code to test for. The
+message names the file and the reason, so show it as it is:
+
+```
+ACME-1 was not changed, because its file cannot be read. Fix that first, or try again if another program has the file open: items/ACME-1.md: Frontmatter is not valid YAML: …
+```
+
+Up to v0.14.0 the write could replace the file with the copy in memory and
+resolve. Two cases differ. `updateItems` still resolves, with the item in
+`skipped` and this message as its `reason`. And if the file breaks while an
+attachment is being copied, the copy stays in `attachments/`, not recorded on
+the item, and the message says so. SCHEMA.md "Concurrency" has the rules.
