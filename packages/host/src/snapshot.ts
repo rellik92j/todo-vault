@@ -31,6 +31,14 @@ export interface ProjectSummary extends Project {
  */
 export interface VaultSnapshot {
   root: string;
+  /**
+   * Which opening of a vault this is a snapshot of: 1 for the first vault the
+   * service opened, and higher each time it opens one, the same folder again
+   * included. A snapshot with a lower number than one already shown is of a
+   * vault that has been left (TV-128). `VaultService` always sets it; it is
+   * optional because an older host did not.
+   */
+  opening?: number;
   projects: ProjectSummary[];
   items: Item[];
   /**
