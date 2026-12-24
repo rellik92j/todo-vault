@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 
 import { HISTORY_LOG_FORMAT, parseGitLog, type HistoryPage } from "./history.js";
 import { syncedRootFor } from "./links.js";
@@ -63,6 +63,9 @@ import { UndoLog } from "./undo-log.js";
 import { acquireWriteLock, WRITE_LOCK_DIR, WriteLockTimeoutError } from "./write-lock.js";
 
 const execFileAsync = promisify(execFile);
+
+/** How many files a refused project rename names before it says "and N more". */
+const MAX_FILES_NAMED = 10;
 
 export class VaultError extends Error {
   constructor(message: string) {
@@ -2756,7 +2759,7 @@ export class Vault {
    * be updated; `sync.jiraKey` is left alone because that one is Jira's.
    *
    * Refused, before anything is written, while `items/` has a file named for
-   * the project that is not one of the items being re-keyed (TV-101).
+   * the project that does not read as one of the items being re-keyed (TV-101).
    */
   async renameProject(oldKey: string, newKey: string): Promise<Project> {
     return this.freshWrite("all", async () => {
@@ -2840,16 +2843,17 @@ export class Vault {
   }
 
   /**
-   * Throw if `items/` has a `<PROJECT>-*.md` file that re-keying `mapping`
-   * would not move (TV-101). Most often that is an item that could not be read
-   * or parsed, so the index does not have it. A rename would leave it under a
-   * project that no longer exists, and nothing would say so. The same goes for
-   * a file that declares another key than its filename, such as a sync
-   * client's conflict copy.
+   * Throw if `items/` has a `<PROJECT>-*.md` file, in any case, that does not
+   * itself read as one of the items in `mapping` (TV-101). Most often that is
+   * an item that could not be read or parsed, so the index does not have it. A
+   * rename would leave it under a project that no longer exists, and nothing
+   * would say so. The same goes for a file that declares another key than its
+   * filename, such as a sync client's conflict copy.
    *
-   * It goes by the folder, not by the errors of the read that built the index,
-   * so it also sees a file that only failed to open for a moment, and one a
-   * build that takes no lock has written since.
+   * Every such file is read again and compared with what the index holds.
+   * That its key is in the index is not enough: another file may have supplied
+   * it (a readable "Copy of ACME-2.md" beside an ACME-2.md that will not
+   * parse), and the rename would write the copy's text and delete this file.
    */
   private async assertNoFileLeftBehind(
     projectKey: string,
@@ -2868,30 +2872,40 @@ export class Vault {
     }
 
     const left: string[] = [];
-    for (const file of files) {
-      if (!file.startsWith(`${projectKey}-`) || !file.endsWith(".md")) continue;
-      const fileKey = file.slice(0, -3);
-      if (mapping.has(fileKey)) continue;
+    for (const file of files.sort()) {
+      const fileKey = file.slice(0, -3).toUpperCase();
+      if (!fileKey.startsWith(`${projectKey}-`) || !file.endsWith(".md")) continue;
       try {
-        const { data } = parseFrontmatter(await fs.readFile(path.join(this.itemsDir, file), "utf8"));
-        const { key, project } = ItemFrontmatterSchema.parse(data);
-        left.push(
-          key !== fileKey
-            ? `items/${file} (it declares key: ${key})`
-            : project !== projectKey
-              ? `items/${file} (it declares project: ${project})`
-              : `items/${file} (it could not be read at first, but can be now, so try again)`,
-        );
+        const { data, body } = parseFrontmatter(await fs.readFile(path.join(this.itemsDir, file), "utf8"));
+        const parsed = ItemFrontmatterSchema.parse(data);
+        if (parsed.key !== fileKey) {
+          left.push(`items/${file}: it declares key: ${parsed.key}`);
+        } else if (!mapping.has(fileKey)) {
+          left.push(`items/${file}: it could not be read at first, but can be now, so try again`);
+        } else if (!isDeepStrictEqual({ ...parsed, description: body }, this.items.get(fileKey))) {
+          left.push(
+            `items/${file}: ${fileKey} was loaded with other content, so either another file declares ` +
+              "the same key, or this one changed just now and you can try again",
+          );
+        }
       } catch (err) {
         // Gone since the folder was listed, so there is nothing to leave behind.
         if (hasErrorCode(err, "ENOENT")) continue;
-        left.push(`items/${file} (${formatZodError(err)})`);
+        // The first line only: a YAML error goes on to quote the file.
+        const [reason] = formatZodError(err).split(/\r?\n/);
+        left.push(`items/${file}: ${reason.replace(/:$/, "")}`);
       }
     }
     if (!left.length) return;
+    const more = left.length - MAX_FILES_NAMED;
     throw new VaultError(
-      `Project ${projectKey} was not renamed, and nothing was changed: ${left.length} file(s) named for it ` +
-        `could not be read as its items and would be left behind. Fix or move these first: ${left.join("; ")}`,
+      [
+        `Project ${projectKey} was not renamed, and nothing was changed. ${left.length} file(s) named for it ` +
+          "do not read as its items, and would be lost or left behind. " +
+          "Fix or move each one first, unless it says to try again:",
+        ...left.slice(0, MAX_FILES_NAMED),
+        ...(more > 0 ? [`and ${more} more`] : []),
+      ].join("\n"),
     );
   }
 

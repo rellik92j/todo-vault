@@ -4131,7 +4131,10 @@ writing anything and names the files. Going ahead with a warning was the
 alternative, but the caller would then have to re-key the stray file and every
 reference to it by hand, while fixing the file first costs one edit. The check
 lists the folder rather than reusing the load's errors, so a file that failed to
-open only for a moment is caught too.
+open only for a moment is caught too. It reads each file again and compares it
+with the index, because a key in the index does not say which file it came from:
+with a readable `Copy of ACME-2.md` beside a broken `ACME-2.md`, the rename wrote
+the copy's text and deleted the broken file.
 
 **Each key floors the next.** The subtree used to call `allocateKey(target)`
 once per member with no floor. `allocateKey` counts on `.counters.json`
