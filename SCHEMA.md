@@ -35,8 +35,8 @@ vault/
 `load()` reads `items/` and `projects/` and nothing else, so anything in
 `.trash/` is invisible to every query without needing a flag to exclude it.
 
-`PROTOCOL.md` is free text written by whoever runs the vault. Nothing here ever
-writes it or parses it. When it has text, the MCP server's instructions give
+`PROTOCOL.md` is free UTF-8 text written by whoever runs the vault. Nothing here
+ever writes it or parses it. When it has text, the MCP server's instructions give
 its path, and `vault_get_protocol` returns its text as it is.
 
 Items and projects are trashed into separate folders because a project trashed

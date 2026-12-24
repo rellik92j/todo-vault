@@ -79,7 +79,7 @@ test("the instructions give PROTOCOL.md's full path, second, only when it has te
 
 test("vault_get_protocol returns the file's exact text, however long", async (t) => {
   const { root, file } = await newVault();
-  const text = `\n# Règles\r\n\r\n日本語, 🚀, “quotes” — and a tab\t.\r\n${"A long rule. ".repeat(3_000)}\nThe end.\n\n`;
+  const text = `\uFEFF\n# Règles\r\n\r\n日本語, 🚀, “quotes” — and a tab\t.\r\n${"A long rule. ".repeat(3_000)}\nThe end.\n\n`;
   assert.ok(text.length > 24_000, "longer than the limit other tools cut at");
   await fs.writeFile(file, text);
   const client = await connect(t, root);
@@ -120,27 +120,72 @@ test("vault_get_protocol reads the disk on each call, and says when there are no
   assertText(await getProtocol(client), none);
 });
 
-test("a PROTOCOL.md that cannot be read is an error with the path and reason, not 'no rules'", async (t) => {
-  const { root, file } = await newVault();
-  // A link to itself: there, but the system refuses to follow it. Unlike a
-  // permission change, this fails the same way on Windows, on Linux and as
-  // root. "junction" needs no special rights on Windows and is ignored
-  // everywhere else.
-  await fs.symlink(file, file, "junction");
-  const reason = await fs.readFile(file).then(
-    () => assert.fail("the link loop was readable"),
-    (err: NodeJS.ErrnoException) => err.code!,
-  );
-  assert.notEqual(reason, "ENOENT");
+/** Denies reading the file's contents to everyone, but leaves stat working. */
+async function denyRead(t: test.TestContext, file: string): Promise<void> {
+  if (process.platform === "win32") {
+    // S-1-1-0 is Everyone, whatever the system's language.
+    execFileSync("icacls", [file, "/deny", "*S-1-1-0:(RD)"], { stdio: "ignore" });
+    t.after(() => execFileSync("icacls", [file, "/remove:d", "*S-1-1-0"], { stdio: "ignore" }));
+  } else {
+    await fs.chmod(file, 0o000);
+  }
+}
 
-  const client = await connect(t, root);
-  assert.doesNotMatch(client.getInstructions()!, /PROTOCOL\.md/, "the server still starts, with no paragraph");
-  const result = await getProtocol(client);
-  assert.equal(result.isError, true);
-  const text = result.content[0].text;
-  assert.match(text, /^Error: This vault has a PROTOCOL\.md, but it could not be read/);
-  assert.ok(text.includes(`${file}: ${reason}: `), `path and reason (${reason}) in: ${text}`);
-});
+// "junction" needs no special rights on Windows and is ignored everywhere else.
+const unreadable: Array<{
+  name: string;
+  make: (t: test.TestContext, file: string) => Promise<void>;
+  /** Which step has to fail, so each case is known to test what it says. */
+  fails: "stat" | "read" | "decode";
+  skip?: string | false;
+}> = [
+  { name: "a link to itself", fails: "stat", make: (_t, file) => fs.symlink(file, file, "junction") },
+  {
+    name: "a link to a missing target",
+    fails: "stat",
+    make: (_t, file) => fs.symlink(path.join(path.dirname(file), "gone"), file, "junction"),
+  },
+  {
+    name: "a file whose read is denied",
+    fails: "read",
+    skip: process.getuid?.() === 0 && "root can read any file",
+    make: async (t, file) => {
+      await fs.writeFile(file, "# Rules\n");
+      await denyRead(t, file);
+    },
+  },
+  {
+    name: "a Windows-1252 file",
+    fails: "decode",
+    make: (_t, file) => fs.writeFile(file, Buffer.from("# Règles\r\n", "latin1")),
+  },
+  {
+    name: "a UTF-16 file",
+    fails: "decode",
+    make: (_t, file) => fs.writeFile(file, Buffer.from("\uFEFF# Rules\r\n", "utf16le")),
+  },
+];
+
+for (const { name, make, fails, skip } of unreadable) {
+  test(`${name} is an error with the path and reason, and keeps the paragraph`, { skip }, async (t) => {
+    const { root, file } = await newVault();
+    await make(t, file);
+    const code = (err: NodeJS.ErrnoException) => err.code ?? String(err);
+    const stat = await fs.stat(file).then(() => undefined, code);
+    const read = await fs.readFile(file).then(() => undefined, code);
+    assert.deepEqual([stat !== undefined, read !== undefined], [fails === "stat", fails !== "decode"], "fails at the step it is for");
+
+    const client = await connect(t, root);
+    const paragraph = client.getInstructions()!.split("\n\n")[1];
+    assert.ok(paragraph.includes(`read ${file},`), `still told there are rules: ${paragraph}`);
+
+    const result = await getProtocol(client);
+    assert.equal(result.isError, true, result.content[0].text);
+    const reason = fails === "decode" ? "the file is not valid UTF-8" : `${read}: `;
+    const expected = `Error: This vault has a PROTOCOL.md, but it could not be read, so its rules for agents are unknown. ${file}: ${reason}`;
+    assert.ok(result.content[0].text.startsWith(expected), result.content[0].text);
+  });
+}
 
 test("vault_get_protocol writes nothing and commits nothing", async (t) => {
   const { root, file } = await newVault();

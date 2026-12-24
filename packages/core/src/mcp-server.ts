@@ -22,7 +22,8 @@ import {
 import { formatZodError, isTickedFor, todayIso } from "./util.js";
 import { anyInteger, nonnegativeNumber } from "./zod3-numbers.js";
 import { VERSION } from "./version.js";
-import { readFileSync, statSync } from "node:fs";
+import { isUtf8 } from "node:buffer";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
 /**
@@ -54,17 +55,24 @@ const linkType = z.enum(["url", "file", "folder", "item", "outlook", "note"]);
 /**
  * The text of the vault's PROTOCOL.md, or undefined when there is no such file
  * (a folder of that name counts as none). A symlink is followed. Throws when
- * the file is there but cannot be read, so that is never taken for "no rules".
+ * something is there but its text cannot be had, so that is never taken for
+ * "no rules": a link to a missing target, a file that will not open, or one
+ * that is not UTF-8, which would otherwise decode to altered text.
  */
 function readProtocol(): string | undefined {
-  const stat = statSync(PROTOCOL_PATH, { throwIfNoEntry: false });
-  if (!stat?.isFile()) return undefined;
-  return readFileSync(PROTOCOL_PATH, "utf8");
+  // lstat, because stat cannot tell a missing file from a link to one.
+  if (!lstatSync(PROTOCOL_PATH, { throwIfNoEntry: false })) return undefined;
+  if (!statSync(PROTOCOL_PATH).isFile()) return undefined;
+  const bytes = readFileSync(PROTOCOL_PATH);
+  if (!isUtf8(bytes)) throw new Error("the file is not valid UTF-8. Save it as UTF-8.");
+  return bytes.toString("utf8");
 }
 
 /**
  * The paragraph that tells an agent the vault has a PROTOCOL.md, or "" when it
- * has none, so a vault without one gets the same instructions as before.
+ * has none, so a vault without one gets the same instructions as before. One
+ * that is there but unreadable still gets the paragraph: the agent then asks
+ * the tool and hears why, rather than never learning that there are rules.
  *
  * It goes second in the block because clients cut long instructions from the
  * end: Claude Code keeps 4,096 characters, and kept 2,048 before v2.1.296. It
@@ -74,8 +82,7 @@ function protocolParagraph(): string {
   try {
     if (!readProtocol()?.trim()) return "";
   } catch {
-    // Not worth refusing to start over; vault_get_protocol reports the reason.
-    return "";
+    // Fall through to the paragraph; vault_get_protocol reports the reason.
   }
   return `This vault has rules for agents. Before you first write to it, read ${PROTOCOL_PATH}, unless its text is already in this conversation. If you cannot read that file, vault_get_protocol returns the same text.\n\n`;
 }
@@ -576,7 +583,7 @@ server.registerTool(
 
 Args: none
 
-Returns: the file's exact text and nothing else. When the vault has no PROTOCOL.md, or it is empty, a sentence saying so (not an error). When the file is there but cannot be read, an error with the reason.
+Returns: the file's exact text and nothing else. When the vault has no PROTOCOL.md, or it is empty, a sentence saying so (not an error). When the file is there but cannot be read as UTF-8 text, an error with the reason.
 
 Use when: you are about to write to this vault for the first time and its rules are not already in the conversation.
 Don't use when: you have already read PROTOCOL.md.`,

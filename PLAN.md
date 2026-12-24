@@ -5875,10 +5875,14 @@ instructions at 4,096 characters, and did at 2,048 before v2.1.296. Ours are
 about 1,900 without the paragraph, so one at the end could be lost.
 
 **"No rules" is only said when it is true.** A missing or blank file is a plain
-sentence, not an error. A file that is there but cannot be read is an error with
-the path and reason. The server still starts in that case, without the
-paragraph. The tool reads the disk on each call, so it finds a file created
-after start-up; the paragraph needs a restart.
+sentence, not an error. Something that is there but cannot be read is an error
+with the path and reason: a link whose target is missing, a file that will not
+open, or one that is not UTF-8. The last would otherwise come back altered with
+nothing to say so. The first version used `stat` alone, which cannot tell a
+dangling link from no file. In each of those cases the server still starts and
+still gives the paragraph, so the agent asks the tool and hears the reason. The
+tool reads the disk on each call, so it finds a file created after start-up; the
+paragraph needs a restart.
 
 **Size.** The whole text reaches the model up to 50,000 characters in Claude
 Code and 20,480 bytes in Copilot CLI 1.0.123. Above that each saves the result
@@ -5886,8 +5890,9 @@ to a file and gives the model its path, so there is no paging here.
 
 **Tests.** `mcp-protocol.test.ts`, over stdio: the paragraph with and without
 `VAULT_GIT`, with a relative `VAULT_DIR` and with a blank file; the exact text
-past 24,000 characters; a file created, edited, blanked, deleted and replaced by
-a folder while the server runs; an unreadable file, forced with a link to
-itself, which fails alike on Windows and Linux; and a call that leaves the
+past 24,000 characters, BOM included; a file created, edited, blanked, deleted
+and replaced by a folder while the server runs; the paragraph and the error for
+a link to itself, a link to nothing, a file whose read is denied while `stat`
+still works, a Windows-1252 file and a UTF-16 one; and a call that leaves the
 files, `HEAD` and `git status` as they were. The embed smoke test covers both
 halves in the bundled server.
