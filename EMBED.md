@@ -133,7 +133,8 @@ From the release after v0.13.1 (TV-105):
   before, and it is watched. That can happen when another program holds
   `scratch/` for a moment. `root` says which vault is open, and `snapshot()`
   tries again. If you have asked for no snapshot by the time the watcher is ready, a
-  `changed` event brings one.
+  `changed` event brings one, unless the last snapshot this service gave out is
+  still right.
 - **One `changed` event can carry several changes.** Changes that arrive close
   together, or while a write holds the queue, share one reload. Compare
   snapshots rather than counting events.
