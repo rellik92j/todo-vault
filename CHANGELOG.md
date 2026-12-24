@@ -9,6 +9,102 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Until 1.0.0
 the version is pre-1.0 semver: 1.0.0 is reserved for freezing the vault file
 format (`SCHEMA.md`) and the MCP tool names and shapes.
 
+## [0.14.0] - 2026-12-24
+
+An edit in a large vault shows sooner, because the vault is no longer read from
+scratch each time. An item's history lists that item's own changes, page by
+page. A vault can hand agents its own rules through a new MCP tool, and
+embedders get `VaultService.refresh`. Nothing in the vault's file format
+changes. Embedders: items are now shared between snapshots, and `changed` can
+arrive at new times. See the entries under Changed, and "Snapshots and changes"
+in `EMBED.md`, which calls this version "the release after v0.13.1".
+
+### Added
+
+- **`vault_get_protocol`, the vault's own rules for agents.** A vault can keep
+  rules for agents in a `PROTOCOL.md` at its top. This read-only MCP tool
+  returns its exact text, uncut. With no such file, or an empty one, it says
+  the vault sets no rules; a file that cannot be read as UTF-8 is an error with
+  the reason. When the file has text as the server starts, or is there but
+  cannot be read, the server's instructions also give its full path. A vault
+  without one gets the same instructions as before. A server already running
+  has to be restarted. (#194)
+- **`VaultService.refresh` for embedders.** `refresh()` brings the vault in
+  memory up to date with the disk and does nothing else, for a check just
+  before a write. `snapshot()` does that too, but also runs four `git`
+  commands. It resolves to `{ items, projects, errors, notices }` (the exported
+  type `RefreshResult`) and sends no `changed` event itself. Most problems come
+  back in `errors` rather than as a rejection, so look there before taking a
+  missing item for a deleted one. For an older `host.cjs`, check
+  `typeof service.refresh === "function"` and fall back to `snapshot()`. (#196)
+
+### Changed
+
+- **Only changed files are read again.** Loading a vault checks each file's
+  inode, size and times, and reads the ones that differ from its last load. A
+  file changed in the last 3 seconds, or on a Windows network path, is always
+  read. In a synthetic vault of 600 items, an edit in the app took about 0.7 s
+  to show instead of about 1.9 s on the same busy machine. What is left is
+  mostly `git`. This covers the app, the MCP server and embedders. Writes still
+  start from the files on disk, read under the write lock. Refresh in the app,
+  and `VaultService.reload()`, read every file. (#197)
+- **Opening a vault loads it once, and so does each change on disk.** Both used
+  to load it twice. While one reload waits its turn, further changes no longer
+  queue more of them, which every write had to wait behind. (#196, #197)
+- **Embedders: treat everything in a snapshot as read-only.** An item whose
+  file has not changed is now the same object in one snapshot as in the last,
+  and the one `read(fn)` gives. Changing one in place would show in later
+  snapshots until its file changes. The `items` array itself is new each time.
+  (#197)
+- **Embedders: `changed` can follow `open()` and `init()`, and one event can
+  carry several changes.** Both return before the watcher is ready. Once it is,
+  the service looks again, and sends one `changed` if anything differs from
+  what the host was given. Subscribe before you open. Changes close together
+  share one event, so compare snapshots rather than counting events. If
+  `open()` rejects while making its snapshot, the vault is open, as before, and
+  is now watched too. (#196, #197)
+
+### Fixed
+
+- **An item's history lists its own changes, and pages through them.** The
+  item view, `vault history <KEY>` and `VaultService.getHistory({ key })`
+  could list the changes of an item it was copied from, repeat changes from
+  page to page, or stop at a re-key that rewrote most of the file. Core now
+  follows the item by its `id`, through re-keys, moves, the trash and
+  restores. `offset` and `hasMore` are right for one item, an item in the
+  trash has `trashed` as its newest entry, and a key the item no longer has
+  gives `renamed` with the new key instead of `deleted`. No type or signature
+  changes.
+
+  A page can take longer: mostly 0.4 to 0.9 s in a test vault of 9,000
+  commits, against 0.1 to 0.6 s before. Limits, all in vaults with merged
+  branches or hand-made commits:
+  - Changes made on one branch while another re-keyed, moved, or trashed and
+    restored the item are left out once the two are merged.
+  - If one hand-made commit both re-keyed an item and put another at its old
+    key, the item's history starts at that commit.
+  - Another item's changes can still be listed where a hand-made commit put
+    that item in the file, or a merge edited the `id` or put the item at a key
+    or folder path the other one also had.
+
+  (#195)
+- **History works in a vault inside a larger git repository.** Every change
+  there came back without its item, fields or description. The git settings
+  `diff.noprefix`, `diff.srcPrefix` and `diff.dstPrefix` did the same to any
+  vault. (#195)
+- **Renaming a project no longer leaves an unreadable item behind.** An item
+  file that could not be read or parsed stayed under the old key, in a project
+  that no longer existed, with no warning. The rename is now refused before
+  anything changes, and the error names each file and why. A file whose name
+  and declared key differ, such as a sync client's conflict copy named for the
+  project, also stops it. (#193)
+- **A change made while a vault is opening is no longer missed.** One made
+  before the watcher was ready stayed unseen until the next change. (#197)
+- **A folder that cannot be listed is no longer taken for an empty one.** If
+  `items/` or `projects/` exists but cannot be read, `errors` says so and what
+  was loaded stays, where every item used to look deleted. A write that has to
+  re-read the whole folder is refused. (#197)
+
 ## [0.13.1] - 2026-12-21
 
 The desktop app now receives every item in the vault, and so does an embedder
