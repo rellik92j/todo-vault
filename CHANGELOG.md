@@ -95,9 +95,9 @@ in `EMBED.md`, which calls this version "the release after v0.13.1".
 - **Renaming a project no longer leaves an unreadable item behind.** An item
   file that could not be read or parsed stayed under the old key, in a project
   that no longer existed, with no warning. The rename is now refused before
-  anything changes, and the error names each file and why. A file whose name
-  and declared key differ, such as a sync client's conflict copy named for the
-  project, also stops it. (#193)
+  anything changes, and the error names the files (at most ten, then "and N
+  more") and why. A file whose name and declared key differ, such as a sync
+  client's conflict copy named for the project, also stops it. (#193)
 - **A change made while a vault is opening is no longer missed.** One made
   before the watcher was ready stayed unseen until the next change. (#197)
 - **A folder that cannot be listed is no longer taken for an empty one.** If
