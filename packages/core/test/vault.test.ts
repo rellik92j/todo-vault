@@ -2957,6 +2957,75 @@ test("parseGitLog reads trash and restore out of rename headers", () => {
   assert.equal(parseGitLog(logRecord("Restore OPS-6", restored))[0].files[0].kind, "restored");
 });
 
+test("parseGitLog reads a copy as a new file that says what it was copied from", () => {
+  const identical = [
+    "diff --git a/items/OPS-6.md b/items/OPS-9.md",
+    "similarity index 100%",
+    "copy from items/OPS-6.md",
+    "copy to items/OPS-9.md",
+    "",
+  ].join("\n");
+  assert.deepEqual(parseGitLog(logRecord("Copy", identical))[0].files, [
+    {
+      kind: "added",
+      path: "items/OPS-9.md",
+      fromPath: "items/OPS-6.md",
+      subject: "item",
+      key: "OPS-9",
+      fields: [],
+      bodyChanged: false,
+    },
+  ]);
+
+  const edited = [
+    "diff --git a/items/OPS-6.md b/items/OPS-9.md",
+    "similarity index 90%",
+    "copy from items/OPS-6.md",
+    "copy to items/OPS-9.md",
+    "index 1111111..2222222 100644",
+    "--- a/items/OPS-6.md",
+    "+++ b/items/OPS-9.md",
+    "@@ -1,5 +1,5 @@",
+    " ---",
+    "-key: OPS-6",
+    "+key: OPS-9",
+    " summary: Copied",
+    " ---",
+    " ",
+    "",
+  ].join("\n");
+  const [copy] = parseGitLog(logRecord("Copy", edited))[0].files;
+  assert.equal(copy.kind, "added");
+  assert.equal(copy.fromPath, "items/OPS-6.md");
+  assert.equal(copy.key, "OPS-9");
+  assert.equal(copy.title, "Copied");
+  assert.deepEqual(copy.fields, [], "a new file is not twenty changed fields");
+});
+
+test("parseGitLog names the file when a change has no content to show", () => {
+  const mode = [
+    "diff --git a/items/OPS-5.md b/items/OPS-5.md",
+    "old mode 100644",
+    "new mode 100755",
+    "",
+  ].join("\n");
+  const [changed] = parseGitLog(logRecord("Mode", mode))[0].files;
+  assert.equal(changed.kind, "modified");
+  assert.equal(changed.path, "items/OPS-5.md");
+  assert.equal(changed.subject, "item");
+  assert.equal(changed.key, "OPS-5");
+
+  const empty = [
+    "diff --git a/notes b/x.txt b/notes b/x.txt",
+    "new file mode 100644",
+    "index 0000000..e69de29",
+    "",
+  ].join("\n");
+  const [added] = parseGitLog(logRecord("Empty", empty))[0].files;
+  assert.equal(added.kind, "added");
+  assert.equal(added.path, "notes b/x.txt", "a path that looks like the separator");
+});
+
 test("parseGitLog degrades rather than throwing on binary, multi-hunk and broken files", () => {
   const binary = [
     "diff --git a/items/OPS-4.md b/items/OPS-4.md",

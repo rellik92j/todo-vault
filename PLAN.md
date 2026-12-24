@@ -1350,14 +1350,112 @@ safety, and nothing is lost because attaching a file also rewrites the item's
 render as `trashed`/`restored` rather than as a raw path into `.trash`. And a
 project rename scores only 57–75% similarity, because the key is rewritten
 inside the file as well as in the filename — so rename detection stays at git's
-default 50%. Tightening to 90% would have broken exactly the case `--follow`
-most needs to survive.
+default 50%, and tightening it to 90% would have lost those. One item's history
+no longer depends on similarity at all; see the next paragraph.
+
+**One item is followed by its `id`, not by `git log --follow`** (TV-112). The
+first version used `--follow`, and it was wrong in three ways. It follows copies
+as well as renames, so an item created with nearly the same text as another one
+listed that item's changes too. It counts every commit in the vault for
+`--skip`, not only the item's, so pages repeated changes, or lost the older ones
+when a rename was in the skipped part. And it needs 50% similarity, while an item
+with a dozen `dependsOn` keys scores 45% after a project rename, because every
+key in it is rewritten. No threshold fixes both ends of that: a lower one follows
+more copies. The `id` has neither problem, since a re-key keeps it and a new item
+gets its own. So core lists the commits on the item's path without patches. Where
+that path was added, it compares the `id` with those of the item files deleted in
+the same commit. A match is a re-key, a move, the trash or a restore, and the
+walk goes on from there; no match is where the item starts. Only then does it
+read patches, for the page's commits and the item's own paths. A copy is left
+out, not reported: its first entry is `added`, like any other item's.
+
+It costs more git runs, by design: four for an item that was never re-keyed,
+and three more for each re-key the page reaches, plus one for every further 100
+item files deleted in the same commit. Any of them failing fails the whole read.
+A short list would claim that the item starts where the reading stopped.
+
+What the first build of this got wrong, each found in review by comparing with
+`--follow`. An attachment in the trash is under `.trash/items/` too, so only
+the `.md` files directly in the two item folders are read. There is no limit on
+the output of that reading, because a hundred large items passed any fixed one,
+and the failed read emptied the page. The price is memory: 100 item files of 5 MB
+in one commit take about 1.2 GB. The commits come in `--topo-order`: by
+date, git's default, one slow clock among merged branches put an edit after the
+item's creation, where the walk stops. It costs a walk of the whole log for a
+page that would have ended sooner, about 250 ms at 9,000 commits. And the vault's
+own folder can move inside its repository, so the `id` is looked for among the
+item files deleted anywhere in the commit, those in the same folder first. The
+walk keeps its paths from the top of the repository for that, and makes them the
+vault's own only when it reads the patches. A later review found a fifth: a
+commit that adds the file is not always where the item starts. A squash merge
+or a cherry-pick adds it on a second branch, so the walk also goes on when the
+next older commit on that path holds the same `id`.
+
+**Two items can have had the same path.** Two branches that each create an item
+can give both the same key, and after a merge the log of that path holds both. So
+the walk starts from the file as it is now, or from the newest commit that removed
+it when the key is not live, and passes over commits whose file holds another
+`id`. Reading every version for that would be slow, and is rarely needed: the raw
+log gives the blob before and after each commit, and while each one starts from
+what the next older one left, it is one line of changes to one file. Only a break
+in that line, a merge or a reused key, has the `id`s read. When commits are then
+left out, the whole log of the path is read, so that a page does not depend on
+how much was asked for.
+
+An `id` edited by hand still means one item, which core never does but a person
+can. A commit that changed the `id` ties the two together, whichever of them the
+item has now, so an edit on a branch whose file the merge did not keep counts too.
+An `id` edited in a merge commit cannot be seen that way, because merges are not
+in the log. It shows as a history without a commit that added the file, and then
+nothing is left out. Other mixes of a hand-edited `id` and a merge are not chased.
+
+**Another item's changes can still be listed**, as `--follow` did, in two cases:
+
+- One commit made by hand put another item in the file, also on a side branch.
+- A merge edited the item's `id`, or put the item at a key or folder path that
+  another item also had. The second needs no edited `id`. For example, both
+  branches create an item that gets the same key, one branch also moves the
+  vault's folder, and the merge keeps the other branch's item. Or a merge keeps
+  both of two items under one key, and gives one a key that a trashed or re-keyed
+  item had. The list then holds that other item's changes, and not the item's own
+  from before the merge.
+
+Nothing core writes does either on its own. Telling the two merges apart was tried
+in review, and left such an item with an empty history until its next edit. Too
+much was judged better than nothing.
+
+**What `--follow` showed and this does not**, both accepted on purpose:
+
+- Changes made on a parallel branch while the other one re-keyed, trashed and
+  restored, or moved the item, once the two are merged. A move of the vault's
+  folder counts too. The walk goes on from the commit that moved the file, so it
+  does not see the other side. That side can be the trunk: with the trash and
+  restore on a merged branch, the changes left out are the trunk's own, under the
+  same key and possibly newer than the restore. The vault commits on one branch,
+  and finding these would mean walking every side branch.
+- The older changes of an item, when one commit made by hand both re-keyed it and
+  put another item at its old key. Its history starts at that commit, and the
+  other item's history goes on into its changes. Core never makes such a commit.
+  The same goes for one on a side branch, merged since.
+
+Two more limits: a re-key split over two commits by hand (new file first, old one
+deleted later) looks like a copy, and an item with no readable `id` is not
+followed past a re-key.
 
 **A pathspec is always passed, never omitted.** `gitStatus()` already models
 `repoRoot !== root` because a vault can live inside a larger notes repo; with no
 pathspec, History would list that repo's unrelated commits. There is a test that
 puts a vault in a subdirectory of a repo with its own commit and asserts it does
 not appear.
+
+**Paths are asked for the way the parser reads them** (TV-113). By default git
+prints them from the top of the repository, so in that nested vault every entry
+came back as some other file, with no key, fields or description change. The
+same happened with a `diff.srcPrefix`, `diff.dstPrefix` or `diff.noprefix` in the
+user's git config. `--relative` and fixed `--src-prefix`/`--dst-prefix` settle
+both, and the user's config is not written to. One item's history leaves out
+`--relative` and takes the folder off itself, because an older change can be in
+the folder the vault was in before.
 
 **Everything degrades rather than throws.** Binary blocks, multi-hunk patches
 and unclosed frontmatter each produce a coarser answer with an `unparsed`

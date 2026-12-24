@@ -92,6 +92,20 @@ export interface HistoryPage {
  */
 export const HISTORY_LOG_FORMAT = "%x00%H%x00%an%x00%cI%x00%s";
 
+/** The `--format` that goes with `--raw`, for `parseRawLog` to read. */
+export const HISTORY_RAW_FORMAT = "%x00%H";
+
+/** One file in one commit, as `git log --raw -z --no-abbrev --no-renames` lists it. */
+export interface RawChange {
+  /** A, M, D or T. Never a rename or a copy: `--no-renames` is always passed. */
+  status: string;
+  /** The file's blob on each side. All zeros where it does not exist. */
+  before: string;
+  after: string;
+  /** From the top of the repository, which a vault can be a folder in. */
+  path: string;
+}
+
 /**
  * Fields never shown. `updated` changes on every single write and is already
  * implied by the commit timestamp; `sync.contentHash` is a 16-hex-character
@@ -134,6 +148,94 @@ export function keyFromPath(p: string): { subject: FileChange["subject"]; key?: 
 
 function isTrashPath(p: string): boolean {
   return p.startsWith(".trash/");
+}
+
+// ------------------------------------------------- finding an item's commits
+
+/**
+ * Read `git log --raw -z --format=HISTORY_RAW_FORMAT`, or the one commit of a
+ * `git diff-tree --raw -z`, into what each commit did to each file.
+ *
+ * `-z` because git otherwise quotes a path that holds a quote, a tab, a
+ * newline or a backslash, and the path is handed back to git as it is.
+ */
+export function parseRawLog(stdout: string): Array<RawChange & { hash: string }> {
+  const out: Array<RawChange & { hash: string }> = [];
+  const parts = stdout.split("\0");
+  let hash = "";
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!.replace(/^\n/, "");
+    const change = /^:\d+ \d+ ([0-9a-f]+) ([0-9a-f]+) ([A-Z])\d*$/.exec(part);
+    if (change) {
+      const [, before, after, status] = change;
+      // The path is the next part whatever it looks like, so skip past it.
+      i += 1;
+      out.push({ hash, status: status!, before: before!, after: after!, path: parts[i] ?? "" });
+    } else if (FULL_HASH_RE.test(part)) {
+      hash = part;
+    }
+  }
+  return out;
+}
+
+/**
+ * Split a path from the top of the repository into the vault folder it is in
+ * and the item file inside that. Undefined for anything that is not an item
+ * file, such as an attachment in `.trash/items/<key>-<stamp>-attachments/`.
+ */
+export function splitItemPath(path: string): { folder: string; file: string } | undefined {
+  const m = /^((?:[^]*?\/)??)((?:\.trash\/)?items\/[^/]+\.md)$/.exec(path);
+  return m ? { folder: m[1]!, file: m[2]! } : undefined;
+}
+
+/**
+ * Read `git cat-file --batch` output into blob → contents. A blob git could
+ * not find is left out, so the caller can tell "missing" from "empty".
+ */
+export function parseBlobBatch(bytes: Uint8Array): Map<string, Uint8Array> {
+  const decoder = new TextDecoder();
+  const out = new Map<string, Uint8Array>();
+  let at = 0;
+  while (at < bytes.length) {
+    const eol = bytes.indexOf(10, at);
+    if (eol === -1) break;
+    const [hash, , size] = decoder.decode(bytes.subarray(at, eol)).split(" ");
+    if (size === undefined) {
+      at = eol + 1; // "<hash> missing"
+      continue;
+    }
+    const end = eol + 1 + Number(size);
+    out.set(hash!, bytes.subarray(eol + 1, end));
+    at = end + 1;
+  }
+  return out;
+}
+
+/** The `id` in an item file, or undefined when it has none that can be read. */
+export function itemIdOf(text: string): string | undefined {
+  try {
+    const { id } = parseFrontmatter(text).data;
+    return typeof id === "string" || typeof id === "number" ? String(id) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Put the files most likely to be the other end of a move first: the same key
+ * (trash and restore), then the same number (a project rename keeps it). Only
+ * an order for reading them in. What decides is the `id` inside.
+ */
+export function likeliestFirst<T extends { path: string }>(path: string, changes: T[]): T[] {
+  const keyOf = (p: string): string => keyFromPath(splitItemPath(p)?.file ?? p).key ?? "";
+  const key = keyOf(path);
+  const number = key.slice(key.lastIndexOf("-"));
+  const rank = (change: T): number => {
+    const other = keyOf(change.path);
+    if (other === key) return 0;
+    return other.slice(other.lastIndexOf("-")) === number ? 1 : 2;
+  };
+  return [...changes].sort((a, b) => rank(a) - rank(b));
 }
 
 // ------------------------------------------------------------ field values
@@ -335,8 +437,14 @@ export function diffFrontmatter(
  * including a committed 2.6 MB PDF, contains no NUL bytes. The hash check below
  * is belt and braces: a stray NUL inside a patch re-joins to the diff it came
  * from rather than desynchronising every commit after it.
+ *
+ * Paths have to start at the vault's folder to be read as the vault's files.
+ * Either git was asked for that (`--relative`), or `toVaultPath` makes them so.
  */
-export function parseGitLog(stdout: string): HistoryEntry[] {
+export function parseGitLog(
+  stdout: string,
+  toVaultPath: (path: string, hash: string) => string = (path) => path,
+): HistoryEntry[] {
   const parts = stdout.split("\0");
   const entries: HistoryEntry[] = [];
   const raw: string[] = [];
@@ -363,15 +471,18 @@ export function parseGitLog(stdout: string): HistoryEntry[] {
     i += 4;
   }
 
-  return entries.map((entry, n) => ({ ...entry, files: parseDiff(raw[n] ?? "") }));
+  return entries.map((entry, n) => ({
+    ...entry,
+    files: parseDiff(raw[n] ?? "", (path) => toVaultPath(path, entry.hash)),
+  }));
 }
 
-function parseDiff(patch: string): FileChange[] {
+function parseDiff(patch: string, toVaultPath: (path: string) => string): FileChange[] {
   if (!patch.trim()) return [];
   return patch
     .split(/^(?=diff --git )/m)
     .filter((block) => block.startsWith("diff --git "))
-    .map(parseFileBlock);
+    .map((block) => parseFileBlock(block, toVaultPath));
 }
 
 interface HunkHeader {
@@ -385,18 +496,54 @@ function parseHunkHeader(line: string): HunkHeader | undefined {
   return { beforeStart: Number(m[1]), afterStart: Number(m[2]) };
 }
 
-function stripPrefix(p: string): string {
+function stripPrefix(name: string): string {
+  // Git ends a name that has a space in it with a tab.
+  const p = unquote(name.replace(/\t$/, ""));
   if (p === "/dev/null") return "";
   return p.replace(/^[ab]\//, "");
 }
 
-function parseFileBlock(block: string): FileChange {
+const ESCAPES: Record<string, string> = {
+  a: "\x07",
+  b: "\b",
+  t: "\t",
+  n: "\n",
+  v: "\v",
+  f: "\f",
+  r: "\r",
+};
+
+/** Undo git's quoting of a path that holds a quote, a backslash or a control character. */
+function unquote(name: string): string {
+  if (!/^"[^]*"$/.test(name)) return name;
+  return name.slice(1, -1).replace(/((?:\\[0-7]{3})+)|\\(.)/g, (_, octal, char: string) => {
+    if (!octal) return ESCAPES[char] ?? char;
+    const bytes = (octal as string).slice(1).split("\\").map((n) => Number.parseInt(n, 8));
+    return new TextDecoder().decode(new Uint8Array(bytes));
+  });
+}
+
+/**
+ * The path in `diff --git a/<path> b/<path>`, when both sides name the same
+ * file. The one place git gives the path of a change with no content to show,
+ * such as a change of file mode or an empty new file.
+ */
+function headerPath(line: string): string | undefined {
+  const names = line.slice("diff --git ".length);
+  const half = (names.length - 1) / 2;
+  const before = stripPrefix(names.slice(0, half));
+  return before === stripPrefix(names.slice(half + 1)) ? before : undefined;
+}
+
+function parseFileBlock(block: string, toVaultPath: (path: string) => string): FileChange {
   const lines = block.split("\n");
 
   let isNew = false;
   let isDeleted = false;
   let renameFrom: string | undefined;
   let renameTo: string | undefined;
+  let copyFrom: string | undefined;
+  let copyTo: string | undefined;
   let minusPath: string | undefined;
   let plusPath: string | undefined;
   let binary = false;
@@ -410,8 +557,10 @@ function parseFileBlock(block: string): FileChange {
     }
     if (line.startsWith("new file mode")) isNew = true;
     else if (line.startsWith("deleted file mode")) isDeleted = true;
-    else if (line.startsWith("rename from ")) renameFrom = line.slice("rename from ".length);
-    else if (line.startsWith("rename to ")) renameTo = line.slice("rename to ".length);
+    else if (line.startsWith("rename from ")) renameFrom = unquote(line.slice("rename from ".length));
+    else if (line.startsWith("rename to ")) renameTo = unquote(line.slice("rename to ".length));
+    else if (line.startsWith("copy from ")) copyFrom = unquote(line.slice("copy from ".length));
+    else if (line.startsWith("copy to ")) copyTo = unquote(line.slice("copy to ".length));
     else if (line.startsWith("--- ")) minusPath = stripPrefix(line.slice(4));
     else if (line.startsWith("+++ ")) plusPath = stripPrefix(line.slice(4));
     else if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) {
@@ -420,16 +569,19 @@ function parseFileBlock(block: string): FileChange {
   }
 
   const isRename = renameFrom !== undefined && renameTo !== undefined;
-  const fromPath = isRename ? renameFrom! : minusPath;
-  const toPath = isRename ? renameTo! : plusPath;
-  const path = toPath || fromPath || "";
+  const isCopy = copyFrom !== undefined && copyTo !== undefined;
+  const located = (p: string | undefined) => (p ? toVaultPath(p) : p);
+  const fromPath = located(isRename ? renameFrom : isCopy ? copyFrom : minusPath);
+  const toPath = located(isRename ? renameTo : isCopy ? copyTo : plusPath);
+  const path = toPath || fromPath || located(headerPath(lines[0]!)) || "";
 
   let kind: FileChangeKind = "modified";
-  if (isNew) kind = "added";
+  // A copy is a new file, and `fromPath` says what it was copied from.
+  if (isNew || isCopy) kind = "added";
   else if (isDeleted) kind = "deleted";
   else if (isRename) {
-    const from = renameFrom!;
-    const to = renameTo!;
+    const from = fromPath!;
+    const to = toPath!;
     if (!isTrashPath(from) && isTrashPath(to)) kind = "trashed";
     else if (isTrashPath(from) && !isTrashPath(to)) kind = "restored";
     else kind = "renamed";
@@ -439,7 +591,7 @@ function parseFileBlock(block: string): FileChange {
   const base: FileChange = {
     kind,
     path,
-    ...(isRename || (fromPath && toPath && fromPath !== toPath) ? { fromPath } : {}),
+    ...(isRename || isCopy || (fromPath && toPath && fromPath !== toPath) ? { fromPath } : {}),
     subject,
     ...(pathKey ? { key: pathKey } : {}),
     fields: [],

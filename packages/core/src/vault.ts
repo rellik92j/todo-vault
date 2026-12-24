@@ -4,7 +4,19 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 
-import { HISTORY_LOG_FORMAT, parseGitLog, type HistoryPage } from "./history.js";
+import {
+  HISTORY_LOG_FORMAT,
+  HISTORY_RAW_FORMAT,
+  itemIdOf,
+  likeliestFirst,
+  parseBlobBatch,
+  parseGitLog,
+  parseRawLog,
+  splitItemPath,
+  type HistoryEntry,
+  type HistoryPage,
+  type RawChange,
+} from "./history.js";
 import { syncedRootFor } from "./links.js";
 import { readFolder, statsAreTrusted, type FolderRead, type Kept } from "./load-cache.js";
 import { parseFrontmatter, serializeFrontmatter } from "./markdown.js";
@@ -289,7 +301,18 @@ export type TurnOnHistoryResult =
 export const TURN_ON_HISTORY_SUBJECT = "Turn on history";
 
 export interface HistoryQuery {
-  /** One item, followed across key changes. Mutually exclusive with project. */
+  /**
+   * One item's own changes, back to its creation. It is followed by its `id`
+   * through key changes, the trash and restores, and a move of the vault's
+   * folder inside its repository. An item it was copied from is not listed, nor
+   * one that had this key before, with two exceptions. A single commit, on any
+   * merged branch, replaced the one's file with the other's: that reads as an
+   * `id` edited by hand. Or a merge itself edited this item's `id`, or put the
+   * item at a key or folder path that the other one also had. Left out are
+   * changes made on a parallel branch while the other one re-keyed, trashed and
+   * restored, or moved the item (its vault's folder included), once the two are
+   * merged. Mutually exclusive with project.
+   */
   key?: string;
   /** One project's items and its project file. */
   project?: string;
@@ -297,6 +320,32 @@ export interface HistoryQuery {
   /** Default 25, capped at 100 — this returns a page, not a whole repo. */
   limit?: number;
 }
+
+/**
+ * One commit that changed an item, and where the item's file was. The paths
+ * start at the top of the repository, because the vault's folder can move in it.
+ */
+interface ItemCommit {
+  hash: string;
+  status: string;
+  /** The file's blob before the commit. */
+  before: string;
+  path: string;
+  /** Where the file came from, when this commit moved it to `path`. */
+  from?: string;
+  /** Where the file went, when this commit moved it away from `path`. */
+  to?: string;
+}
+
+/** Set on every history read, so the user's git config cannot change its output. */
+const HISTORY_CONFIG = [
+  ...["-c", "core.quotepath=false"],
+  ...["-c", "log.showRoot=true"],
+  ...["-c", "diff.relative=false"],
+];
+
+/** How many item files one `git cat-file` reads while looking for an `id`. */
+const ID_BATCH = 100;
 
 export class Vault {
   readonly root: string;
@@ -3626,23 +3675,23 @@ export class Vault {
     const limit = Math.min(Math.max(query.limit ?? 25, 1), 100);
     const offset = Math.max(query.offset ?? 0, 0);
 
-    // execFile takes an argv array, so there is no shell to inject into. The
-    // check is so a malformed key is a clean empty answer rather than a
-    // confusing git error about an unmatched pathspec.
+    // So a malformed key is a clean empty answer rather than a confusing git
+    // error about an unmatched pathspec.
     if (query.key && !ITEM_KEY_RE.test(query.key)) return { entries: [], hasMore: false };
     if (query.project && !PROJECT_KEY_RE.test(query.project)) {
       return { entries: [], hasMore: false };
     }
 
-    // A pathspec is always passed, never omitted. gitStatus() already models
-    // repoRoot !== root because a vault can sit inside a larger notes repo;
-    // with no pathspec, History would list that repo's unrelated commits.
-    // attachments/ is left out because a diff of PDF bytes is unreadable, and
-    // nothing is lost: attaching a file also rewrites the item's `attachments`
-    // array in the same commit, which is the legible version of the event.
-    const paths = query.key
-      ? [`items/${query.key}.md`]
-      : query.project
+    try {
+      if (query.key) return await this.itemHistory(query.key, offset, limit);
+
+      // A pathspec is always passed, never omitted. gitStatus() already models
+      // repoRoot !== root because a vault can sit inside a larger notes repo;
+      // with no pathspec, History would list that repo's unrelated commits.
+      // attachments/ is left out because a diff of PDF bytes is unreadable, and
+      // nothing is lost: attaching a file also rewrites the item's `attachments`
+      // array in the same commit, which is the legible version of the event.
+      const paths = query.project
         ? [
             `items/${query.project}-*.md`,
             `projects/${query.project}.md`,
@@ -3650,18 +3699,361 @@ export class Vault {
           ]
         : ["items", "projects", ".trash/items", SCRATCH_DIR, `.trash/${SCRATCH_DIR}`];
 
-    const args = [
-      "-c",
-      "core.quotepath=false",
+      const stdout = await this.readPatches([
+        // Paths from the vault's folder, not from the top of the repository it
+        // may be a folder in. Otherwise no path in a nested vault is an item's.
+        "--relative",
+        // Git's default 50% rename threshold, deliberately not tightened. Trash
+        // and restore show up as R100 pairs between items/ and .trash/items/,
+        // but a project rename scores only 57–75% because the key is rewritten
+        // inside the file too.
+        "-M",
+        `--skip=${offset}`,
+        // The +1 is how hasMore is learned, with no second rev-list --count.
+        "-n",
+        String(limit + 1),
+        "--",
+        ...paths,
+      ]);
+      const entries = parseGitLog(stdout);
+      return { entries: entries.slice(0, limit), hasMore: entries.length > limit };
+    } catch {
+      // git log exits 128 both for "not a repo" and "no commits yet". History
+      // is a bonus, not a dependency — the same posture commit() takes.
+      return { entries: [], hasMore: false };
+    }
+  }
+
+  /**
+   * One item's page: find its commits, then read the patches of the page only.
+   *
+   * Not `git log --follow`, which cannot do this. It follows copies as well as
+   * renames, so it lists a similar item's changes; it counts every commit in
+   * the vault for `--skip`, so pages repeat; and it loses an item whose re-key
+   * rewrote more than half the file (TV-112).
+   */
+  private async itemHistory(key: string, offset: number, limit: number): Promise<HistoryPage> {
+    const commits = await this.itemCommits(key, offset + limit + 1);
+    const page = commits.slice(offset, offset + limit);
+    if (page.length === 0) return { entries: [], hasMore: false };
+
+    // Where the file went, for a commit that took it away: the trash, or the
+    // key it has now. Usually only the newest entry, when `key` is not live.
+    for (const commit of page) {
+      if (commit.status !== "D") continue;
+      const added = await this.itemFilesIn(commit.hash, "A", commit.path);
+      const to = await this.sameItem(
+        commit.before,
+        added.map((c) => ({ blob: c.after, path: c.path })),
+      );
+      if (to) commit.to = to.path;
+    }
+
+    return { entries: await this.readItemPatches(page), hasMore: commits.length > offset + limit };
+  }
+
+  /**
+   * The commits that changed one item, newest first, until there are `want` of
+   * them or the item starts.
+   *
+   * Takes a `git log` of the item's path for each path it has had. Where that
+   * path was added, the item either starts or came from a file the same commit
+   * deleted, and the `id` in the two files says which. The `id` is the one
+   * field that survives a re-key, and the vault gives every item its own.
+   *
+   * There is no limit on this but `want`: each path adds at least one commit
+   * to the list and costs two git runs, plus one for every ID_BATCH item files
+   * deleted in the commit that moved it. One more finds the file as it is now.
+   *
+   * It throws when any git run fails. A short list would say that the item
+   * starts where the reading stopped.
+   */
+  private async itemCommits(key: string, want: number): Promise<ItemCommit[]> {
+    const commits: ItemCommit[] = [];
+    let file: string | undefined = `items/${key}.md`;
+    // Empty rather than HEAD, so that git's error for a repository without
+    // commits says so, instead of "bad revision 'HEAD'".
+    let since: string[] = [];
+    let tip: string | undefined;
+
+    while (file !== undefined) {
+      const pathspec: string = file;
+      file = undefined;
+      const log = await this.itemLog(pathspec, since, tip, want - commits.length);
+
+      for (const [i, change] of log.entries()) {
+        const { hash, status, before, path: at } = change;
+        const commit: ItemCommit = { hash, status, before, path: at };
+        commits.push(commit);
+        if (commits.length === want) return commits;
+        if (status !== "A") continue;
+
+        const deleted = (await this.itemFilesIn(hash, "D", at)).map((c) => ({
+          blob: c.before,
+          path: c.path,
+        }));
+        const older = log[i + 1];
+        const source = await this.sameItem(change.after, [
+          ...deleted,
+          // The same item under the same path before that: removed and put
+          // back by a later commit, or added on two branches since merged, as a
+          // squash merge or a cherry-pick does.
+          ...(older
+            ? [{ blob: older.status === "D" ? older.before : older.after, path: at }]
+            : []),
+        ]);
+        // Two ids can be one item's, when one was edited by hand.
+        if (source?.path === at || (!source && older?.own)) continue;
+        if (!source) return commits; // the item starts here
+
+        commit.from = source.path;
+        file = `:(top,literal)${source.path}`;
+        since = [`${hash}^`];
+        tip = source.blob;
+        break;
+      }
+    }
+    return commits;
+  }
+
+  /**
+   * The commits that changed the file at one path, newest first, at least
+   * `want` of them if there are that many, without those of another item that
+   * had the same path. Two branches that each create an item can give both the
+   * same key, and after a merge the log of that path holds both.
+   *
+   * `own` is set on a commit whose file holds an `id` known to be the item's.
+   *
+   * `tip` is the file's blob where the log starts. Not given for the first
+   * path, where it is looked up, and stays undefined for a key that is not live.
+   */
+  private async itemLog(
+    pathspec: string,
+    since: string[],
+    tip: string | undefined,
+    want: number,
+  ): Promise<Array<RawChange & { hash: string; own?: boolean }>> {
+    // The whole log is read only when some of its newest commits are left out,
+    // so that a page never depends on how much was asked for.
+    for (const limit of [["-n", String(want)], []]) {
+      const stdout = await this.readGit([
+        "log",
+        "--no-color",
+        "--no-follow",
+        "--no-renames",
+        "--no-merges",
+        "--full-history",
+        // Not by date, git's default: a clock that was behind on one of two
+        // merged branches would list an edit after the item's creation, where
+        // the reading stops.
+        "--topo-order",
+        "--raw",
+        "-z",
+        "--no-abbrev",
+        `--format=${HISTORY_RAW_FORMAT}`,
+        ...limit,
+        ...since,
+        "--",
+        pathspec,
+      ]);
+      const log = parseRawLog(stdout.toString("utf8"));
+      if (log.length === 0) return log;
+      if (since.length === 0 && tip === undefined) {
+        const now = await this.readGit(["ls-tree", "-z", "HEAD", "--", pathspec]);
+        tip = /^\d+ blob ([0-9a-f]+)\t/.exec(now.toString("utf8"))?.[1];
+      }
+
+      // Each commit starts from what the one before it left, back from the file
+      // as it is now: one line of changes to one file, and nothing to tell apart.
+      const newest = log[0]!;
+      const oneLine =
+        (tip === undefined ? newest.status === "D" : newest.after === tip) &&
+        log.every((c, i) => {
+          const older = log[i + 1];
+          return !older || (c.status !== "A" && c.before === older.after);
+        });
+      if (oneLine) return log;
+
+      const whole = limit.length === 0 || log.length < want;
+      const item = tip ?? log.find((c) => c.status === "D")?.before;
+      if (item === undefined && !whole) continue;
+
+      const ids = await this.itemIds([
+        ...(item === undefined ? [] : [item]),
+        ...log.flatMap((c) => [c.before, c.after]).filter((blob) => !/^0+$/.test(blob)),
+      ]);
+      const idOf = (c: RawChange) => ids.get(c.status === "D" ? c.before : c.after);
+      const id = item === undefined ? idOf(newest) : ids.get(item);
+      if (id === undefined) return log; // nothing to tell another item by
+
+      // An id edited by hand is the same item under both. So when a commit
+      // changed the id and one of the two is the item's, take the other as well,
+      // until there are no more. Both ways round, because the edit can be on a
+      // branch whose file the merge did not keep.
+      const own = new Set([id]);
+      for (let size = 0; size !== own.size; ) {
+        size = own.size;
+        for (const c of log) {
+          const [was, is] = [ids.get(c.before), ids.get(c.after)];
+          if (was === undefined || is === undefined) continue;
+          if (own.has(was) || own.has(is)) own.add(was).add(is);
+        }
+      }
+      const marked = log.map((c) => ({ ...c, own: own.has(idOf(c) ?? "") }));
+      const mine = marked.filter((c) => c.own || idOf(c) === undefined);
+      if (!whole) {
+        if (mine.length === log.length) return mine;
+        continue;
+      }
+      // An item starts where its file is added. When none of these commits does
+      // that, a merge did it, and merges are not in the log: it edited the id,
+      // or put the item at a path another one also had. The two look the same
+      // here, so leave no commit out. For the second, those are the other item's.
+      return mine.some((c) => c.status === "A")
+        ? mine
+        : log.map((c) => ({ ...c, own: idOf(c) !== undefined }));
+    }
+    return []; // not reached: the second round has the whole log
+  }
+
+  /** The `id` in each of these item files, undefined where none can be read. */
+  private async itemIds(blobs: string[]): Promise<Map<string, string | undefined>> {
+    const decoder = new TextDecoder();
+    const ids = new Map<string, string | undefined>();
+    const all = [...new Set(blobs)];
+    for (let at = 0; at < all.length; at += ID_BATCH) {
+      const batch = all.slice(at, at + ID_BATCH);
+      const files = parseBlobBatch(
+        await this.readGit(["cat-file", "--batch"], { input: `${batch.join("\n")}\n` }),
+      );
+      for (const blob of batch) {
+        const bytes = files.get(blob);
+        if (bytes === undefined) throw new VaultError(`git has no blob ${blob}`);
+        ids.set(blob, itemIdOf(decoder.decode(bytes)));
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * The item files, live or in the trash, that one commit added or deleted, the
+   * likeliest other end of a move from or to `path` first.
+   *
+   * From the whole repository, those in the same vault folder first. The folder
+   * itself can move, and then an item's file goes from one to the other.
+   */
+  private async itemFilesIn(hash: string, status: "A" | "D", path: string): Promise<RawChange[]> {
+    const stdout = await this.readGit([
+      "diff-tree",
+      "--root",
+      "-r",
+      "--no-commit-id",
+      "--no-renames",
+      "--no-abbrev",
+      "--raw",
+      "-z",
+      `--diff-filter=${status}`,
+      hash,
+    ]);
+    const files = parseRawLog(stdout.toString("utf8")).filter((c) => splitItemPath(c.path));
+    const folder = splitItemPath(path)?.folder;
+    const here = (c: RawChange) => splitItemPath(c.path)?.folder === folder;
+    return [
+      ...likeliestFirst(path, files.filter(here)),
+      ...likeliestFirst(path, files.filter((c) => !here(c))),
+    ];
+  }
+
+  /** The first of `candidates` holding the same `id` as the item file `blob`. */
+  private async sameItem<T extends { blob: string }>(
+    blob: string,
+    candidates: T[],
+  ): Promise<T | undefined> {
+    const decoder = new TextDecoder();
+    let id: string | undefined;
+    let unread: string | undefined;
+    for (let at = 0; at < candidates.length; at += ID_BATCH) {
+      const batch = candidates.slice(at, at + ID_BATCH);
+      const blobs = [...(at === 0 ? [blob] : []), ...batch.map((c) => c.blob)];
+      const files = parseBlobBatch(
+        await this.readGit(["cat-file", "--batch"], { input: `${blobs.join("\n")}\n` }),
+      );
+      if (at === 0) {
+        const own = files.get(blob);
+        if (own === undefined) throw new VaultError(`git has no blob ${blob}`);
+        id = itemIdOf(decoder.decode(own));
+      }
+      const wanted = id;
+      if (!wanted) return undefined;
+      const found = batch.find((c) => {
+        const bytes = files.get(c.blob);
+        if (bytes === undefined) {
+          unread = c.blob;
+          return false;
+        }
+        // The cheap test first: YAML is only parsed where the id is in the text.
+        const text = decoder.decode(bytes);
+        return text.includes(wanted) && itemIdOf(text) === wanted;
+      });
+      if (found) return found;
+    }
+    // One of these might have been it, so "no match" would be a guess.
+    if (unread) throw new VaultError(`git has no blob ${unread}`);
+    return undefined;
+  }
+
+  /** The patches of these commits, in this order, each with the item's file only. */
+  private async readItemPatches(commits: ItemCommit[]): Promise<HistoryEntry[]> {
+    const paths = new Set(commits.flatMap((c) => [c.path, c.from ?? c.path, c.to ?? c.path]));
+    const stdout = await this.readPatches([
+      "--no-walk=unsorted",
+      "--no-follow",
+      // As good as "always a rename". Which file became which is already known
+      // from the id, and only those paths are given, so a re-key that rewrote
+      // most of the file still reads as one.
+      "-M01%",
+      ...commits.map((c) => c.hash),
+      "--",
+      ...[...paths].map((p) => `:(top,literal)${p}`),
+    ]);
+    // Each commit's paths start at the folder the vault was in at that commit.
+    // One outside it, which only a move of the folder has, starts with `../` or
+    // at the top of the repository.
+    const folders = new Map(commits.map((c) => [c.hash, splitItemPath(c.path)?.folder ?? ""]));
+    const toVaultPath = (p: string, hash: string): string => {
+      const folder = folders.get(hash) ?? "";
+      return p.startsWith(folder) ? p.slice(folder.length) : path.posix.relative(folder, p);
+    };
+    const byHash = new Map(parseGitLog(stdout, toVaultPath).map((entry) => [entry.hash, entry]));
+
+    const entries: HistoryEntry[] = [];
+    for (const commit of commits) {
+      const entry = byHash.get(commit.hash);
+      if (!entry) throw new VaultError(`git did not return commit ${commit.hash}`);
+      const [now, from] = (
+        commit.to ? [commit.to, commit.path] : [commit.path, commit.from]
+      ).map((p) => p && toVaultPath(p, commit.hash));
+      const own = entry.files.find((f) => f.path === now && f.fromPath === from);
+      if (own) entries.push({ ...entry, files: [own] });
+      // Another item can hold a key this one had before, and git may have
+      // paired the wrong two files. Alone, only this commit's paths are given.
+      else if (commits.length > 1) entries.push(...(await this.readItemPatches([commit])));
+      else entries.push(entry);
+    }
+    return entries;
+  }
+
+  /** Run `git log --patch` with these arguments, for `parseGitLog` to read. */
+  private async readPatches(args: string[]): Promise<string> {
+    const read = [
       "log",
       "--no-color",
       "--no-ext-diff",
       "--no-textconv",
-      // Git's default 50% rename threshold, deliberately not tightened. Trash
-      // and restore show up as R100 pairs between items/ and .trash/items/, but
-      // a project rename scores only 57–75% because the key is rewritten inside
-      // the file too — and that is the one operation --follow most needs to see.
-      "-M",
+      // The prefixes history.ts takes off again, whatever the user's own
+      // diff.srcPrefix or diff.noprefix says.
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
       // With this much context the single hunk spans the whole file, so
       // history.ts can rebuild both sides byte-for-byte and run the real
       // frontmatter parser over them. Exact for multi-line YAML and the nested
@@ -3670,31 +4062,38 @@ export class Vault {
       "--patch",
       "--unified=1000",
       `--format=${HISTORY_LOG_FORMAT}`,
-      `--skip=${offset}`,
-      // The +1 is how hasMore is learned, with no second rev-list --count.
-      "-n",
-      String(limit + 1),
-      // --follow needs exactly one pathspec, so it is only available per item.
-      ...(query.key ? ["--follow"] : []),
-      "--",
-      ...paths,
+      ...args,
     ];
+    // Cheap insurance the measurements say we will not need.
+    return (await this.readGit(read, { maxBuffer: 32 * 1024 * 1024 })).toString("utf8");
+  }
 
-    try {
-      const { stdout } = await execFileAsync("git", args, {
-        cwd: this.root,
-        // execFile defaults to 1 MB and fails as a silent truncation rather
-        // than an error. Cheap insurance the measurements say we will not need.
-        maxBuffer: 32 * 1024 * 1024,
-        windowsHide: true,
-      });
-      const entries = parseGitLog(stdout);
-      return { entries: entries.slice(0, limit), hasMore: entries.length > limit };
-    } catch {
-      // git log exits 128 both for "not a repo" and "no commits yet". History
-      // is a bonus, not a dependency — the same posture commit() takes.
-      return { entries: [], hasMore: false };
+  /**
+   * Run one git command that only reads, and return what it printed. Throws
+   * when it fails: `history()` decides what a failed read looks like, so that
+   * several runs behind one page cannot fail in different ways.
+   */
+  private async readGit(
+    args: string[],
+    { input, maxBuffer = Number.POSITIVE_INFINITY }: { input?: string; maxBuffer?: number } = {},
+  ): Promise<Buffer> {
+    // execFile takes an argv array, so there is no shell to inject into.
+    const running = execFileAsync("git", [...HISTORY_CONFIG, ...args], {
+      cwd: this.root,
+      encoding: "buffer",
+      // execFile's own default is 1 MB, and a read that passes the limit fails.
+      // None by default: these are lists of files, and at most ID_BATCH item
+      // files at a time, however large each of them is.
+      maxBuffer,
+      windowsHide: true,
+    });
+    if (input !== undefined) {
+      // A git that fails to start or exits early closes the pipe. The exit is
+      // what gets reported; without a listener this would crash the process.
+      running.child.stdin?.on("error", () => undefined);
+      running.child.stdin?.end(input);
     }
+    return (await running).stdout;
   }
 
   // ------------------------------------------------------------ validation
