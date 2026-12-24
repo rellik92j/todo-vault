@@ -5859,3 +5859,52 @@ created after it loaded. Not verified: the desktop app, and a real pair of MCP
 servers on the agent vault; the lock on a network share, or on a filesystem
 that reports every `ino` as 0, where the inode checks fall back to trusting
 the rename.
+
+## Agents are told the vault has a `PROTOCOL.md` ✅ built
+
+A vault can carry its own rules for agents in a `PROTOCOL.md` at its top, and
+nothing told a session given the MCP server that the file was there. A Claude
+Code session on this machine learns it from a hook. A session SessionsAI starts
+has no hook, and its Copilot chat may be refused a file outside its folder. TV-108,
+asked for by SA-523.
+
+**Two halves, because no one of them reaches every client.** The server's
+`instructions` give the file's full path when the file has text at start-up.
+Copilot CLI does not show `instructions` to the model by default, so
+`vault_get_protocol` returns the text as well. It takes no arguments and can
+reach no other file. The paragraph passes the "runtime" test for that block:
+no compiled description can say whether this vault has the file. A vault
+without one gets the same instructions as before, character for character.
+
+**The tool does not reply through `ok()`.** Measured with Claude Code 2.1.357:
+when a result has both text and `structuredContent`, the model is shown only
+the `structuredContent`. `ok()` sends both, and cuts its text at 24,000
+characters. So the tool returns one text block with the file's exact text. The
+other tools' summary lines have the same problem, filed as TV-117.
+
+**The paragraph goes second, not last.** Claude Code cuts a server's
+instructions at 4,096 characters, and did at 2,048 before v2.1.296. Ours are
+about 1,900 without the paragraph, so one at the end could be lost.
+
+**"No rules" is only said when it is true.** A missing or blank file is a plain
+sentence, not an error. Something that is there but cannot be read is an error
+with the path and reason: a link whose target is missing, a file that will not
+open, or one that is not UTF-8. The last would otherwise come back altered with
+nothing to say so. The first version used `stat` alone, which cannot tell a
+dangling link from no file. In each of those cases the server still starts and
+still gives the paragraph, so the agent asks the tool and hears the reason. The
+tool reads the disk on each call, so it finds a file created after start-up; the
+paragraph needs a restart.
+
+**Size.** The whole text reaches the model up to 50,000 characters in Claude
+Code and 20,480 bytes in Copilot CLI 1.0.123. Above that each saves the result
+to a file and gives the model its path, so there is no paging here.
+
+**Tests.** `mcp-protocol.test.ts`, over stdio: the paragraph with and without
+`VAULT_GIT`, with a relative `VAULT_DIR` and with a blank file; the exact text
+past 24,000 characters, BOM included; a file created, edited, blanked, deleted
+and replaced by a folder while the server runs; the paragraph and the error for
+a link to itself, a link to nothing, a file whose read is denied while `stat`
+still works, a Windows-1252 file and a UTF-16 one; and a call that leaves the
+files, `HEAD` and `git status` as they were. The embed smoke test covers both
+halves in the bundled server.

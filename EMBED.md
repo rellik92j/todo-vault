@@ -35,7 +35,8 @@ checks each file, as described under each heading below.
 and 26: `npm run build:embed`, then `scripts/smoke-embed.mts dist-embed`, which
 copies the built folder away from `node_modules`, checks it against its
 manifest, opens a temporary vault through `host.cjs`, and runs `mcp-server.cjs`
-through `initialize`, `tools/list` and `vault_ready` with `VAULT_GIT=1`. The
+through `initialize`, `tools/list`, `vault_ready` and `vault_get_protocol` with
+`VAULT_GIT=1`, on a vault that has a `PROTOCOL.md`. The
 Node 24 leg also runs the release step below with `--dry-run`, printing the
 `gh` commands a tag push would run. When the tag for the current version
 already exists at another commit, the dry run says so: that build cannot be

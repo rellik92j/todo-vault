@@ -55,8 +55,8 @@ you click it.
 
 **An MCP server.** Point Claude Desktop or Claude Code at the vault and ask in
 plain language: *"what's due this week"*, *"add a task to chase the vendor SOW,
-due Friday, under the migration epic"*. It has thirty-two tools, and every
-write is checked against the schema and the hierarchy rules.
+due Friday, under the migration epic"*. Every write is checked
+against the schema and the hierarchy rules.
 
 **Push to Jira from the app.** Connect one Jira Cloud project once. Choose items
 and review exactly what will be sent. Then create the issues, or update the
@@ -302,9 +302,10 @@ fails silently: Claude reports no error, and the tools never appear.
 Quit Desktop fully and reopen it after editing the file. Closing it to the tray
 is not quitting.
 
-The thirty-two tools cover:
+The tools cover:
 - **Reading:** filtered lists, a full item with children and backlinks, the
-  agenda, and the project list.
+  agenda, the project list, and the vault's own rules for agents
+  (`vault_get_protocol`, which returns a `PROTOCOL.md` at the top of the vault).
 - **Writing:** create, update, move through the workflow, tick recurring work,
   reorder, comment, link and attach.
 - **Projects:** create, rename (which re-keys every item), reorder, hide, and

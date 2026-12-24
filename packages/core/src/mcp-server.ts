@@ -22,6 +22,8 @@ import {
 import { formatZodError, isTickedFor, todayIso } from "./util.js";
 import { anyInteger, nonnegativeNumber } from "./zod3-numbers.js";
 import { VERSION } from "./version.js";
+import { isUtf8 } from "node:buffer";
+import { lstatSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
 /**
@@ -43,10 +45,47 @@ import path from "node:path";
  */
 
 const VAULT_DIR = process.env.VAULT_DIR ?? process.argv[2] ?? "./vault";
+/** The vault's own rules for agents, when it has any. Absolute, since VAULT_DIR may be relative. */
+const PROTOCOL_PATH = path.resolve(VAULT_DIR, "PROTOCOL.md");
 const CHARACTER_LIMIT = 24_000;
 /** Most links or keys one vault_link_item or vault_add_comment call takes. */
 const BULK_MAX = 200;
 const linkType = z.enum(["url", "file", "folder", "item", "outlook", "note"]);
+
+/**
+ * The text of the vault's PROTOCOL.md, or undefined when there is no such file
+ * (a folder of that name counts as none). A symlink is followed. Throws when
+ * something is there but its text cannot be had, so that is never taken for
+ * "no rules": a link to a missing target, a file that will not open, or one
+ * that is not UTF-8, which would otherwise decode to altered text.
+ */
+function readProtocol(): string | undefined {
+  // lstat, because stat cannot tell a missing file from a link to one.
+  if (!lstatSync(PROTOCOL_PATH, { throwIfNoEntry: false })) return undefined;
+  if (!statSync(PROTOCOL_PATH).isFile()) return undefined;
+  const bytes = readFileSync(PROTOCOL_PATH);
+  if (!isUtf8(bytes)) throw new Error("the file is not valid UTF-8. Save it as UTF-8.");
+  return bytes.toString("utf8");
+}
+
+/**
+ * The paragraph that tells an agent the vault has a PROTOCOL.md, or "" when it
+ * has none, so a vault without one gets the same instructions as before. One
+ * that is there but unreadable still gets the paragraph: the agent then asks
+ * the tool and hears why, rather than never learning that there are rules.
+ *
+ * It goes second in the block because clients cut long instructions from the
+ * end: Claude Code keeps 4,096 characters, and kept 2,048 before v2.1.296. It
+ * names the file and the tool because some agents can use only one of them.
+ */
+function protocolParagraph(): string {
+  try {
+    if (!readProtocol()?.trim()) return "";
+  } catch {
+    // Fall through to the paragraph; vault_get_protocol reports the reason.
+  }
+  return `This vault has rules for agents. Before you first write to it, read ${PROTOCOL_PATH}, unless its text is already in this conversation. If you cannot read that file, vault_get_protocol returns the same text.\n\n`;
+}
 
 /**
  * The `instructions` block, built at startup rather than declared as a const.
@@ -61,13 +100,14 @@ const linkType = z.enum(["url", "file", "folder", "item", "outlook", "note"]);
  * session for it.
  *
  * The git line is why this is a function. Descriptions cannot say whether the
- * process was started with an undo behind it.
+ * process was started with an undo behind it, nor whether this vault has a
+ * PROTOCOL.md.
  */
 function buildInstructions(): string {
   const git = process.env.VAULT_GIT === "1";
   return `A local todo vault of markdown files, one per item, grouped into projects.
 
-Read before you write. Keys are assigned by the vault, never chosen; projects must exist before an item can go in one; parent items are type-checked. Call vault_list_projects first when you do not already know the shape of the vault.
+${protocolParagraph()}Read before you write. Keys are assigned by the vault, never chosen; projects must exist before an item can go in one; parent items are type-checked. Call vault_list_projects first when you do not already know the shape of the vault.
 
 A good item. A summary in the imperative naming the outcome, not the activity. A category reused from the vocabulary already in the vault rather than a new one invented for this item. A reporter whenever the request names who asked. And one of: a dueDate, a cadence, or an explicit decision that it has no deadline — an item with none of the three tends to be one nobody meant.
 
@@ -532,6 +572,46 @@ Don't use when: you already know your item — vault_get_item it.`,
       },
     };
     return ok(payload, primeLine(start));
+  }),
+);
+
+server.registerTool(
+  "vault_get_protocol",
+  {
+    title: "Read the vault's rules for agents",
+    description: `Return the text of PROTOCOL.md at the top of the vault: this vault's own rules for agents, such as how to claim, comment and hand off. It reads only that file, from disk on each call, and writes nothing.
+
+Args: none
+
+Returns: the file's exact text and nothing else. When the vault has no PROTOCOL.md, or it is empty, a sentence saying so (not an error). When the file is there but cannot be read as UTF-8 text, an error with the reason.
+
+Use when: you are about to write to this vault for the first time and its rules are not already in the conversation.
+Don't use when: you have already read PROTOCOL.md.`,
+    inputSchema: strictArgs({}),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  guard(async () => {
+    // Not through ok(), on purpose. ok() cuts its text at CHARACTER_LIMIT, so
+    // long rules would lose their end, and it adds structuredContent, which
+    // Claude Code shows the model instead of the text. One text block is the
+    // only shape that delivers the file as written.
+    const reply = (text: string) => ({ content: [{ type: "text" as const, text }] });
+    let text: string | undefined;
+    try {
+      text = readProtocol();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new VaultError(
+        `This vault has a PROTOCOL.md, but it could not be read, so its rules for agents are unknown. ${PROTOCOL_PATH}: ${reason}`,
+      );
+    }
+    if (text === undefined) {
+      return reply(`This vault has no PROTOCOL.md (looked for ${PROTOCOL_PATH}), so it sets no rules of its own for agents.`);
+    }
+    if (!text.trim()) {
+      return reply(`This vault's PROTOCOL.md is empty (${PROTOCOL_PATH}), so it sets no rules of its own for agents.`);
+    }
+    return reply(text);
   }),
 );
 
