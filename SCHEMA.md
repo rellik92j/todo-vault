@@ -394,7 +394,9 @@ Keys are never recycled: `.counters.json` holds the high-water mark, so trashing
 
 `deleteProject` refuses while the project still holds items. With `cascade` it
 trashes them alongside, but as separate entries, so a project can be restored
-without everything that was once in it.
+without everything that was once in it. With `cascade` or without, it also
+refuses for a file it could not trash with the rest, as `renameProject` does
+(see Re-keying).
 
 ## Scratch notes
 
@@ -477,18 +479,30 @@ other projects.
 **`renameProject(old, new)`** re-keys the whole project, preserving numbers:
 `ACME-42` becomes `NEW-42`. The counter moves across, so numbers are not
 reissued under the new key either. It refuses, before changing anything, while
-`items/` holds an `ACME-*.md` file (in any case) that does not itself read as
-the item its name gives: one that cannot be read or parsed, that declares another
-key, or whose key another file supplied with different content. The error names
-these files. Renaming anyway would leave such a file under a project that no
-longer exists, or delete it.
+`items/` holds a file that belongs to the project but is not the one file of one
+of its items: a file that cannot be read or parsed, that declares another key
+than its name gives, or that is a second file for a key. A file belongs to the
+project if its name (in any case), its `key` or its `project` says so. The error
+names these files, at most ten. Renaming anyway would leave such a file under a
+project that no longer exists, or delete it.
 
 **`moveItemsToProject(key, target)`** moves an item and its subtree into another
 project, issuing fresh keys there, the way Jira's Move does — a key belongs to a
 project, so `ACME-5` cannot stay `ACME-5` in `OPS`. If the moved item's parent
 stays behind, the link is dropped and reported rather than left pointing across
 projects. A subtask cannot lose its parent, so moving one requires naming a new
-parent in the target.
+parent in the target. The move refuses, before changing anything, while a file
+that cannot be read could be a child of an item that moves: it names one as its
+`parent`, or it is in a project the items come from and its parent cannot be
+told. (Nothing can be under a subtask, so only the first applies to one.) It also
+refuses while an item that moves has a second file.
+
+An unreadable file these do not refuse for keeps whatever it says, including a
+`parent`, `dependsOn` or item link that names an old key. Each one that mentions
+an old key, cannot be opened, or does not show which project it is in is named in
+`passedOver` in the move's result, and given to a rename's `onPassedOver`.
+`deleteProject` has a `passedOver` too, with only the files that do not show
+which project they are in.
 
 Both preserve every `id`, which is the point of having one: identity survives
 even though the human-facing key does not. `sync.jiraKey` is left alone, because

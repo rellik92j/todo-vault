@@ -1,0 +1,300 @@
+// TV-119: an item file that could not be read is not in the index, so moving an
+// item left an unreadable child behind and deleting a project left its
+// unreadable items behind, both without a word.
+
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import test, { mock, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+import { Vault } from "../src/vault.js";
+
+const BROKEN = "---\nthis: [is not valid\n---\n";
+
+/** ACME-1, an epic with the task ACME-2 under it, then the epic ACME-3 on its own, and OPS-1. */
+async function twoProjects(): Promise<Vault> {
+  const vault = await Vault.init(await fs.mkdtemp(path.join(os.tmpdir(), "vault-move-unread-")));
+  await vault.createProject({ key: "ACME", name: "Acme" });
+  await vault.createProject({ key: "OPS", name: "Ops" });
+  await vault.createItem({ project: "ACME", type: "epic", summary: "Epic" });
+  await vault.createItem({ project: "ACME", summary: "Child", parent: "ACME-1" });
+  await vault.createItem({ project: "ACME", type: "epic", summary: "Other epic" });
+  await vault.createItem({ project: "OPS", summary: "Outside" });
+  return vault;
+}
+
+const itemFile = (vault: Vault, name: string) => path.join(vault.root, "items", name);
+
+async function edit(vault: Vault, name: string, from: string | RegExp, to: string): Promise<void> {
+  const text = await fs.readFile(itemFile(vault, name), "utf8");
+  const next = text.replace(from, to);
+  assert.notEqual(next, text);
+  await fs.writeFile(itemFile(vault, name), next);
+}
+
+/** Every file in the vault, by path, with its text. */
+async function filesOf(vault: Vault): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const entry of await fs.readdir(vault.root, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const file = path.join(entry.parentPath, entry.name);
+    out[path.relative(vault.root, file)] = await fs.readFile(file, "utf8");
+  }
+  return out;
+}
+
+/** Fail reads of `name` with EACCES, the first `times` times. */
+function deny(t: TestContext, vault: Vault, name: string, times = Infinity): () => void {
+  const real = fs.readFile.bind(fs) as (...args: unknown[]) => Promise<unknown>;
+  let left = times;
+  const mocked = mock.method(fs, "readFile", async (...args: unknown[]) => {
+    if (String(args[0]) === itemFile(vault, name) && left-- > 0) {
+      throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    }
+    return real(...args);
+  });
+  const stop = () => mocked.mock.restore();
+  t.after(stop);
+  return stop;
+}
+
+async function refuses(vault: Vault, op: () => Promise<unknown>, ...expected: RegExp[]): Promise<void> {
+  const before = await filesOf(vault);
+  await assert.rejects(op(), (err: Error) => {
+    assert.match(err.message, /and nothing was changed/);
+    for (const pattern of expected) assert.match(err.message, pattern);
+    return true;
+  });
+  assert.deepEqual(await filesOf(vault), before);
+}
+
+// ---------------------------------------------------------------- the move
+
+test("a move refuses while a child will not parse, then takes it along once it is fixed", async () => {
+  const vault = await twoProjects();
+  const good = await fs.readFile(itemFile(vault, "ACME-2.md"), "utf8");
+  await fs.writeFile(itemFile(vault, "ACME-2.md"), BROKEN);
+  await refuses(
+    vault,
+    () => vault.moveItemsToProject("ACME-1", "OPS"),
+    /^ACME-1 was not moved/,
+    /^items\/ACME-2\.md: Frontmatter is not valid YAML/m,
+  );
+
+  await fs.writeFile(itemFile(vault, "ACME-2.md"), good);
+  const { rekeyed, passedOver } = await vault.moveItemsToProject("ACME-1", "OPS");
+  assert.equal(rekeyed.length, 2);
+  assert.equal(passedOver, undefined);
+});
+
+test("a move refuses while a child cannot be opened", async (t) => {
+  const vault = await twoProjects();
+  const before = await filesOf(vault);
+  const stop = deny(t, vault, "ACME-2.md");
+  await assert.rejects(vault.moveItemsToProject("ACME-1", "OPS"), /^items\/ACME-2\.md: EACCES/m);
+  stop();
+  assert.deepEqual(await filesOf(vault), before);
+});
+
+test("a move refuses when a child could not be opened only as the index was read", async (t) => {
+  const vault = await twoProjects();
+  const before = await filesOf(vault);
+  deny(t, vault, "ACME-2.md", 1);
+  await assert.rejects(vault.moveItemsToProject("ACME-1", "OPS"), /^items\/ACME-2\.md: .*so try again$/m);
+  assert.deepEqual(await filesOf(vault), before);
+  assert.equal((await vault.moveItemsToProject("ACME-1", "OPS")).rekeyed.length, 2);
+});
+
+test("a file that fails only the schema stops a move of its parent, and no other", async () => {
+  const vault = await twoProjects();
+  await edit(vault, "ACME-2.md", "status: todo", "status: nonsense");
+  await refuses(vault, () => vault.moveItemsToProject("ACME-1", "OPS"), /^items\/ACME-2\.md: status: /m);
+
+  assert.deepEqual(await vault.moveItemsToProject("ACME-3", "OPS"), {
+    rekeyed: [{ from: "ACME-3", to: "OPS-2" }],
+    parentDropped: undefined,
+  });
+});
+
+test("a file whose parent is missing or malformed stops a move only if it needs one", async () => {
+  const vault = await twoProjects();
+  await edit(vault, "ACME-2.md", "parent: ACME-1", "parent: the epic");
+  await refuses(vault, () => vault.moveItemsToProject("ACME-3", "OPS"), /^items\/ACME-2\.md: parent: /m);
+  await edit(vault, "ACME-2.md", "parent: the epic\n", "");
+  await edit(vault, "ACME-2.md", "type: task", "type: subtask");
+  await refuses(vault, () => vault.moveItemsToProject("ACME-3", "OPS"), /^items\/ACME-2\.md: parent: /m);
+
+  await edit(vault, "ACME-2.md", "type: subtask", "type: task\nestimate: lots");
+  await vault.moveItemsToProject("ACME-3", "OPS");
+});
+
+test("a file whose frontmatter is gone is not taken for one without a parent", async () => {
+  const vault = await twoProjects();
+  for (const text of ["", "<<<<<<< HEAD\n---\nkey: ACME-2\n"]) {
+    await fs.writeFile(itemFile(vault, "ACME-2.md"), text);
+    await refuses(vault, () => vault.moveItemsToProject("ACME-1", "OPS"), /^items\/ACME-2\.md: /m);
+  }
+});
+
+test("a subtask moves past a broken file, since nothing can be under it", async () => {
+  const vault = await twoProjects();
+  await vault.createItem({ project: "ACME", type: "subtask", summary: "Step", parent: "ACME-2" });
+  await fs.writeFile(itemFile(vault, "ACME-3.md"), BROKEN);
+  const { rekeyed } = await vault.moveItemsToProject("ACME-4", "OPS", { parent: "OPS-1" });
+  assert.deepEqual(rekeyed, [{ from: "ACME-4", to: "OPS-2" }]);
+});
+
+test("a broken file in another project stops a move only if it says its parent is moving", async () => {
+  const vault = await twoProjects();
+  await fs.writeFile(itemFile(vault, "OPS-7.md"), "---\nkey: OPS-7\nparent: ACME-1\nthis: [is not valid\n---\n");
+  await refuses(vault, () => vault.moveItemsToProject("ACME-1", "OPS"), /^items\/OPS-7\.md: /m);
+  await vault.moveItemsToProject("ACME-3", "OPS");
+});
+
+test("a move names the unreadable files that may still hold an old key", async (t) => {
+  const vault = await twoProjects();
+  await fs.writeFile(itemFile(vault, "OPS-7.md"), "---\nkey: OPS-7\ndependsOn: [ACME-3\n---\n");
+  await fs.writeFile(itemFile(vault, "OPS-8.md"), "---\nkey: OPS-8\ndependsOn: [ACME-33\n---\n");
+  await fs.writeFile(itemFile(vault, "my note.md"), BROKEN);
+  await fs.writeFile(itemFile(vault, "OPS-9.md"), "never read");
+  deny(t, vault, "OPS-9.md");
+
+  const { passedOver } = await vault.moveItemsToProject("ACME-3", "OPS");
+  assert.deepEqual(
+    passedOver?.map((line) => line.split(":")[0]).sort(),
+    ["items/OPS-7.md", "items/OPS-9.md", "items/my note.md"],
+  );
+});
+
+test("a move refuses while an item in it has a second file, and names the copy", async () => {
+  const vault = await twoProjects();
+  await fs.copyFile(itemFile(vault, "ACME-2.md"), itemFile(vault, "my note.md"));
+  await refuses(
+    vault,
+    () => vault.moveItemsToProject("ACME-1", "OPS"),
+    /1 file\(s\)/,
+    /^items\/my note\.md: it declares key: ACME-2$/m,
+  );
+  await vault.moveItemsToProject("ACME-3", "OPS");
+});
+
+test("a refused move names at most ten files", async () => {
+  const vault = await twoProjects();
+  for (let n = 10; n < 22; n++) await fs.writeFile(itemFile(vault, `ACME-${n}.md`), BROKEN);
+  await assert.rejects(vault.moveItemsToProject("ACME-1", "OPS"), (err: Error) => {
+    const lines = err.message.split("\n");
+    assert.match(lines[0], /12 file\(s\)/);
+    assert.equal(lines.length, 12);
+    assert.equal(lines[11], "and 2 more");
+    return true;
+  });
+});
+
+// ------------------------------------------------------- deleting a project
+
+test("deleting a project refuses while its only item will not parse", async () => {
+  const vault = await twoProjects();
+  await fs.writeFile(itemFile(vault, "OPS-1.md"), BROKEN);
+  for (const cascade of [false, true]) {
+    await refuses(
+      vault,
+      () => vault.deleteProject("OPS", { cascade }),
+      /^Project OPS was not deleted/,
+      /^items\/OPS-1\.md: ./m,
+    );
+  }
+  await fs.rm(itemFile(vault, "OPS-1.md"));
+  await vault.deleteProject("OPS");
+});
+
+test("deleting a project with cascade refuses while one of its items cannot be opened", async (t) => {
+  const vault = await twoProjects();
+  const before = await filesOf(vault);
+  const stop = deny(t, vault, "ACME-2.md");
+  await assert.rejects(vault.deleteProject("ACME", { cascade: true }), /^items\/ACME-2\.md: EACCES/m);
+  stop();
+  assert.deepEqual(await filesOf(vault), before);
+
+  const { items, passedOver } = await vault.deleteProject("ACME", { cascade: true });
+  assert.equal(items.length, 3);
+  assert.equal(passedOver, undefined);
+});
+
+test("deleting a project refuses for a file that only says it is in the project", async () => {
+  const vault = await twoProjects();
+  await fs.writeFile(itemFile(vault, "my note.md"), "---\nproject: OPS\nthis: [is not valid\n---\n");
+  await refuses(vault, () => vault.deleteProject("OPS", { cascade: true }), /^items\/my note\.md: /m);
+});
+
+test("deleting a project names the unreadable files that show no project", async () => {
+  const vault = await twoProjects();
+  await fs.writeFile(itemFile(vault, "Copy of OPS-1.md"), BROKEN);
+  await fs.writeFile(itemFile(vault, "ACME-2.md"), BROKEN);
+  const { passedOver } = await vault.deleteProject("OPS", { cascade: true });
+  assert.equal(passedOver?.length, 1);
+  assert.match(passedOver[0], /^items\/Copy of OPS-1\.md: ./);
+});
+
+// ------------------------------------------------------- renaming a project
+
+test("a rename refuses for a readable copy whatever its name, and names it", async () => {
+  const vault = await twoProjects();
+  await fs.rename(itemFile(vault, "ACME-2.md"), itemFile(vault, "my note.md"));
+  await refuses(
+    vault,
+    () => vault.renameProject("ACME", "NEW"),
+    /^items\/my note\.md: it declares key: ACME-2$/m,
+  );
+});
+
+test("a rename reports the unreadable files that may still hold an old key", async () => {
+  const vault = await twoProjects();
+  await fs.writeFile(itemFile(vault, "OPS-7.md"), "---\nkey: OPS-7\ndependsOn: [ACME-3\n---\n");
+  await fs.writeFile(itemFile(vault, "OPS-8.md"), BROKEN);
+  await fs.writeFile(itemFile(vault, "Copy of ACME-2.md"), BROKEN);
+  let files: string[] = [];
+  await vault.renameProject("ACME", "NEW", { onPassedOver: (f) => (files = f) });
+  assert.deepEqual(files.map((line) => line.split(":")[0]).sort(), [
+    "items/Copy of ACME-2.md",
+    "items/OPS-7.md",
+  ]);
+});
+
+// --------------------------------------------------------------------- MCP
+
+test("the MCP tools pass on what was passed over", async (t) => {
+  const vault = await twoProjects();
+  await fs.writeFile(itemFile(vault, "my note.md"), BROKEN);
+  const client = new Client({ name: "passed-over-test", version: "0" });
+  t.after(() => client.close());
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [
+        createRequire(import.meta.url).resolve("tsx/cli"),
+        fileURLToPath(new URL("../src/mcp-server.ts", import.meta.url)),
+      ],
+      env: { ...process.env, VAULT_DIR: vault.root } as Record<string, string>,
+      stderr: "ignore",
+    }),
+  );
+  for (const [name, args] of [
+    ["vault_move_item_to_project", { key: "ACME-3", targetProject: "OPS" }],
+    ["vault_rename_project", { from: "ACME", to: "NEW" }],
+    ["vault_delete_project", { key: "OPS", cascade: true }],
+  ] as const) {
+    const result = (await client.callTool({ name, arguments: args })) as {
+      isError?: boolean;
+      structuredContent?: { passedOver?: string[] };
+      content: Array<{ text: string }>;
+    };
+    assert.equal(result.isError, undefined, result.content[0]?.text);
+    assert.match(result.structuredContent?.passedOver?.[0] ?? "", /^items\/my note\.md: ./, name);
+  }
+});

@@ -304,6 +304,13 @@ async function recordImport(
   return { lines };
 }
 
+/** After a re-key or a project delete: the files it could not read, and why they matter. */
+function notePassedOver(files: string[] | undefined, why: string): void {
+  if (!files) return;
+  process.stdout.write(`Note: these item files could not be read and ${why}:\n`);
+  for (const file of files) process.stdout.write(`  ${file}\n`);
+}
+
 async function main(): Promise<void> {
   const { _, flags } = parseArgs(process.argv.slice(2));
   const command = _[0];
@@ -488,13 +495,17 @@ async function main(): Promise<void> {
           const to = _[3];
           if (!from || !to) throw new VaultError("Usage: vault project rename OLD NEW");
           const before = vault.listItems({ project: from, limit: 500 }).total;
-          const renamed = await vault.renameProject(from, to);
+          let passedOver: string[] | undefined;
+          const renamed = await vault.renameProject(from, to, {
+            onPassedOver: (files) => (passedOver = files),
+          });
           process.stdout.write(`Renamed ${from} to ${renamed.key}, re-keying ${before} item(s)\n`);
           if (before) {
             process.stdout.write(
               `Note: anything outside the vault that quoted a ${from}- key still says ${from}-.\n`,
             );
           }
+          notePassedOver(passedOver, "may still name an old key");
           return;
         }
 
@@ -516,6 +527,7 @@ async function main(): Promise<void> {
               `Note: parent ${result.parentDropped} stayed in the old project, so the link was dropped.\n`,
             );
           }
+          notePassedOver(result.passedOver, "may still name an old key");
           return;
         }
 
@@ -562,6 +574,7 @@ async function main(): Promise<void> {
           for (const item of result.items) {
             process.stdout.write(`  ${item.key} -> ${item.trashedTo}\n`);
           }
+          notePassedOver(result.passedOver, "may have been in this project");
           return;
         }
 
