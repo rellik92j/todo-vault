@@ -66,12 +66,27 @@ test("only the moved item's side is ranked, and closed ranks are never reused", 
   });
 });
 
-test("a neighbour on the other side of open and closed means the nearest end", () => {
-  const items = [item(1, 1000), item(2, 2000), item(3, 3000, "done"), item(4, 4000, "done")];
-  assert.equal(move(items, 1, { after: 4 })?.order, "T-2 T-1 T-3 T-4");
-  assert.equal(move(items, 1, { before: 3 })?.order, "T-2 T-1 T-3 T-4");
-  assert.equal(move(items, 4, { before: 1 })?.order, "T-1 T-2 T-4 T-3");
-  assert.equal(move(items, 4, { after: 1 })?.order, "T-1 T-2 T-4 T-3");
+test("next to an item on the other side, it gets the rank for when its status matches", () => {
+  const items = [item(1), item(2), item(3), item(4, undefined, "done"), item(5, undefined, "done"), item(6, undefined, "done")];
+  const then = (n: number, position: { after?: number; before?: number }, status: Status) => {
+    const { plan, order } = move(items, n, position)!;
+    const written = plan.reduce((now, [key, rank]) => write(now, key, rank), items);
+    return { plan, order, then: keys(inOrder(written.map((i) => (i.key === `T-${n}` ? { ...i, status } : i)))) };
+  };
+  // Only the neighbour's side is ranked, and only as far as the place.
+  assert.deepEqual(then(3, { after: 4 }, "done"), {
+    plan: [["T-4", 1000], ["T-3", 2000]],
+    order: "T-3 T-1 T-2 T-4 T-5 T-6",
+    then: "T-1 T-2 T-4 T-3 T-5 T-6",
+  });
+  assert.deepEqual(then(6, { before: 2 }, "todo"), {
+    plan: [["T-1", 1000], ["T-6", 2000]],
+    order: "T-1 T-2 T-3 T-6 T-4 T-5",
+    then: "T-1 T-6 T-2 T-3 T-4 T-5",
+  });
+  // One on each side: `after` decides.
+  assert.deepEqual(then(3, { after: 1, before: 5 }, "todo").plan, [["T-1", 1000], ["T-3", 2000]]);
+  assert.deepEqual(then(6, { after: 1, before: 5 }, "todo").then, "T-1 T-6 T-2 T-3 T-4 T-5");
 });
 
 test("neighbours in the wrong order are refused", () => {
@@ -112,6 +127,7 @@ test("random projects: every other item keeps its place, after every single writ
   const next = numbers(116);
   let spreads = 0;
   let refused = 0;
+  let crossed = 0;
 
   for (let round = 0; round < 20_000; round += 1) {
     // Small ranges make equal ranks and closed gaps common.
@@ -137,11 +153,12 @@ test("random projects: every other item keeps its place, after every single writ
     }
 
     // Taken out, and put back in where it was dropped.
-    const side = others.filter((i) => closed(i) === closed(moved));
-    const named = position.after ?? position.before;
-    let at = named && closed(moved) ? 0 : side.length;
-    if (position.before && side.includes(position.before)) at = side.indexOf(position.before);
-    if (position.after && side.includes(position.after)) at = side.indexOf(position.after) + 1;
+    // On the other side of its neighbour, that is once its status matches.
+    const target = position.after ?? position.before ?? moved;
+    const side = others.filter((i) => closed(i) === closed(target));
+    let at = side.length;
+    if (position.before) at = side.indexOf(position.before);
+    if (position.after) at = side.indexOf(position.after) + 1;
     const expected = side.map((i) => i.key);
     expected.splice(at, 0, moved.key);
 
@@ -159,7 +176,9 @@ test("random projects: every other item keeps its place, after every single writ
     places.slice(1).forEach((p, i) => assert.ok((p - places[i]) * way >= 0, `it moved away: ${places} ${label()}`));
 
     const result = inOrder(now);
-    assert.equal(keys(result.filter((i) => closed(i) === closed(moved))), expected.join(" "), label());
+    const matched = inOrder(now.map((i) => (i.key === moved.key ? { ...i, status: target.status } : i)));
+    assert.equal(keys(matched.filter((i) => closed(i) === closed(target))), expected.join(" "), label());
+    crossed += closed(target) === closed(moved) ? 0 : 1;
     for (const { status, items: column } of boardColumns(now, ["T"], BOARD_ORDER)) {
       assert.equal(keys(column), keys(result.filter((i) => i.status === status)), `${status}: ${label()}`);
     }
@@ -177,5 +196,8 @@ test("random projects: every other item keeps its place, after every single writ
     assert.ok(!now.some((i) => i.key !== moved.key && i.rank === rank), `a shared rank: ${label()}`);
   }
 
-  assert.ok(spreads > 500 && refused > 500, `both happened often: ${spreads} spread, ${refused} refused`);
+  assert.ok(
+    spreads > 500 && refused > 500 && crossed > 500,
+    `each happened often: ${spreads} spread, ${refused} refused, ${crossed} next to the other side`,
+  );
 });

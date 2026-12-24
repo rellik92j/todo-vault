@@ -46,11 +46,15 @@ export function compareByRank(a: Item, b: Item): number {
  * other item keeps its place, by key, in the order to write them.
  * `undefined` if `before` does not come after `after`, which no rank can meet.
  *
- * `items` is every item of the project, `moved` included. It is placed among
- * those on its own side, open or closed, since closed items always follow open
- * ones: right after `after`, or else right before `before`, or else at the end.
- * If the only neighbour named is on the other side, that is the nearest it can
- * get: the end of the open items, or the start of the closed ones.
+ * `items` is every item of the project, `moved` included. It goes right after
+ * `after`, or else right before `before`, or else at the end of its own side.
+ * The sides are the open and the closed items, since closed ones always follow
+ * open ones.
+ *
+ * **A neighbour on the other side** cannot be next to it yet. The rank it gets is
+ * the one next to that neighbour all the same, with the neighbour's side ranked
+ * as far as that takes, so it is where it was dropped once its status changes to
+ * that side. Until then its own side lists it wherever that rank falls.
  *
  * - **Below unranked items**, those have to come before it, and an unranked item
  *   sorts after every ranked one. So they are ranked too, in the order they
@@ -80,13 +84,11 @@ export function planRanking(
   if (after && before && compareByRank(before, after) <= 0) return undefined;
 
   const others = items.filter((i) => i.key !== moved.key);
-  const side = others.filter((i) => isClosed(i) === isClosed(moved)).sort(compareByRank);
-  const indexOf = (item?: Item) => (item ? side.findIndex((i) => i.key === item.key) : -1);
+  const neighbour = after ?? before;
+  const side = others.filter((i) => isClosed(i) === isClosed(neighbour ?? moved)).sort(compareByRank);
 
-  let at: number;
-  if (indexOf(after) >= 0) at = indexOf(after) + 1;
-  else if (indexOf(before) >= 0) at = indexOf(before);
-  else at = (after || before) && isClosed(moved) ? 0 : side.length;
+  let at = side.length;
+  if (neighbour) at = side.findIndex((i) => i.key === neighbour.key) + (after ? 1 : 0);
 
   const ranked = others.filter((i) => i.rank !== undefined).sort(compareByManualRank);
   const plan = new Map<string, number>();

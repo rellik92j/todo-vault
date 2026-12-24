@@ -256,13 +256,20 @@ making room when a gap closes takes a few writes.
 without (TV-116):
 
 - **Dropped below items with no rank**, those get one too, in the order they
-  already have. That is only the ones on the moved item's own side, open or
+  already have. That is only the ones on the same side as the place, open or
   closed. Items further down keep having none.
 - **Dropped where no whole number is left**, the next few ranked items are spread
   out to make room.
 - **If ranks are too large to add to** (near 2^53, which only a hand edit makes),
   every ranked item in the project is numbered again. This is the one move that
   writes them all.
+
+Closed items always come after open ones, so an open item can't sit next to a
+closed one, nor the other way round. Naming such a neighbour still works: the item
+gets the rank next to it, and takes that place once its status changes to match.
+Until then it is listed among the items on its own side wherever that rank falls.
+With both neighbours named and only one of them closed, `after` decides. If
+`before` does not come after `after`, the move is refused and nothing is written.
 
 In each case only the moved item gets a new `updated`. The others were not
 worked on, so a new `rank` with an old `updated` is normal, and "same `updated`"

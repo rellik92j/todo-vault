@@ -6076,10 +6076,17 @@ project's items before anything is written, as a pure function, so it can be tri
 against thousands of random projects. Dropped between ranked cards that is one
 file, and at the end of To Do in the same project 42 the first time, then one.
 
-**Its own side only.** Closed items always follow open ones, so an open item never
-needs a closed one ranked, nor the other way round. A closed item dropped below
-unranked closed ones does need those: about 200 files for the very end of Done in
-that project, once.
+**One side only.** Closed items always follow open ones, so a place among the open
+ones never needs a closed one ranked, nor the other way round. A closed item
+dropped below unranked closed ones does need those: about 200 files for the very
+end of Done in that project, once.
+
+**A neighbour on the other side** can't be next to the item yet, but an agent may
+place an item after a closed one and then close it. The first version dropped such
+a neighbour and put the item at the nearest end, so closing it left it in the wrong
+place, where the old code had it right. Found in review. The item now gets the rank
+next to that neighbour, and the listing on its own side shows it wherever that
+falls, rather than writing more files for a place it is about to leave.
 
 **`updated` stays on items nobody moved.** It is what lists of recent work sort
 by, and a rank given in passing is not work on the item. The cost is that the same

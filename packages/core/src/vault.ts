@@ -2184,7 +2184,9 @@ export class Vault {
    *
    * `after` and `before` are list positions — the item after another has the
    * higher rank. Naming one side is enough: "before X" means *immediately*
-   * before X.
+   * before X. Two that are in the wrong order are refused. Next to an item that
+   * is closed when this one is open, or the other way round, it takes its place
+   * when its status changes to match (see `planRanking`).
    *
    * Writes the moved item, and any other the new place cannot be had without:
    * `planRanking` says which. Those get a rank and keep their `updated`.

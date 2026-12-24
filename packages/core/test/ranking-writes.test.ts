@@ -56,12 +56,13 @@ async function changedBy(vault: Vault, move: () => Promise<unknown>): Promise<st
   return [...after].filter(([key, text]) => before.get(key) !== text).map(([key]) => key);
 }
 
-/** The To Do column as a fresh process draws it. */
-async function todo(vault: Vault): Promise<string> {
+/** One column as a fresh process draws it. */
+async function columnOf(vault: Vault, status: Status): Promise<string> {
   const fresh = await Vault.open(vault.root);
-  const [column] = boardColumns(fresh.listItems({ project: "ACME" }).items, ["ACME"], ["todo"]);
+  const [column] = boardColumns(fresh.listItems({ project: "ACME" }).items, ["ACME"], [status]);
   return column.items.map((i) => i.key.slice("ACME-".length)).join(" ");
 }
+const todo = (vault: Vault) => columnOf(vault, "todo");
 
 const log = async (vault: Vault) =>
   (await execFileAsync("git", ["log", "--format=%s"], { cwd: vault.root })).stdout.trim().split("\n");
@@ -99,6 +100,34 @@ test("a closed gap leaves items further away alone, and no `updated` but the mov
   assert.equal(vault.getItem("ACME-2").updated, LONG_AGO);
   assert.notEqual(vault.getItem("ACME-5").updated, LONG_AGO);
 });
+
+const four: Status[] = ["todo", "todo", "todo", "todo", "done", "done", "done"];
+const across: Array<{
+  what: string; statuses: Status[]; key: string; after: string; to: Status; order: string; ranks: string[];
+}> = [
+  { what: "closing an item placed after a closed one", statuses: four, key: "ACME-1", after: "ACME-6", to: "done", order: "5 6 1 7", ranks: ["ACME-5", "ACME-6"] },
+  { what: "reopening an item placed after an open one", statuses: four, key: "ACME-7", after: "ACME-2", to: "todo", order: "1 2 7 3 4", ranks: ["ACME-1", "ACME-2"] },
+  { what: "closing one of two in progress", statuses: ["in_progress", "in_progress", "done", "done", "done"], key: "ACME-1", after: "ACME-4", to: "done", order: "3 4 1 5", ranks: ["ACME-3", "ACME-4"] },
+];
+for (const { what, statuses, key, after, to, order, ranks } of across) {
+  for (const allRanked of [true, false]) {
+    test(`${what} leaves it next to that one, ${allRanked ? "all" : "none"} ranked`, async () => {
+      const vault = await vaultOf(statuses.map((status, i) => ({ status, rank: allRanked ? (i + 1) * 1000 : undefined })));
+      const others = async () => {
+        const fresh = await Vault.open(vault.root);
+        return fresh.listItems({ project: "ACME", sort: "rank" }).items.map((i) => i.key).filter((k) => k !== key);
+      };
+      const before = await others();
+      const changed = await changedBy(vault, () => vault.moveItem(key, { after }));
+      assert.deepEqual(changed, [...(allRanked ? [] : ranks), key].sort(), "nothing is written for its place until then");
+      assert.deepEqual(await others(), before);
+
+      await vault.transition(key, to);
+      assert.equal(await columnOf(vault, to), order);
+      assert.deepEqual(await others(), before);
+    });
+  }
+}
 
 test("a position no rank can meet writes and commits nothing", async () => {
   const vault = await vaultOf([{ rank: 1000 }, { rank: 2000 }, {}], true);
