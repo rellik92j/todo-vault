@@ -1374,25 +1374,32 @@ and three more for each re-key the page reaches, plus one for every further 100
 item files deleted in the same commit. Any of them failing fails the whole read.
 A short list would claim that the item starts where the reading stopped.
 
-Four things the first build of this got wrong, each found in review by comparing
-with `--follow`. An attachment in the trash is under `.trash/items/` too, so only
+What the first build of this got wrong, each found in review by comparing with
+`--follow`. An attachment in the trash is under `.trash/items/` too, so only
 the `.md` files directly in the two item folders are read. There is no limit on
 the output of that reading, because a hundred large items passed any fixed one,
-and the failed read emptied the page. The commits come in `--topo-order`: by
+and the failed read emptied the page. The price is memory: 100 item files of 5 MB
+in one commit take about 1.2 GB. The commits come in `--topo-order`: by
 date, git's default, one slow clock among merged branches put an edit after the
 item's creation, where the walk stops. It costs a walk of the whole log for a
 page that would have ended sooner, about 250 ms at 9,000 commits. And the vault's
 own folder can move inside its repository, so the `id` is looked for among the
 item files deleted anywhere in the commit, those in the same folder first. The
 walk keeps its paths from the top of the repository for that, and makes them the
-vault's own only when it reads the patches.
+vault's own only when it reads the patches. A later review found a fifth: a
+commit that adds the file is not always where the item starts. A squash merge
+or a cherry-pick adds it on a second branch, so the walk also goes on when the
+next older commit on that path holds the same `id`.
 
 **What `--follow` showed and this does not**, both accepted on purpose:
 
-- An edit made under the old key on another branch, and merged after the re-key
-  (or after a trash and restore). The walk goes on from the commit that moved the
-  file. The vault commits on one branch, and finding these would mean walking
-  every side branch.
+- Changes made on a parallel branch while the other one re-keyed, trashed and
+  restored, or moved the item, once the two are merged. A move of the vault's
+  folder counts too. The walk goes on from the commit that moved the file, so it
+  does not see the other side. That side can be the trunk: with the trash and
+  restore on a merged branch, the changes left out are the trunk's own, under the
+  same key and possibly newer than the restore. The vault commits on one branch,
+  and finding these would mean walking every side branch.
 - The older changes of an item, when one commit made by hand both re-keyed it and
   put another item at its old key. Its history starts at that commit, and the
   other item's history goes on into its changes. Core never makes such a commit.

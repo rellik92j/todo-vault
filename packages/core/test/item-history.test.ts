@@ -449,6 +449,53 @@ test("a merged edit is listed when the clock that dated it was behind", async ()
   assert.equal(history.at(-1), "added SA-1", "the creation is the oldest entry");
 });
 
+test("an item created on a branch, squash-merged and merged back keeps every change", async () => {
+  const vault = await gitVault();
+  const main = (await git(vault.root, "branch", "--show-current")).trim();
+  await git(vault.root, "switch", "-qc", "feature");
+  await vault.createItem({ project: "SA", summary: "Feature" });
+  await vault.updateItem("SA-1", { priority: "high" });
+  await vault.updateItem("SA-1", { priority: "low" });
+  await git(vault.root, "switch", "-q", main);
+  await git(vault.root, "merge", "-q", "--squash", "feature");
+  await git(vault.root, "commit", "-qm", "Squash the feature");
+  await git(vault.root, "switch", "-q", "feature");
+  await git(vault.root, "merge", "-q", main, "-m", "Merge main back");
+
+  const four = ["added SA-1", "added SA-1", "modified SA-1 priority=high", "modified SA-1 priority=low"];
+  assert.deepEqual((await historyOf(vault, "SA-1", [1, 2])).sort(), four);
+  await vault.updateItem("SA-1", { summary: "After" });
+  const history = await historyOf(vault, "SA-1", [1, 2]);
+  assert.equal(history[0], "modified SA-1 summary=After");
+  assert.deepEqual(history.slice(1).sort(), four);
+});
+
+test("an item whose creation was cherry-picked keeps the changes of both branches", async () => {
+  const vault = await gitVault();
+  const main = (await git(vault.root, "branch", "--show-current")).trim();
+  await git(vault.root, "switch", "-qc", "side");
+  await vault.createItem({ project: "SA", summary: "Picked", description: CHECKLIST });
+  const text = await readItem(vault, "SA-1");
+  await writeItem(vault, "SA-1", text.replace("step 7", "step seven"));
+  await commitAll(vault.root, "Side edit");
+  await git(vault.root, "switch", "-q", main);
+  // Not a fast-forward, so that the pick is a commit of its own.
+  await fs.writeFile(path.join(vault.root, "NOTES.txt"), "Unrelated\n");
+  await commitAll(vault.root, "Unrelated");
+  await git(vault.root, "cherry-pick", "side~1");
+  await writeItem(vault, "SA-1", text.replace("summary: Picked", "summary: Renamed"));
+  await commitAll(vault.root, "Main edit");
+  // The file was added on both sides, so git has no common version to merge from.
+  await git(vault.root, "merge", "-q", "-X", "ours", "side", "-m", "Merge");
+
+  assert.deepEqual((await historyOf(vault, "SA-1", [1, 2])).sort(), [
+    "added SA-1",
+    "added SA-1",
+    "modified SA-1 body",
+    "modified SA-1 summary=Renamed",
+  ]);
+});
+
 // ------------------------------------------------ large files and odd names
 
 test("an item with a large attachment keeps its history in the trash and out of it", async () => {

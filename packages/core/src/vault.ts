@@ -280,8 +280,9 @@ export interface HistoryQuery {
    * through key changes, the trash and restores, and a move of the vault's
    * folder inside its repository. An item it was copied from is not listed, nor
    * one that had this key before, unless a single commit replaced that one's
-   * file with this one. After a re-key, an edit made under the old key on
-   * another branch and merged later is left out. Mutually exclusive with
+   * file with this one. Left out are changes made on a parallel branch while
+   * the other one re-keyed, trashed and restored, or moved the item (its
+   * vault's folder included), once the two are merged. Mutually exclusive with
    * project.
    */
   key?: string;
@@ -3729,9 +3730,12 @@ export class Vault {
         const older = log[i + 1];
         const source = await this.sameItem(change.after, [
           ...deleted,
-          // The same item under the same path before that: removed, and put
-          // back by a later commit.
-          ...(older?.status === "D" ? [{ blob: older.before, path: at }] : []),
+          // The same item under the same path before that: removed and put
+          // back by a later commit, or added on two branches since merged, as a
+          // squash merge or a cherry-pick does.
+          ...(older
+            ? [{ blob: older.status === "D" ? older.before : older.after, path: at }]
+            : []),
         ]);
         if (!source) return commits; // the item starts here
         if (source.path === at) continue;
