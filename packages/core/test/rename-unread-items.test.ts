@@ -184,7 +184,8 @@ test("renameProject still renames a readable item file with a lower-case name", 
   const files = await fs.readdir(items);
   assert.ok(files.includes("NEW-2.md"));
   // Where case counts in filenames, the old file is not the one the rename
-  // removes, so it stays, as it did before TV-101 (TV-119).
+  // removes, so it stays, as it did before TV-101 (TV-119). CI
+  // runs on Windows only, so nothing there checks that half.
   const caseCounts = await fs.access(path.join(vault.root, "ITEMS")).then(
     () => false,
     () => true,
