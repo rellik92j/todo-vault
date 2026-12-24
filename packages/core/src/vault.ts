@@ -77,7 +77,7 @@ import { acquireWriteLock, WRITE_LOCK_DIR, WriteLockTimeoutError } from "./write
 
 const execFileAsync = promisify(execFile);
 
-/** How many files a refused project rename names before it says "and N more". */
+/** How many files a re-key or a project delete names before it says "and N more". */
 const MAX_FILES_NAMED = 10;
 
 export class VaultError extends Error {
@@ -139,8 +139,41 @@ interface IndexRead {
   projects: Map<string, Project>;
   errors: string[];
   notices: string[];
+  itemFiles: ItemFiles;
   /** Folders that exist but could not be listed, with the reason. Their map above is empty and means nothing. */
   unlisted: { items?: string; projects?: string };
+}
+
+/**
+ * Which files the items in the index came from, as of the read that filled it.
+ * Only right after a read of the whole folder under the write lock
+ * (freshWrite "all") does it say what is on disk, so only re-keying and
+ * deleting a project use it.
+ */
+interface ItemFiles {
+  /** Every filename that declared each key, in folder order. The last is the one in the index. */
+  declaring: Map<string, string[]>;
+  /** Files that could not be read or parsed, so the index has nothing from them. */
+  unread: Array<{ name: string; error: unknown }>;
+}
+
+/** What can be told about an item file the index does not have (TV-119). */
+interface UnreadItem {
+  name: string;
+  /** `items/<name>: <why it could not be read>` */
+  line: string;
+  /** Not set when the file cannot be opened. */
+  text?: string;
+  /** Its frontmatter, when that is a YAML mapping and only the schema refused it. */
+  data?: Record<string, unknown>;
+  /** Whether its text has a whole frontmatter block, well-formed or not. */
+  whole: boolean;
+  /** Whether its text leaves open whether the item has a parent, or which. */
+  parentUnclear: boolean;
+  /** It failed when the index was read, but reads as an item now. */
+  readableNow: boolean;
+  /** What it gives for these fields, in upper case, as far as its text shows. */
+  says: { key: string[]; project: string[]; parent: string[] };
 }
 
 interface Counters {
@@ -204,6 +237,12 @@ export interface DeleteProjectResult {
   trashedTo: string;
   /** Items trashed alongside it, each restorable on its own. */
   items: DeleteResult[];
+  /**
+   * Item files that could not be read and that nothing ties to a project, each
+   * with the reason. Any of them may have belonged to this one. At most ten,
+   * then "and N more". Set only when there are any.
+   */
+  passedOver?: string[];
 }
 
 export interface MoveProjectResult {
@@ -211,6 +250,12 @@ export interface MoveProjectResult {
   rekeyed: Array<{ from: string; to: string }>;
   /** Set when the moved item's parent stayed behind and the link was dropped. */
   parentDropped?: string;
+  /**
+   * Item files that could not be read and may name an old key, each with the
+   * reason. A reference in one was not updated. At most ten, then "and N
+   * more". Set only when there are any.
+   */
+  passedOver?: string[];
 }
 
 export interface BulkUpdateResult {
@@ -352,6 +397,7 @@ export class Vault {
   private readonly options: VaultOptions;
   private items = new Map<string, Item>();
   private projects = new Map<string, Project>();
+  private itemFiles: ItemFiles = { declaring: new Map(), unread: [] };
   private loaded = false;
   private lastResult: LoadResult = { items: 0, projects: 0, errors: [], notices: [] };
   /**
@@ -608,7 +654,10 @@ export class Vault {
    * next step. A folder that could not be listed leaves its half as it was.
    */
   private swapIndex(read: IndexRead): void {
-    if (!read.unlisted.items) this.items = read.items;
+    if (!read.unlisted.items) {
+      this.items = read.items;
+      this.itemFiles = read.itemFiles;
+    }
     if (!read.unlisted.projects) this.projects = read.projects;
     this.loaded = true;
   }
@@ -648,7 +697,14 @@ export class Vault {
       if (!itemFiles.unlisted) this.keptItems = itemFiles.kept;
     }
 
-    const read: IndexRead = { items: new Map(), projects: new Map(), errors: [], notices: [], unlisted: {} };
+    const read: IndexRead = {
+      items: new Map(),
+      projects: new Map(),
+      errors: [],
+      notices: [],
+      itemFiles: { declaring: new Map(), unread: [] },
+      unlisted: {},
+    };
     this.collect("projects", projectFiles, read.projects, read);
     this.collect("items", itemFiles, read.items, read);
     return read;
@@ -672,10 +728,15 @@ export class Vault {
       const where = path.join(folder, file.name);
       if ("error" in file) {
         read.errors.push(`${where}: ${formatZodError(file.error)}`);
+        if (folder === "items") read.itemFiles.unread.push(file);
         continue;
       }
       const { value, unknown } = file.parsed;
       into.set(value.key, value);
+      if (folder === "items") {
+        const { declaring } = read.itemFiles;
+        declaring.set(value.key, [...(declaring.get(value.key) ?? []), file.name]);
+      }
       // Loaded, but carrying frontmatter keys this build does not know. Kept and
       // written back (see ItemFrontmatterSchema), so not errors. `vault doctor`
       // lists them so that a typo in a hand edit is not ignored forever.
@@ -2890,10 +2951,17 @@ export class Vault {
    * outside the vault that quoted the old key (an email, a Jira issue) will not
    * be updated; `sync.jiraKey` is left alone because that one is Jira's.
    *
-   * Refused, before anything is written, while `items/` has a file named for
-   * the project that does not read as one of the items being re-keyed (TV-101).
+   * Refused, before anything is written, while `items/` has a file that belongs
+   * to the project and does not read as one of the items being re-keyed
+   * (TV-101). `onPassedOver` is given the unreadable files that do not stop the
+   * rename but may name an old key, as in `MoveProjectResult.passedOver`. It is
+   * called after the rename, and only when there are any.
    */
-  async renameProject(oldKey: string, newKey: string): Promise<Project> {
+  async renameProject(
+    oldKey: string,
+    newKey: string,
+    opts: { onPassedOver?: (files: string[]) => void } = {},
+  ): Promise<Project> {
     return this.freshWrite("all", async () => {
       const project = this.getProject(oldKey);
       if (oldKey === newKey) return project;
@@ -2917,7 +2985,8 @@ export class Vault {
           mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
         }
       }
-      await this.assertNoFileLeftBehind(oldKey, mapping);
+      const unread = await this.assertNoFileLeftBehind(oldKey, "renamed");
+      const passedOver = this.assertReferencesWritable(`Project ${oldKey} was not renamed`, mapping, unread);
 
       // Claim the new key's project file first, with an exclusive create, as
       // createProject does (TV-87). A file already there is one the index could
@@ -2938,7 +3007,7 @@ export class Vault {
         }
         // If undoing has to keep an item under the new key, it keeps the
         // project file with it, so the item is not left without a project.
-        undo.created(this.projectPath(newKey), {
+        undo.created(this.projectPath(newKey), projectText(renamed), {
           keepIfLeft: [...mapping.values()].map((k) => this.itemPath(k)),
           kept: "as the project of what is still in it",
         });
@@ -2951,10 +3020,12 @@ export class Vault {
         // rather than go back to a project that no longer exists.
         await undo.change(oldPath, () => fs.rm(oldPath, { force: true }), {
           stop: true,
-          stuck:
-            `so nothing else was undone: project ${newKey} holds every item, reference and attachment, ` +
-            `and only .counters.json still counts under ${oldKey}, so numbers of items deleted earlier ` +
-            `can be handed out again under ${newKey}`,
+          stuck: (_left, edited) =>
+            edited
+              ? undefined
+              : `so nothing else was undone: project ${newKey} holds every item, reference and attachment, ` +
+                `and only .counters.json still counts under ${oldKey}, so numbers of items deleted earlier ` +
+                `can be handed out again under ${newKey}`,
         });
         this.projects.delete(oldKey);
         this.projects.set(newKey, renamed);
@@ -2970,75 +3041,181 @@ export class Vault {
       });
 
       await this.commit(`Rename project ${oldKey} to ${newKey}`);
+      if (passedOver.length) opts.onPassedOver?.(nameFiles(passedOver.map((u) => u.line)));
       return renamed;
     });
   }
 
   /**
-   * Throw if `items/` has a `<PROJECT>-*.md` file, in any case, that does not
-   * itself read as one of the items in `mapping` (TV-101). Most often that is
-   * an item that could not be read or parsed, so the index does not have it. A
-   * rename would leave it under a project that no longer exists, and nothing
-   * would say so. The same goes for a file that declares another key than its
-   * filename, such as a sync client's conflict copy.
+   * Throw if `items/` has a file that belongs to the project but does not read
+   * as one of its items, or not as the only copy of one (TV-101, TV-119). The
+   * index does not have such a file, or has its key from another one, so a
+   * rename or a delete would leave it under a project that no longer exists, or
+   * act on one file with what another says.
    *
-   * Every such file is read again and compared with what the index holds.
-   * That its key is in the index is not enough: another file may have supplied
-   * it (a readable "Copy of ACME-2.md" beside an ACME-2.md that will not
-   * parse), and the rename would write the copy's text and delete this file.
+   * A file belongs to the project if its name, its `key` or its `project` says
+   * so, in any case. Returned are the unreadable files that none of those ties
+   * to it, for the caller to name.
+   *
+   * It goes by what the read under the lock found in each file, so only the
+   * files that failed then are read again. The folder is listed again, for a
+   * file that has appeared since. One changed since is caught as it is replaced
+   * or removed (`rekeyItems`).
    */
   private async assertNoFileLeftBehind(
     projectKey: string,
-    mapping: ReadonlyMap<string, string>,
-  ): Promise<void> {
-    let files: string[];
-    try {
-      files = await fs.readdir(this.itemsDir);
-    } catch (err) {
-      if (hasErrorCode(err, "ENOENT")) return;
-      // The index read the same folder and may have taken it for an empty one.
-      throw new VaultError(
-        `Project ${projectKey} was not renamed, and nothing was changed: the items folder could not be ` +
-          `listed, so its items cannot be found (${formatZodError(err)}).`,
-      );
-    }
-
+    done: "renamed" | "deleted",
+  ): Promise<UnreadItem[]> {
     const left: string[] = [];
-    for (const file of files.sort()) {
-      const fileKey = file.slice(0, -3).toUpperCase();
-      if (!fileKey.startsWith(`${projectKey}-`) || !file.endsWith(".md")) continue;
-      try {
-        const { data, body } = parseFrontmatter(await fs.readFile(path.join(this.itemsDir, file), "utf8"));
-        const parsed = ItemFrontmatterSchema.parse(data);
-        if (parsed.key !== fileKey) {
-          left.push(`items/${file}: it declares key: ${parsed.key}`);
-        } else if (!mapping.has(fileKey)) {
-          left.push(`items/${file}: it could not be read at first, but can be now, so try again`);
-        } else if (!isDeepStrictEqual({ ...parsed, description: body }, this.items.get(fileKey))) {
-          left.push(
-            `items/${file}: ${fileKey} was loaded with other content, so either another file declares ` +
-              "the same key, or this one changed just now and you can try again",
-          );
+    for (const key of this.itemFiles.declaring.keys()) {
+      for (const name of this.straysOf(key)) {
+        if (isKeyOf(projectKey, key) || isKeyOf(projectKey, fileKey(name))) {
+          left.push(`items/${name}: it declares key: ${key}`);
         }
-      } catch (err) {
-        // Gone since the folder was listed, so there is nothing to leave behind.
-        if (hasErrorCode(err, "ENOENT")) continue;
-        // The first line only: a YAML error goes on to quote the file.
-        const [reason] = formatZodError(err).split(/\r?\n/);
-        left.push(`items/${file}: ${reason.replace(/:$/, "")}`);
       }
     }
-    if (!left.length) return;
-    const more = left.length - MAX_FILES_NAMED;
+
+    const seen = new Set([
+      ...[...this.itemFiles.declaring.values()].flat(),
+      ...this.itemFiles.unread.map(({ name }) => name),
+    ]);
+    for (const name of await fs.readdir(this.itemsDir).catch(noneIfMissing)) {
+      if (name.endsWith(".md") && !seen.has(name) && isKeyOf(projectKey, fileKey(name))) {
+        left.push(`items/${name}: it appeared just now, so try again`);
+      }
+    }
+
+    const untied: UnreadItem[] = [];
+    for (const unread of await this.unreadItems()) {
+      if (belongsTo(projectKey, unread)) left.push(unread.line);
+      else untied.push(unread);
+    }
+    if (!left.length) return untied;
     throw new VaultError(
       [
-        `Project ${projectKey} was not renamed, and nothing was changed. ${left.length} file(s) named for it ` +
+        `Project ${projectKey} was not ${done}, and nothing was changed. ${left.length} file(s) belonging to it ` +
           "do not read as its items, and would be lost or left behind. " +
-          "Fix or move each one first, unless it says to try again:",
-        ...left.slice(0, MAX_FILES_NAMED),
-        ...(more > 0 ? [`and ${more} more`] : []),
+          "Fix, rename or move each one first, unless it says to try again:",
+        ...nameFiles(left.sort()),
       ].join("\n"),
     );
+  }
+
+  /**
+   * The same check for moving `subtree`, whose first item is the one asked for
+   * (TV-119). Throws if a file could be a child of an item that moves, or is a
+   * second file for one, and returns the other unreadable files.
+   *
+   * A file that fails only the schema shows its parent, and stops the move only
+   * if that is one of the items. For one that shows no frontmatter the parent
+   * is unknown. It stops the move when its name or what can be read of it puts
+   * it in a project the items come from. A child may be in another project, but
+   * refusing for every broken file in the vault would stop moves that have
+   * nothing to do with it, so those are returned to be named.
+   */
+  private async assertNoChildLeftBehind(subtree: readonly Item[]): Promise<UnreadItem[]> {
+    const moving = new Set(subtree.map((i) => i.key));
+    const projects = new Set(subtree.map((i) => i.project));
+    const left: string[] = [];
+    for (const key of moving) {
+      for (const name of this.straysOf(key)) left.push(`items/${name}: it declares key: ${key}`);
+    }
+
+    const others: UnreadItem[] = [];
+    for (const unread of await this.unreadItems()) {
+      const { name, says, data } = unread;
+      const tied =
+        moving.has(fileKey(name)) || [...says.key, ...says.parent].some((key) => moving.has(key));
+      const couldBeChild =
+        // Nothing goes under a subtask.
+        subtree[0].type !== "subtask" &&
+        [...projects].some((p) => belongsTo(p, unread)) &&
+        (!data || unread.parentUnclear);
+      if (tied || couldBeChild) left.push(unread.line);
+      else others.push(unread);
+    }
+    if (!left.length) return others;
+    throw new VaultError(
+      [
+        `${subtree[0].key} was not moved, and nothing was changed. ${left.length} file(s) could be an item ` +
+          "beneath it, or another copy of an item being moved, and would be left behind. " +
+          "Fix, rename or move each one first, unless it says to try again:",
+        ...nameFiles(left.sort()),
+      ].join("\n"),
+    );
+  }
+
+  /**
+   * Throw if updating the references to `keys` would write over a file that is
+   * not the one the index read, or would miss a reference in a healthy file
+   * (TV-119). Otherwise returns those of `unread` that may name one of them.
+   *
+   * An item loaded from `Copy of OPS-1.md` is written to OPS-1.md, so a file
+   * there that could not be read would lose its text to the copy's.
+   */
+  private assertReferencesWritable(
+    refused: string,
+    keys: { has(key: string): boolean; keys(): Iterable<string> },
+    unread: readonly UnreadItem[],
+  ): UnreadItem[] {
+    const left: string[] = [];
+    for (const item of this.items.values()) {
+      if (keys.has(item.key)) continue;
+      const refers =
+        (item.parent !== undefined && keys.has(item.parent)) ||
+        item.dependsOn.some((dep) => keys.has(dep)) ||
+        item.links.some((l) => l.type === "item" && keys.has(l.target));
+      const source = this.itemFiles.declaring.get(item.key)?.at(-1);
+      if (!refers || source === undefined || fileKey(source) === item.key) continue;
+      left.push(`items/${source}: it declares key: ${item.key}, so rename it to ${item.key}.md, or delete it if items/${item.key}.md is the one to keep`);
+      left.push(...unread.filter((u) => fileKey(u.name) === item.key).map((u) => u.line));
+    }
+
+    const passedOver = unread.filter((u) => mayName(u, [...keys.keys()], this.projects));
+    left.push(...passedOver.filter((u) => u.readableNow).map((u) => u.line));
+    if (!left.length) return passedOver;
+    const lines = [...new Set(left)].sort();
+    throw new VaultError(
+      [
+        `${refused}, and nothing was changed. ${lines.length} file(s) stand in the way of updating references. ` +
+          "Fix, rename or move each one first, unless it says to try again:",
+        ...nameFiles(lines),
+      ].join("\n"),
+    );
+  }
+
+  /** The files that declare `key` but are not its own. `acme-2.md` is ACME-2's if no other file declares it. */
+  private straysOf(key: string): string[] {
+    const names = this.itemFiles.declaring.get(key) ?? [];
+    return names.filter((name) => (names.length > 1 ? name !== `${key}.md` : fileKey(name) !== key));
+  }
+
+  /** The files the read under the lock could not read, with what can be told about each now. */
+  private async unreadItems(): Promise<UnreadItem[]> {
+    const out: UnreadItem[] = [];
+    for (const { name, error } of this.itemFiles.unread) {
+      let text: string | undefined;
+      let reason: string;
+      let readableNow = false;
+      try {
+        text = await fs.readFile(path.join(this.itemsDir, name), "utf8");
+        parseItemFile(text);
+        reason = "it could not be read at first, but can be now, so try again";
+        readableNow = true;
+      } catch (err) {
+        // Gone since the folder was read, so there is nothing to leave behind.
+        if (hasErrorCode(err, "ENOENT")) continue;
+        // The first line only: a YAML error goes on to quote the file.
+        reason = formatZodError(text === undefined ? error : err).split(/\r?\n/)[0].replace(/:$/, "");
+      }
+      const shown = whatItSays(text);
+      // Rather than one schema error for every field an item needs.
+      if (text !== undefined && !shown.data && !shown.whole && !text.startsWith("---")) {
+        reason = "it has no frontmatter that can be read";
+      }
+      out.push({ name, line: `items/${name}: ${reason}`, text, readableNow, ...shown });
+    }
+    return out;
   }
 
   /**
@@ -3048,6 +3225,9 @@ export class Vault {
    * key belongs to a project, so ACME-5 cannot stay ACME-5 once it lives in OPS.
    * The subtree moves together, because an epic without its stories is rarely
    * what anyone means.
+   *
+   * Refused, before anything is written, while a file that cannot be read could
+   * be part of that subtree (TV-119).
    */
   async moveItemsToProject(
     key: string,
@@ -3103,6 +3283,8 @@ export class Vault {
       } else {
         finalParent = item.parent;
       }
+      const unread = await this.assertNoChildLeftBehind(subtree);
+      const passedOver = this.assertReferencesWritable(`${key} was not moved`, inSubtree, unread);
 
       // Same race as createItem: another process can be handed the same numbers
       // in the target. rekeyItems claims every new key before it changes
@@ -3146,13 +3328,15 @@ export class Vault {
       return {
         rekeyed,
         parentDropped: Boolean(leavingParent && !opts.parent) ? item.parent : undefined,
+        ...(passedOver.length ? { passedOver: nameFiles(passedOver.map((u) => u.line)) } : {}),
       };
     });
   }
 
   /**
    * Trash a project. Its items are trashed alongside it but as separate entries,
-   * so they can be restored one at a time.
+   * so they can be restored one at a time. Refused, with `cascade` or without,
+   * while the project has an item file that cannot be read (TV-119).
    */
   async deleteProject(
     key: string,
@@ -3168,6 +3352,9 @@ export class Vault {
             `or pass cascade to trash the project and everything in it.`,
         );
       }
+
+      const unread = await this.assertNoFileLeftBehind(key, "deleted");
+      const passedOver = unread.filter((u) => isUnplaced(u, this.projects)).map((u) => u.line);
 
       // Deepest first, so nothing is ever left pointing at something already gone.
       const byDepth = [...owned].sort((a, b) => this.depthOf(b) - this.depthOf(a));
@@ -3190,6 +3377,7 @@ export class Vault {
         key: project.key,
         trashedTo: `.trash/projects/${trashName}`,
         items,
+        ...(passedOver.length ? { passedOver: nameFiles(passedOver) } : {}),
       };
     });
   }
@@ -3300,6 +3488,10 @@ export class Vault {
    *   are in the folder named after the new one.
    * - An item that refers to a re-keyed one: it still names the new key.
    *
+   * The same is left, and named, by a file that was edited after `fn` wrote or
+   * removed it, since undoing would lose the edit. Only for the old project
+   * file is the rest still undone, as there is a project for the items then.
+   *
    * No item or attachment is lost in any of these. The index is read again
    * from disk, so it shows what is there. The next write in the vault commits
    * whatever was left.
@@ -3358,6 +3550,25 @@ export class Vault {
         throw new VaultError(`Cannot re-key ${from} to ${to} — ${to} already exists`);
       }
     }
+
+    // What each file held under the lock. A file that holds something else when
+    // its turn comes was edited since, and going on would lose that edit.
+    const started = new Map(this.items);
+    const check = (filePath: string) => (before: Buffer) => {
+      const key = path.basename(filePath, ".md");
+      let now: Item | undefined;
+      try {
+        now = parseItemFile(before.toString("utf8")).value;
+      } catch {
+        // Broken since then, which is a change too.
+      }
+      if (!isDeepStrictEqual(now, started.get(key))) {
+        throw new VaultError(
+          `items/${key}.md was changed by something else while ${[...mapping.keys()][0]} was being re-keyed, ` +
+            "so this was undone and that change was kept. Try again.",
+        );
+      }
+    };
 
     const rewritten: Item[] = [];
     const arriving = new Set<string>();
@@ -3438,22 +3649,24 @@ export class Vault {
     );
     const claimed = new Set<string>();
     for (const item of claims) {
+      let written: Item;
       try {
-        await this.writeAndIndex(item, true);
+        written = await this.writeAndIndex(item, true);
       } catch (err) {
         throw hasErrorCode(err, "EEXIST") ? new KeyTakenError(item.key) : err;
       }
       const { oldKey, oldPath } = homeOf.get(item.key) as { oldKey: string; oldPath: string };
-      undo.created(this.itemPath(item.key), {
+      undo.created(this.itemPath(item.key), itemText(written), {
         keepIfLeft: [oldPath],
         kept:
           `as the only copy of ${oldKey}: references between it and other items may name keys ` +
           "that no longer exist",
-        stuck: (left) =>
-          left.has(this.attachmentDir(item.key))
+        stuck: (left, edited) =>
+          (left.has(this.attachmentDir(item.key))
             ? `so it is a second copy of ${oldKey}, but do not delete it before moving attachments/${item.key} ` +
               `back to attachments/${oldKey}: that folder is the only one, and would be deleted with it`
-            : `so it is a second copy of ${oldKey}, to be deleted`,
+            : `so it is a second copy of ${oldKey}, to be deleted`) +
+          (edited ? `. Copy the edit into items/${oldKey}.md first` : ""),
       });
       claimed.add(item.key);
     }
@@ -3462,10 +3675,8 @@ export class Vault {
       if (claimed.has(item.key)) continue;
       await undo.change(
         this.itemPath(item.key),
-        async () => {
-          await this.writeAndIndex(item);
-        },
-        { stuck: "so it still names the new keys" },
+        async () => itemText(await this.writeAndIndex(item)),
+        { stuck: "so it still names the new keys", check: check(this.itemPath(item.key)) },
       );
     }
 
@@ -3489,7 +3700,8 @@ export class Vault {
     // Last, so that until every new file is in place the old ones still are.
     const live = new Set(rewritten.map((i) => this.itemPath(i.key)));
     for (const filePath of vacated) {
-      if (!live.has(filePath)) await undo.change(filePath, () => fs.rm(filePath, { force: true }));
+      if (live.has(filePath)) continue;
+      await undo.change(filePath, () => fs.rm(filePath, { force: true }), { check: check(filePath) });
     }
     for (const from of mapping.keys()) {
       if (!rewritten.some((i) => i.key === from)) this.items.delete(from);
@@ -4319,24 +4531,14 @@ export class Vault {
    * race for a key into a retry rather than an overwritten item.
    */
   private async writeItem(item: Item, exclusive = false): Promise<void> {
-    const { description, ...frontmatter } = item;
-    const text = serializeFrontmatter(
-      frontmatter as unknown as Record<string, unknown>,
-      description,
-      FRONTMATTER_ORDER,
-    );
+    const text = itemText(item);
     const target = this.itemPath(item.key);
     await (exclusive ? createFileExclusive(target, text) : writeFileAtomic(target, text));
   }
 
   /** `exclusive` refuses to replace a file already there, as for `writeItem`. */
   private async writeProject(project: Project, exclusive = false): Promise<void> {
-    const { description, ...frontmatter } = project;
-    const text = serializeFrontmatter(
-      frontmatter as unknown as Record<string, unknown>,
-      description,
-      PROJECT_FRONTMATTER_ORDER,
-    );
+    const text = projectText(project);
     const target = this.projectPath(project.key);
     await (exclusive ? createFileExclusive(target, text) : writeFileAtomic(target, text));
   }
@@ -4476,10 +4678,114 @@ function parseItemFile(raw: string): ParsedFile<Item> {
   return { value, unknown: unknownFrontmatterKeys("item", data) };
 }
 
+function itemText({ description, ...frontmatter }: Item): string {
+  return serializeFrontmatter(frontmatter as Record<string, unknown>, description, FRONTMATTER_ORDER);
+}
+
+function projectText({ description, ...frontmatter }: Project): string {
+  return serializeFrontmatter(frontmatter as Record<string, unknown>, description, PROJECT_FRONTMATTER_ORDER);
+}
+
 function parseProjectFile(raw: string): ParsedFile<Project> {
   const { data, body } = parseFrontmatter(raw);
   const value = { ...ProjectSchema.parse(data), description: body };
   return { value, unknown: unknownFrontmatterKeys("project", data) };
+}
+
+/** The key an item file's name gives, in upper case, since `acme-2.md` is ACME-2's file on Windows. */
+function fileKey(name: string): string {
+  return name.slice(0, -3).toUpperCase();
+}
+
+function isKeyOf(projectKey: string, key: string): boolean {
+  return key.startsWith(`${projectKey}-`);
+}
+
+function belongsTo(projectKey: string, { name, says }: UnreadItem): boolean {
+  return (
+    [fileKey(name), ...says.key].some((key) => isKeyOf(projectKey, key)) ||
+    says.project.includes(projectKey)
+  );
+}
+
+/**
+ * Nothing places the file in a project the vault has: not a filename that is a
+ * whole key, nor a well-formed `key` or `project` in it.
+ */
+function isUnplaced({ name, says }: UnreadItem, projects: ReadonlyMap<string, Project>): boolean {
+  const keys = [fileKey(name), ...says.key].filter((key) => ITEM_KEY_RE.test(key));
+  return ![...keys.map((key) => key.split("-")[0]), ...says.project].some((p) => projects.has(p));
+}
+
+/** Frontmatter that does not say whether the item has a parent, or which. */
+function leavesParentUnclear(data: Record<string, unknown>): boolean {
+  if (data.parent === undefined || data.parent === null) return data.type === "subtask";
+  return !ITEM_KEY_RE.test(String(data.parent));
+}
+
+/**
+ * The same for frontmatter whose YAML will not parse, by its lines. Indented
+ * ones count, since a wrong indent is one way to break it, and so does a value
+ * on the lines below.
+ */
+function linesLeaveParentUnclear(frontmatter: string): boolean {
+  const values = [...frontmatter.matchAll(/^[ \t]*["']?parent["']?[ \t]*:(.*(?:\r?\n[ \t]+(?![\w-]+[ \t]*:)\S.*)*)/gim)]
+    .map((match) => match[1].replace(/(^|\s)#.*/g, "").trim())
+    .filter((value) => value && !/^(?:null|~)$/i.test(value));
+  if (!values.length) return /^[ \t]*type[ \t]*:[ \t]*["']?subtask\b/im.test(frontmatter);
+  return values.some((value) => !/^["']?[A-Z][A-Z0-9]{1,9}-\d+\b/i.test(value));
+}
+
+/** Whether an unreadable file could refer to one of `keys`: it says so, or cannot show that it does not. */
+function mayName(unread: UnreadItem, keys: readonly string[], projects: ReadonlyMap<string, Project>): boolean {
+  const { text, whole, parentUnclear } = unread;
+  if (text === undefined || !whole || parentUnclear || isUnplaced(unread, projects)) return true;
+  const named = new Set(text.toUpperCase().match(/(?<![A-Z0-9])[A-Z][A-Z0-9]{1,9}-\d+/g));
+  return keys.some((key) => named.has(key));
+}
+
+function noneIfMissing(err: unknown): string[] {
+  if (hasErrorCode(err, "ENOENT")) return [];
+  throw new VaultError(`Nothing was changed: the items folder could not be listed (${formatZodError(err)}).`);
+}
+
+/**
+ * What an unreadable item file's text gives for the fields that place it. Where
+ * the YAML will not parse, the lines that look like those fields are used: they
+ * can show that a file belongs somewhere, never that it does not.
+ */
+function whatItSays(text: string | undefined): Pick<UnreadItem, "data" | "whole" | "parentUnclear" | "says"> {
+  const says: UnreadItem["says"] = { key: [], project: [], parent: [] };
+  const fields = ["key", "project", "parent"] as const;
+  if (text === undefined) return { whole: false, parentUnclear: true, says };
+  let whole = false;
+  try {
+    const { data } = parseFrontmatter(text);
+    // No fields at all is a file whose frontmatter is gone, not an item without a parent.
+    if (Object.keys(data).length) {
+      for (const field of fields) {
+        const value = data[field];
+        if (typeof value === "string") says[field].push(value.trim().toUpperCase());
+      }
+      return { data, whole: true, parentUnclear: leavesParentUnclear(data), says };
+    }
+  } catch {
+    // Not YAML, so go by its lines.
+    whole = /^\uFEFF?---\r?\n[\s\S]*?\n---/.test(text);
+  }
+  const [frontmatter] = text.split(/\n---/);
+  for (const field of fields) {
+    const value = field === "project" ? "[A-Z][A-Z0-9]{1,9}(?=[\"']?\\s*(?:#.*)?$)" : "[A-Z][A-Z0-9]{1,9}-\\d+\\b";
+    const line = new RegExp(`^${field}[ \\t]*:[ \\t]*["']?(${value})`, "gim");
+    for (const match of frontmatter.matchAll(line)) says[field].push(match[1].toUpperCase());
+  }
+  return { whole, parentUnclear: linesLeaveParentUnclear(frontmatter), says };
+}
+
+/** At most MAX_FILES_NAMED of `lines`, then how many more there are. */
+function nameFiles(lines: readonly string[]): string[] {
+  const more = lines.length - MAX_FILES_NAMED;
+  return [...lines.slice(0, MAX_FILES_NAMED), ...(more > 0 ? [`and ${more} more`] : [])];
 }
 
 /**

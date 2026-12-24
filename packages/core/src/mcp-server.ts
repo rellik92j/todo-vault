@@ -354,6 +354,9 @@ async function withFreshVault<T>(fn: () => Promise<T>): Promise<T> {
   return fn();
 }
 
+/** Said with `passedOver` after a re-key. */
+const OLD_KEYS_NOTE = "Some item files could not be read and may still name an old key: see passedOver.";
+
 // ------------------------------------------------------------------- read
 
 server.registerTool(
@@ -1350,13 +1353,14 @@ server.registerTool(
 
 This is the one operation that changes item keys, which are otherwise issued once and never reused. Item numbers and every item's stable 'id' are preserved, and sync.jiraKey is untouched. Anything OUTSIDE the vault that quoted an old key — an email, a Jira issue, a document — will not be updated. Say so when reporting the result.
 
-Refused, with nothing changed, while the project has an item file that cannot be read. The error names each file; fix those first.
+Refused, with nothing changed, while the project has an item file that cannot be read, or a second file for one of its items. The error names the files, at most ten; fix those first.
 
 Args:
   - from (string, required): current project key
   - to (string, required): new key, 2-10 uppercase letters/digits
 
-Returns: { project, rekeyed: <count> }
+Returns: { project, rekeyed: <count>, passedOver? }
+  - passedOver: item files elsewhere that cannot be read and may still name an old key. Tell the user.
 
 Use when: the user explicitly asks to rename or re-key a project.
 Don't use when: they only want to change the display name — that is vault_update_project with 'name'.`,
@@ -1366,10 +1370,12 @@ Don't use when: they only want to change the display name — that is vault_upda
   guard(async ({ from, to }) => {
     return await withFreshVault(async () => {
       const count = vault.listItems({ project: from, limit: 500 }).total;
-      const project = await vault.renameProject(from, to);
+      let passedOver: string[] | undefined;
+      const project = await vault.renameProject(from, to, { onPassedOver: (files) => (passedOver = files) });
       return ok(
-        { project, rekeyed: count },
-        `Renamed ${from} to ${to}, re-keying ${count} item(s). References outside the vault still say ${from}-.`,
+        { project, rekeyed: count, ...(passedOver ? { passedOver } : {}) },
+        `Renamed ${from} to ${to}, re-keying ${count} item(s). References outside the vault still say ${from}-.` +
+          (passedOver ? ` ${OLD_KEYS_NOTE}` : ""),
       );
     });
   }),
@@ -1390,7 +1396,10 @@ Args:
   - targetProject (string, required)
   - parent (string, optional): new parent in the target project; null to detach
 
-Returns: { rekeyed: [{ from, to }], parentDropped? }`,
+Refused, with nothing changed, while a file that cannot be read could be an item beneath this one, or a second file holds one of the items being moved. The error names the files, at most ten; fix those first.
+
+Returns: { rekeyed: [{ from, to }], parentDropped?, passedOver? }
+  - passedOver: other item files that cannot be read and may still name an old key. Tell the user.`,
     inputSchema: strictArgs({
       key: itemKey,
       targetProject: projectKey,
@@ -1407,7 +1416,8 @@ Returns: { rekeyed: [{ from, to }], parentDropped? }`,
       result,
       `Moved ${key} to ${targetProject} as ${moved?.to}` +
         (result.rekeyed.length > 1 ? ` with ${result.rekeyed.length - 1} descendant(s).` : ".") +
-        (result.parentDropped ? ` Parent ${result.parentDropped} stayed behind, link dropped.` : ""),
+        (result.parentDropped ? ` Parent ${result.parentDropped} stayed behind, link dropped.` : "") +
+        (result.passedOver ? ` ${OLD_KEYS_NOTE}` : ""),
     );
   }),
 );
@@ -1539,11 +1549,14 @@ server.registerTool(
 
 Refuses while the project still holds items, rather than trashing work by implication. Pass cascade to trash the project and every item in it; each item becomes its own trash entry so they can be restored individually.
 
+Also refuses, with cascade or without, while the project has an item file that cannot be read, or a second file for one of its items. The error names the files, at most ten; fix those first.
+
 Args:
   - key (string, required)
   - cascade (boolean, default false)
 
-Returns: { key, trashedTo, items: [{ key, trashedTo }] }
+Returns: { key, trashedTo, items: [{ key, trashedTo }], passedOver? }
+  - passedOver: item files that cannot be read and do not show which project they are in, so any may have been in this one. Tell the user.
 
 Use when: the user asks to delete a project. Confirm the cascade with them first if it holds items — the refusal exists so that choice is theirs.`,
     inputSchema: strictArgs({ key: projectKey, cascade: z.boolean().default(false) }),
@@ -1555,7 +1568,8 @@ Use when: the user asks to delete a project. Confirm the cascade with them first
       result,
       `Trashed project ${result.key}` +
         (result.items.length ? ` and ${result.items.length} item(s).` : ".") +
-        " Recoverable with vault_restore_project.",
+        " Recoverable with vault_restore_project." +
+        (result.passedOver ? " Some item files could not be read and may have been in it: see passedOver." : ""),
     );
   }),
 );

@@ -10,11 +10,15 @@ export interface Leftover {
   /** Said after "X was kept", in that case. */
   kept?: string;
   /**
-   * Said after "X could not be put back (EPERM)" or the like. A function is
-   * given the paths already left, for advice that depends on them.
+   * Said after "X could not be put back (EPERM)" or the like, and after "X was
+   * edited meanwhile and left as it is". A function is given the paths already
+   * left, and whether it is the second, for advice that depends on them.
    */
-  stuck?: string | ((left: ReadonlySet<string>) => string);
-  /** If this change cannot be undone, undo none of the ones before it either. */
+  stuck?: string | ((left: ReadonlySet<string>, edited: boolean) => string | undefined);
+  /**
+   * If this change cannot be undone, undo none of the ones before it either.
+   * Not if the file was edited: there is one then, so the rest can go back.
+   */
   stop?: boolean;
 }
 
@@ -22,6 +26,8 @@ interface Step extends Leftover {
   /** The path that stays changed if this step is not undone. */
   path: string;
   failure: string;
+  /** What the change left there, or `undefined` for no file. Not set for a folder. */
+  wrote?: { text: string | undefined };
   undo: () => Promise<void>;
 }
 
@@ -40,37 +46,47 @@ interface Step extends Leftover {
  * (`keepIfLeft`): removing a new file whose old copy could not be put back
  * would delete the only copy. And a change can be one the rest is no use
  * without (`stop`). What is left is returned for the caller to name.
+ *
+ * A file that no longer holds what the change left there was edited by someone
+ * since, and is left alone too: undoing would lose that edit.
  */
 export class UndoLog {
   private readonly steps: Step[] = [];
 
   constructor(private readonly root: string) {}
 
-  /** `filePath` did not exist and now does. */
-  created(filePath: string, leftover: Leftover = {}): void {
+  /** `filePath` did not exist and now holds `text`. */
+  created(filePath: string, text: string, leftover: Leftover = {}): void {
     this.steps.push({
       ...leftover,
       path: filePath,
       failure: "could not be removed",
+      wrote: { text },
       undo: () => retryTransient(() => fs.rm(filePath, { force: true })),
     });
   }
 
   /**
-   * Run `change`, which replaces or removes `filePath`, keeping the bytes it
-   * had. A file that cannot be read is an error before anything is changed,
-   * since it could not be put back.
+   * Run `change`, which replaces `filePath` and returns the new text, or
+   * removes it and returns nothing, keeping the bytes it had. A file that cannot be read is an error before anything is changed,
+   * since it could not be put back. `check` is given those bytes, and throws to
+   * stop the change if they are not what the caller started from.
    */
-  async change(filePath: string, change: () => Promise<void>, leftover: Leftover = {}): Promise<void> {
+  async change(
+    filePath: string,
+    change: () => Promise<string | void>,
+    { check, ...leftover }: Leftover & { check?: (before: Buffer) => void } = {},
+  ): Promise<void> {
     let before: Buffer | undefined;
     try {
       before = await fs.readFile(filePath);
     } catch (err) {
       if (!hasErrorCode(err, "ENOENT")) throw err;
     }
-    await change();
+    if (before) check?.(before);
+    const text = (await change()) ?? undefined;
     if (before === undefined) {
-      this.created(filePath);
+      if (text !== undefined) this.created(filePath, text);
       return;
     }
     const bytes = before;
@@ -78,6 +94,7 @@ export class UndoLog {
       ...leftover,
       path: filePath,
       failure: "could not be put back",
+      wrote: { text },
       undo: () => writeFileAtomic(filePath, bytes),
     });
   }
@@ -102,13 +119,21 @@ export class UndoLog {
         report.push(`${this.relative(step.path)} was kept${step.kept ? `, ${step.kept}` : ""}`);
         continue;
       }
+      const stuck = (edited: boolean) => {
+        const said = typeof step.stuck === "function" ? step.stuck(left, edited) : step.stuck;
+        return said ? `, ${said}` : "";
+      };
       try {
+        if (step.wrote && (await editedSince(step.path, step.wrote.text))) {
+          left.add(step.path);
+          report.push(`${this.relative(step.path)} was edited meanwhile and left as it is${stuck(true)}`);
+          continue;
+        }
         await step.undo();
       } catch (err) {
         left.add(step.path);
         const why = (err as NodeJS.ErrnoException).code ?? String(err);
-        const stuck = typeof step.stuck === "function" ? step.stuck(left) : step.stuck;
-        report.push(`${this.relative(step.path)} ${step.failure} (${why})${stuck ? `, ${stuck}` : ""}`);
+        report.push(`${this.relative(step.path)} ${step.failure} (${why})${stuck(false)}`);
         if (step.stop) break;
       }
     }
@@ -117,5 +142,16 @@ export class UndoLog {
 
   private relative(p: string): string {
     return path.relative(this.root, p).split(path.sep).join("/");
+  }
+}
+
+/** Whether `filePath` holds something other than `text`. A file that is gone holds no edit to lose. */
+async function editedSince(filePath: string, text: string | undefined): Promise<boolean> {
+  try {
+    const now = await fs.readFile(filePath);
+    return text === undefined || !now.equals(Buffer.from(text, "utf8"));
+  } catch (err) {
+    if (hasErrorCode(err, "ENOENT")) return false;
+    throw err;
   }
 }

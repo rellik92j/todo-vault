@@ -4234,6 +4234,35 @@ with the index, because a key in the index does not say which file it came from:
 with a readable `Copy of ACME-2.md` beside a broken `ACME-2.md`, the rename wrote
 the copy's text and deleted the broken file.
 
+**Revised by TV-119: the read under the lock now notes which file each key came
+from, and which files failed.** So the check reads only the failed files again,
+where it used to read the whole project a second time with the lock held. It also
+catches a readable copy whatever it is called, and names it. A file edited by
+hand after that read is caught later and better: `UndoLog.change` reads each file
+just before replacing or removing it anyway, so a re-key compares that with what
+it started from, and undoes everything if they differ. The old check looked once,
+before the first write, and an edit made during the writes was lost. The undo
+has the same rule: it leaves a file that no longer holds what the re-key wrote,
+and names it, since putting the old bytes back would lose that edit instead.
+
+**A move or a project delete refuses as well (TV-119).** A delete uses the
+rename's check. A move asks for less, or one broken file would stop every move
+out of its project: a file that fails only the schema still shows its `parent`,
+so it counts only if that is an item being moved, and nothing can be under a
+subtask. A file whose YAML will not parse, or whose frontmatter is gone, cannot
+show its parent, so it stops every other move out of its project. It could be a
+child from another project too, since the parent rules allow that. Refusing for
+those would let one broken file stop moves everywhere, so they stop a move only
+if a `parent:` line in them names an item being moved.
+
+**References in an unreadable file are reported, not fixed.** The file cannot be
+rewritten safely, and refusing would hold up a re-key for a file in some other
+project. What the re-key passed over is named in its result if it mentions an
+old key, or if it cannot show that it does not: a UTF-16, empty or cut-off file
+has no complete frontmatter to go by. The one file a re-key does refuse for in
+another project is one it would write over: OPS-1.md broken, with OPS-1 loaded
+from a readable copy that refers to an item being re-keyed.
+
 **Each key floors the next.** The subtree used to call `allocateKey(target)`
 once per member with no floor. `allocateKey` counts on `.counters.json`
 advancing between calls, and since the create fix that write is allowed to fail

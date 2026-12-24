@@ -158,7 +158,7 @@ test("renameProject refuses when a copy supplied the key of a file that only fai
 
   await assert.rejects(
     vault.renameProject("ACME", "NEW"),
-    /^items\/ACME-2\.md: ACME-2 was loaded with other content/m,
+    /^items\/ACME-2\.md: .*so try again\nitems\/Copy of ACME-2\.md: it declares key: ACME-2$/m,
   );
   assert.deepEqual(await filesOf(vault), before);
 });
