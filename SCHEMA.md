@@ -27,12 +27,17 @@ vault/
 │   └── scratch/
 │       └── 7c1f…e2-2026-10-01T14-02-11-123Z.md
 ├── jira-map.yaml            how this vault maps onto a Jira instance
+├── PROTOCOL.md              optional: this vault's own rules for agents
 ├── .counters.json           highest key issued per project
 └── .write-lock/             empty; exists only while a write holds it (see Concurrency)
 ```
 
 `load()` reads `items/` and `projects/` and nothing else, so anything in
 `.trash/` is invisible to every query without needing a flag to exclude it.
+
+`PROTOCOL.md` is free text written by whoever runs the vault. Nothing here ever
+writes it or parses it. When it has text, the MCP server's instructions give
+its path, and `vault_get_protocol` returns its text as it is.
 
 Items and projects are trashed into separate folders because a project trashed
 alongside items would produce `.trash/ACME-2026-07-25T…md`, which reads as item
