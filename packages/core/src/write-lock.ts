@@ -22,8 +22,8 @@ export const WRITE_LOCK_DIR = ".write-lock";
  * long it holds the lock, because it touches the mtime every
  * `WRITE_LOCK_HEARTBEAT_MS` (the heartbeat). Most writes hold the lock for one
  * item's read, write and git commit, well under a second; `moveItem` re-reads
- * and may rewrite a whole project and commit twice, which on a large vault
- * can take seconds. Fifteen seconds is how long every writer waits after a
+ * a whole project and may have to rank many of its items, which on a large
+ * vault can take seconds. Fifteen seconds is how long every writer waits after a
  * crash, and leaves room for a heartbeat delayed by a busy event loop.
  */
 export const WRITE_LOCK_STALE_MS = 15_000;

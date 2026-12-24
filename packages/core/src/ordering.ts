@@ -200,15 +200,15 @@ export function boardColumns(
  * then key.
  *
  * The one comparator behind both the board's columns and core's
- * `compareByRank` (`vault_list_items sort: "rank"`, and `moveItem`'s
- * renumbering), so the two cannot disagree about a column (TV-59).
+ * `compareByRank` (`vault_list_items sort: "rank"`, and where
+ * `moveItem` puts an item), so the two cannot disagree about a column (TV-59).
  *
  * Unranked items fall back to key order, not work order. It is what the board
  * has always shown; it is stable, so an unranked card does not move when its
  * due date or priority is edited; and since keys only grow, a freshly created
- * item lands at the end of the column. It is also what `renumber` freezes on
- * the first drag in a never-ranked project, so that drag leaves every other
- * card where the board was already showing it.
+ * item lands at the end of the column. It is also the order
+ * `moveItem` ranks unranked items in when a card is dropped below them, so a
+ * drag leaves every other card where the board was already showing it.
  */
 export function compareByManualRank(a: Item, b: Item): number {
   if (a.rank !== undefined && b.rank !== undefined && a.rank !== b.rank) {

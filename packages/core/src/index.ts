@@ -2,12 +2,12 @@ export {
   Vault,
   VaultError,
   pushableFields,
-  compareByRank,
   compareProjectsByRank,
   TURN_ON_HISTORY_SUBJECT,
   SCRATCH_MAX_CHARS,
 } from "./vault.js";
 export { compareByManualRank } from "./ordering.js";
+export { compareByRank } from "./ranking.js";
 export type { LoadResult } from "./vault.js";
 export type {
   VaultOptions,

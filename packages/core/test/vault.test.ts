@@ -1999,15 +1999,15 @@ test("moveItem reorders by hand and survives a closed gap", async () => {
   // Nothing is ranked yet, so rank order falls through to key order.
   assert.deepEqual(order(), ["A", "B", "C"]);
 
-  // Drop C between A and B. The first manual move backfills ranks across the
-  // whole project, so all three end up ranked and sort purely by rank.
+  // Drop C between A and B. A is ranked too, since C has to come after it. B
+  // needs no rank: an unranked item sorts after ranked ones.
   await vault.moveItem(c.key, { after: a.key, before: b.key });
   assert.deepEqual(order(), ["A", "C", "B"], "C lands between its two neighbours");
 
   const ranked = vault.getItem(c.key);
   assert.equal(typeof ranked.rank, "number");
 
-  // Force the gap shut, then drop into it — moveItem must respace and succeed.
+  // Force the gap shut, then drop into it — moveItem must make room and succeed.
   await vault.updateItem(a.key, { rank: 1000 });
   await vault.updateItem(b.key, { rank: 1001 });
   const moved = await vault.moveItem(c.key, { after: a.key, before: b.key });
@@ -2131,9 +2131,9 @@ test("the first drag in a never-ranked project moves only the dragged card (TV-5
   assert.deepEqual(boardKeys(vault, "todo"), [one, two, three, four]);
   assert.deepEqual(rankKeys(vault, "todo"), [one, two, three, four]);
 
-  // The first drag renumbers the whole project. It must freeze the order the
-  // board was showing, so only the dragged card changes place. Freezing work
-  // order instead gave [four, three, one, two].
+  // Dropped at the end, so everything before it is ranked. It must freeze the
+  // order the board was showing, so only the dragged card changes place.
+  // Freezing work order instead gave [four, three, one, two].
   await vault.moveItem(two, {});
   assert.deepEqual(rankKeys(vault, "todo"), [one, three, four, two]);
   assert.deepEqual(boardKeys(vault, "todo"), [one, three, four, two]);

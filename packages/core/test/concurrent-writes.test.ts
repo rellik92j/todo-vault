@@ -187,9 +187,9 @@ test("a lock that cannot be made at all fails at once instead of waiting", async
   assert.ok(Date.now() - started < 2000, "thrown, not retried until the 30 s timeout");
 });
 
-test("moveItem's respace keeps another process's write to an item it re-ranks, and ranks one created since", async () => {
+test("moveItem keeps another process's write to an item it ranks, and ranks one created since", async () => {
   const { dir, a, b, key } = await twoWriters();
-  // A second unranked item, so A's move must respace the whole project.
+  // A second unranked item, so A's move below it must rank it too.
   const other = await b.createItem({ project: "SA", summary: "Created after A loaded" });
   await b.addComment(key, "written after A loaded", "b");
   await b.updateItem(other.key, { priority: "high" });
@@ -202,6 +202,24 @@ test("moveItem's respace keeps another process's write to an item it re-ranks, a
   assert.equal(neighbour.priority, "high");
   assert.ok(neighbour.rank !== undefined && moved.rank !== undefined);
   assert.ok(moved.rank > neighbour.rank, "placed after the item A never loaded");
+});
+
+test("moveItem ranks above an item another process ranked since, and leaves one created below the drop", async () => {
+  const { dir, a, b, key } = await twoWriters();
+  const ranked = await b.createItem({ project: "SA", summary: "Created and ranked after A loaded" });
+  const { rank } = await b.moveItem(ranked.key, { before: key });
+  const target = await b.createItem({ project: "SA", summary: "Dropped on" });
+  const below = await b.createItem({ project: "SA", summary: "Below the drop" });
+
+  await a.moveItem(key, { after: target.key });
+
+  const fresh = await Vault.open(dir);
+  assert.deepEqual(
+    fresh.listItems({ project: "SA", sort: "rank" }).items.map((i) => i.key),
+    [ranked.key, target.key, key, below.key],
+  );
+  assert.equal(fresh.getItem(below.key).rank, undefined);
+  assert.equal(fresh.getItem(ranked.key).rank, rank);
 });
 
 test("releasing a lock that was broken and retaken leaves the new holder's lock alone", async () => {

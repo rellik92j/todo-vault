@@ -112,7 +112,7 @@ Legal needs to review sections 4 and 7 before this goes out.
 | `attachments` | Attachment[] | Paths relative to the vault root, always with forward slashes. |
 | `comments` | Comment[] | Append-only running log. |
 | `sync` | Sync | Jira relationship. See below. |
-| `created` / `updated` | ISO 8601 | UTC with offset. Written as `2026-07-20T14:02:11.000Z`; read in any form zod 3's `datetime({ offset: true })` took: seconds and fraction optional, `Z` or `±HH:MM` / `±HHMM`. The same holds for every other timestamp below (TV-70). |
+| `created` / `updated` | ISO 8601 | UTC with offset. Written as `2026-07-20T14:02:11.000Z`; read in any form zod 3's `datetime({ offset: true })` took: seconds and fraction optional, `Z` or `±HH:MM` / `±HHMM`. The same holds for every other timestamp below (TV-70). `updated` changes with every write except one: a `rank` an item is given because another item was moved. See "Ordering". |
 
 Empty optional fields are omitted from the file entirely rather than written as
 `null`, which keeps the files readable and the diffs small.
@@ -222,10 +222,10 @@ key. It answers "what should I look at next", so it is right for a backlog and i
 the default for `listItems`.
 
 **Rank order** is manual: whatever you dragged. `rank` is a sparse integer, gaps
-of ~1000, so moving one card rewrites one file. Items without a rank sort after
-ranked ones in work order, which puts a newly created item at the end of its
-column rather than in the middle. Pass `sort: "rank"` to get it: to
-`listItems`, to `vault list --sort rank`, or to the `vault_list_items` MCP tool.
+of ~1000, so moving one card among ranked ones rewrites one file. Items without
+a rank sort after ranked ones, by key number, which puts a newly created item at
+the end of its column rather than in the middle. Pass `sort: "rank"` to get it:
+to `listItems`, to `vault list --sort rank`, or to the `vault_list_items` MCP tool.
 Ranks are per project, so a rank listing that spans several projects groups
 the items by project, in the order `listProjects()` returns, and orders each
 group by rank; filter to one project to read a single column. The ready set
@@ -248,10 +248,27 @@ Three operations sound similar and are not:
 
 Item ranks are per project. Set them with `Vault.moveItem(key, { after, before })`
 rather than by patching `rank` directly — it derives whichever neighbour you
-leave out, so `{ before: "ACME-7" }` means *immediately* before ACME-7, and it
-respaces the project when a gap closes. Sparse integers rather than fractional
-string keys: a respace is a few hundred instant writes, and the numbers stay
-hand-editable.
+leave out, so `{ before: "ACME-7" }` means *immediately* before ACME-7. Sparse
+integers rather than fractional string keys: the numbers stay hand-editable, and
+making room when a gap closes takes a few writes.
+
+`moveItem` writes the moved item and only what its new place cannot be had
+without (TV-116):
+
+- **Dropped below items with no rank**, those get one too, in the order they
+  already have. That is only the ones on the moved item's own side, open or
+  closed. Items further down keep having none.
+- **Dropped where no whole number is left**, the next few ranked items are spread
+  out to make room.
+- **If ranks are too large to add to** (near 2^53, which only a hand edit makes),
+  every ranked item in the project is numbered again. This is the one move that
+  writes them all.
+
+In each case only the moved item gets a new `updated`. The others were not
+worked on, so a new `rank` with an old `updated` is normal, and "same `updated`"
+does not mean "same file". Builds up to 0.14.0 gave every item in the project a
+rank and a new `updated` whenever one of them had no rank. The ranks they write
+and the ones written now are read alike.
 
 ### Dependencies and the ready set
 

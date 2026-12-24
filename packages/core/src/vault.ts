@@ -20,7 +20,7 @@ import {
 import { syncedRootFor } from "./links.js";
 import { readFolder, statsAreTrusted, type FolderRead, type Kept } from "./load-cache.js";
 import { parseFrontmatter, serializeFrontmatter } from "./markdown.js";
-import { compareByManualRank } from "./ordering.js";
+import { compareByRank, planRanking } from "./ranking.js";
 import {
   BulkUpdateInput,
   CADENCES,
@@ -705,7 +705,7 @@ export class Vault {
    *
    * `keys` may instead be a function that lists them once the lock is held,
    * for a write whose set of items is itself something another process can
-   * change (`moveItem` may respace every item in a project, including one
+   * change (`moveItem` may have to rank any item of a project, including one
    * created a moment ago).
    *
    * Two more forms cover the writes that read more than a known set of items
@@ -793,7 +793,7 @@ export class Vault {
   /**
    * Every item `moveItem` can read or write for `key`: the item, the named
    * neighbours (checked to be in its project), and every item of its project,
-   * since `renumber` may respace them all and `bounds` reads all their ranks.
+   * since `planRanking` reads all their ranks and may have to rank any of them.
    * Listed under the lock, so an item another process created there a moment
    * ago is included.
    *
@@ -2183,7 +2183,11 @@ export class Vault {
    * the end of its project.
    *
    * `after` and `before` are list positions — the item after another has the
-   * higher rank.
+   * higher rank. Naming one side is enough: "before X" means *immediately*
+   * before X.
+   *
+   * Writes the moved item, and any other the new place cannot be had without:
+   * `planRanking` says which. Those get a rank and keep their `updated`.
    */
   async moveItem(
     key: string,
@@ -2204,80 +2208,29 @@ export class Vault {
         }
       }
 
-      // Any unranked item in the project means it has never been ordered by hand.
-      // Rank the lot first, so every position has real numbers on both sides.
-      if ([...this.items.values()].some((i) => i.project === item.project && i.rank === undefined)) {
-        await this.renumber(item.project);
+      const ranks = planRanking(
+        [...this.items.values()].filter((i) => i.project === item.project),
+        item,
+        {
+          after: position.after ? this.getItem(position.after) : undefined,
+          before: position.before ? this.getItem(position.before) : undefined,
+        },
+      );
+      if (!ranks) {
+        throw new VaultError(
+          `Cannot place ${key} after ${position.after} and before ${position.before}: ` +
+            `${position.before} does not come after ${position.after}`,
+        );
       }
 
-      /**
-       * Resolve the pair of ranks the new one has to land between.
-       *
-       * The caller may name only one side. "before X" means *immediately* before
-       * X, so the other bound is X's current predecessor — not an open end. An
-       * open end would return X's rank halved, which collides with whatever
-       * already sits there.
-       */
-      const bounds = (): { lower?: number; upper?: number } => {
-        const column = [...this.items.values()]
-          .filter((i) => i.project === item.project && i.key !== key)
-          .sort(compareByRank);
-
-        let above = position.after ? column.find((i) => i.key === position.after) : undefined;
-        let below = position.before ? column.find((i) => i.key === position.before) : undefined;
-
-        if (below && !above) {
-          const at = column.indexOf(below);
-          above = at > 0 ? column[at - 1] : undefined;
-        } else if (above && !below) {
-          const at = column.indexOf(above);
-          below = at >= 0 && at + 1 < column.length ? column[at + 1] : undefined;
-        } else if (!above && !below) {
-          above = column[column.length - 1]; // no position given: send it to the end
-        }
-
-        return { lower: above?.rank, upper: below?.rank };
-      };
-
-      let { lower, upper } = bounds();
-      let rank = rankBetween(lower, upper);
-
-      if (rank === undefined) {
-        // The gap closed. Respace and try once more, which always succeeds
-        // because every gap is RANK_GAP wide again.
-        await this.renumber(item.project);
-        ({ lower, upper } = bounds());
-        rank = rankBetween(lower, upper);
-        if (rank === undefined) {
-          throw new VaultError(
-            `Could not find a rank between ${lower ?? "start"} and ${upper ?? "end"} even after renumbering`,
-          );
-        }
+      // In the plan's order, which ends with the moved item. The others keep
+      // their `updated`: nobody moved them, and it is what a reader sorts by to
+      // see what someone worked on.
+      for (const [other, rank] of ranks) {
+        if (other !== key) await this.writeAndIndex({ ...this.getItem(other), rank });
       }
-
-      return this.persist({ ...this.getItem(key), rank, updated: nowIso() }, `Reorder ${key}`);
+      return this.persist({ ...item, rank: ranks.get(key), updated: nowIso() }, `Reorder ${key}`);
     });
-  }
-
-  /**
-   * Respace every rank in a project to multiples of RANK_GAP, preserving the
-   * current order. One commit for the lot rather than one per item.
-   */
-  private async renumber(projectKey: string): Promise<void> {
-    const ordered = [...this.items.values()]
-      .filter((i) => i.project === projectKey)
-      .sort(compareByRank);
-
-    let rank = RANK_GAP;
-    let changed = 0;
-    for (const item of ordered) {
-      if (item.rank !== rank) {
-        await this.writeAndIndex({ ...item, rank, updated: nowIso() });
-        changed += 1;
-      }
-      rank += RANK_GAP;
-    }
-    if (changed) await this.commit(`Respace ranks in ${projectKey}`);
   }
 
   // ----------------------------------------------------------------- trash
@@ -4705,29 +4658,6 @@ function sortByWorkOrder(a: Item, b: Item): number {
 }
 
 /**
- * Manual order, for `vault_list_items sort: "rank"` and for `moveItem`'s
- * neighbours and renumbering.
- *
- * Closed items go last; within open and within closed it is the board's own
- * comparator, `compareByManualRank`: ranked items in the order they were
- * dragged into, then unranked ones by key. Within one status column the
- * closed-last step does nothing, so a column read through here matches the
- * board's `boardColumns` exactly (TV-59).
- *
- * Unranked items used to fall back to work order (due date, then priority).
- * That made the listing disagree with the board, and made `renumber` freeze a
- * never-ranked project in work order on its first drag, so cards the user had
- * not touched jumped about.
- */
-export function compareByRank(a: Item, b: Item): number {
-  const aDone = DONE_STATUSES.includes(a.status) ? 1 : 0;
-  const bDone = DONE_STATUSES.includes(b.status) ? 1 : 0;
-  if (aDone !== bDone) return aDone - bDone;
-
-  return compareByManualRank(a, b);
-}
-
-/**
  * Manual project order, falling back to alphabetical.
  *
  * Ranked projects lead, in the order they were dragged; unranked ones follow by
@@ -4823,8 +4753,8 @@ export function pushableFields(item: Item): Record<string, unknown> {
  * footer, which is the one part of a link Jira ever sees.
  *
  * The writers that reach `writeAndIndex` directly are deliberately excluded:
- * respacing only rewrites `rank`, and `rekeyItems` is renaming a project, where
- * the local key changing is not a claim about Jira's copy.
+ * `moveItem` gives other items only a `rank`, and `rekeyItems` is renaming a
+ * project, where the local key changing is not a claim about Jira's copy.
  *
  * One-way, still: nothing here moves `drifted` back to `pushed`, because only a
  * real push can say Jira has caught up. `buildPushPlan` compares hashes rather
