@@ -1369,7 +1369,7 @@ walk goes on from there; no match is where the item starts. Only then does it
 read patches, for the page's commits and the item's own paths. A copy is left
 out, not reported: its first entry is `added`, like any other item's.
 
-It costs more git runs, by design: three for an item that was never re-keyed,
+It costs more git runs, by design: four for an item that was never re-keyed,
 and three more for each re-key the page reaches, plus one for every further 100
 item files deleted in the same commit. Any of them failing fails the whole read.
 A short list would claim that the item starts where the reading stopped.
@@ -1390,6 +1390,17 @@ vault's own only when it reads the patches. A later review found a fifth: a
 commit that adds the file is not always where the item starts. A squash merge
 or a cherry-pick adds it on a second branch, so the walk also goes on when the
 next older commit on that path holds the same `id`.
+
+**Two items can have had the same path.** Two branches that each create an item
+can give both the same key, and after a merge the log of that path holds both. So
+the walk starts from the file as it is now, or from the newest commit that removed
+it when the key is not live, and passes over commits whose file holds another
+`id`. Reading every version for that would be slow, and is rarely needed: the raw
+log gives the blob before and after each commit, and while each one starts from
+what the next older one left, it is one line of changes to one file. Only a break
+in that line, a merge or a reused key, has the `id`s read. When commits are then
+left out, the whole log of the path is read, so that a page does not depend on
+how much was asked for. An `id` edited by hand counts as the same item under both.
 
 **What `--follow` showed and this does not**, both accepted on purpose:
 

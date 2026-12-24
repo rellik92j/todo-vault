@@ -3678,7 +3678,7 @@ export class Vault {
    *
    * There is no limit on this but `want`: each path adds at least one commit
    * to the list and costs two git runs, plus one for every ID_BATCH item files
-   * deleted in the commit that moved it.
+   * deleted in the commit that moved it. One more finds the file as it is now.
    *
    * It throws when any git run fails. A short list would say that the item
    * starts where the reading stopped.
@@ -3689,32 +3689,12 @@ export class Vault {
     // Empty rather than HEAD, so that git's error for a repository without
     // commits says so, instead of "bad revision 'HEAD'".
     let since: string[] = [];
+    let tip: string | undefined;
 
     while (file !== undefined) {
       const pathspec: string = file;
       file = undefined;
-      const stdout = await this.readGit([
-        "log",
-        "--no-color",
-        "--no-follow",
-        "--no-renames",
-        "--no-merges",
-        "--full-history",
-        // Not by date, git's default: a clock that was behind on one of two
-        // merged branches would list an edit after the item's creation, where
-        // this stops reading.
-        "--topo-order",
-        "--raw",
-        "-z",
-        "--no-abbrev",
-        `--format=${HISTORY_RAW_FORMAT}`,
-        "-n",
-        String(want - commits.length),
-        ...since,
-        "--",
-        pathspec,
-      ]);
-      const log = parseRawLog(stdout.toString("utf8"));
+      const log = await this.itemLog(pathspec, since, tip, want - commits.length);
 
       for (const [i, change] of log.entries()) {
         const { hash, status, before, path: at } = change;
@@ -3743,10 +3723,114 @@ export class Vault {
         commit.from = source.path;
         file = `:(top,literal)${source.path}`;
         since = [`${hash}^`];
+        tip = source.blob;
         break;
       }
     }
     return commits;
+  }
+
+  /**
+   * The commits that changed the file at one path, newest first, at least
+   * `want` of them if there are that many, without those of another item that
+   * had the same path. Two branches that each create an item can give both the
+   * same key, and after a merge the log of that path holds both.
+   *
+   * `tip` is the file's blob where the log starts. Not given for the first
+   * path, where it is looked up, and stays undefined for a key that is not live.
+   */
+  private async itemLog(
+    pathspec: string,
+    since: string[],
+    tip: string | undefined,
+    want: number,
+  ): Promise<ReturnType<typeof parseRawLog>> {
+    // The whole log is read only when some of its newest commits are left out,
+    // so that a page never depends on how much was asked for.
+    for (const limit of [["-n", String(want)], []]) {
+      const stdout = await this.readGit([
+        "log",
+        "--no-color",
+        "--no-follow",
+        "--no-renames",
+        "--no-merges",
+        "--full-history",
+        // Not by date, git's default: a clock that was behind on one of two
+        // merged branches would list an edit after the item's creation, where
+        // the reading stops.
+        "--topo-order",
+        "--raw",
+        "-z",
+        "--no-abbrev",
+        `--format=${HISTORY_RAW_FORMAT}`,
+        ...limit,
+        ...since,
+        "--",
+        pathspec,
+      ]);
+      const log = parseRawLog(stdout.toString("utf8"));
+      if (log.length === 0) return log;
+      if (since.length === 0 && tip === undefined) {
+        const now = await this.readGit(["ls-tree", "-z", "HEAD", "--", pathspec]);
+        tip = /^\d+ blob ([0-9a-f]+)\t/.exec(now.toString("utf8"))?.[1];
+      }
+
+      // Each commit starts from what the one before it left, back from the file
+      // as it is now: one line of changes to one file, and nothing to tell apart.
+      const newest = log[0]!;
+      const oneLine =
+        (tip === undefined ? newest.status === "D" : newest.after === tip) &&
+        log.every((c, i) => {
+          const older = log[i + 1];
+          return !older || (c.status !== "A" && c.before === older.after);
+        });
+      if (oneLine) return log;
+
+      const whole = limit.length === 0 || log.length < want;
+      const item = tip ?? log.find((c) => c.status === "D")?.before;
+      if (item === undefined && !whole) continue;
+
+      const ids = await this.itemIds([
+        ...(item === undefined ? [] : [item]),
+        ...log.flatMap((c) => [c.before, c.after]).filter((blob) => !/^0+$/.test(blob)),
+      ]);
+      const idOf = (c: RawChange) => ids.get(c.status === "D" ? c.before : c.after);
+      const id = item === undefined ? idOf(newest) : ids.get(item);
+      if (id === undefined) return log; // nothing to tell another item by
+
+      // An id edited by hand is the same item under both, so take the older ids
+      // of its commits too, until there are no more.
+      const own = new Set([id]);
+      for (let size = 0; size !== own.size; ) {
+        size = own.size;
+        for (const c of log) {
+          const was = ids.get(c.before);
+          if (c.status !== "D" && was !== undefined && own.has(ids.get(c.after) ?? "")) own.add(was);
+        }
+      }
+      const mine = log.filter((c) => own.has(idOf(c) ?? id));
+      if (whole || mine.length === log.length) return mine;
+    }
+    return []; // not reached: the second round has the whole log
+  }
+
+  /** The `id` in each of these item files, undefined where none can be read. */
+  private async itemIds(blobs: string[]): Promise<Map<string, string | undefined>> {
+    const decoder = new TextDecoder();
+    const ids = new Map<string, string | undefined>();
+    const all = [...new Set(blobs)];
+    for (let at = 0; at < all.length; at += ID_BATCH) {
+      const batch = all.slice(at, at + ID_BATCH);
+      const files = parseBlobBatch(
+        await this.readGit(["cat-file", "--batch"], { input: `${batch.join("\n")}\n` }),
+      );
+      for (const blob of batch) {
+        const bytes = files.get(blob);
+        if (bytes === undefined) throw new VaultError(`git has no blob ${blob}`);
+        ids.set(blob, itemIdOf(decoder.decode(bytes)));
+      }
+    }
+    return ids;
   }
 
   /**
