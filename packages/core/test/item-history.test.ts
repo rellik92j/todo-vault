@@ -1,0 +1,478 @@
+// TV-112: `git log --follow` followed copies as well as renames, counted every
+// commit in the vault for `--skip`, and lost an item whose re-key rewrote most
+// of its file. One item's history is now found by its `id`, and all of it is
+// checked here against real git repositories.
+
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+
+import type { FileChange, HistoryPage } from "../src/history.js";
+import { Vault } from "../src/vault.js";
+
+const execFileAsync = promisify(execFile);
+
+const git = async (cwd: string, ...args: string[]): Promise<string> =>
+  (await execFileAsync("git", args, { cwd, maxBuffer: 32 * 1024 * 1024 })).stdout;
+
+/** Long enough that two items with it are near-identical to git. */
+const CHECKLIST = Array.from(
+  { length: 7 },
+  (_, i) => `- [ ] step ${i + 1} of the release checklist, done by whoever holds it`,
+).join("\n");
+
+async function repo(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vault-item-history-"));
+  await git(dir, "init", "-q");
+  await git(dir, "config", "user.email", "test@example.com");
+  await git(dir, "config", "user.name", "Test");
+  await git(dir, "config", "core.autocrlf", "false");
+  return dir;
+}
+
+/** A vault with project SA: the repository itself, or a folder inside one. */
+async function gitVault({ nested = false } = {}): Promise<Vault> {
+  const top = await repo();
+  let root = top;
+  if (nested) {
+    await fs.writeFile(path.join(top, "NOTES.md"), "# Unrelated\n");
+    await commitAll(top, "Unrelated notes");
+    root = path.join(top, "notes", "vault");
+  }
+  const vault = await Vault.init(root, { git: true });
+  await vault.createProject({ key: "SA", name: "Sessions" });
+  return vault;
+}
+
+async function commitAll(root: string, message: string): Promise<void> {
+  await git(root, "add", "-A");
+  await git(root, "commit", "-qm", message, "--no-verify");
+}
+
+const itemFile = (vault: Vault, key: string) => path.join(vault.root, "items", `${key}.md`);
+const readItem = (vault: Vault, key: string) => fs.readFile(itemFile(vault, key), "utf8");
+const writeItem = (vault: Vault, key: string, text: string) =>
+  fs.writeFile(itemFile(vault, key), text);
+
+/** One line per file in each entry, so a whole list can be compared at once. */
+function lines(page: HistoryPage): string[] {
+  const line = (f: FileChange) =>
+    [
+      f.kind,
+      f.fromPath ? `${trim(f.fromPath)} > ${trim(f.path)}` : trim(f.path),
+      ...f.fields.map((c) => `${c.field}=${c.after ?? "none"}`),
+      ...(f.bodyChanged ? ["body"] : []),
+    ].join(" ");
+  return page.entries.map((e) => e.files.map(line).join(" & "));
+}
+
+/** `.trash/items/SA-1-<stamp>.md` → `trash/SA-1`, `items/SA-1.md` → `SA-1`. */
+const trim = (p: string) =>
+  p
+    .replace(/^items\//, "")
+    .replace(/^\.trash\/items\//, "trash/")
+    .replace(/(-\d{4}-\d{2}-\d{2}T[\d-]+Z)?\.md$/, "");
+
+/**
+ * The whole list for one item, having checked that paging through it gives the
+ * same list: every hash once, and `hasMore` false on the last page only.
+ */
+async function historyOf(vault: Vault, key: string, limits = [2]): Promise<string[]> {
+  const whole = await vault.history({ key, limit: 100 });
+  assert.equal(whole.hasMore, false);
+  const hashes = whole.entries.map((e) => e.hash);
+  assert.equal(new Set(hashes).size, hashes.length, "no commit is listed twice");
+
+  for (const limit of limits) {
+    const paged: HistoryPage["entries"] = [];
+    for (let offset = 0; offset < Math.max(hashes.length, 1); offset += limit) {
+      const page = await vault.history({ key, offset, limit });
+      paged.push(...page.entries);
+      assert.equal(
+        page.hasMore,
+        offset + limit < hashes.length,
+        `hasMore at offset ${offset}, limit ${limit}, of ${hashes.length}`,
+      );
+    }
+    assert.deepEqual(paged, whole.entries, `pages of ${limit}, joined, are the whole list`);
+  }
+  assert.deepEqual(await vault.history({ key, offset: hashes.length, limit: 5 }), {
+    entries: [],
+    hasMore: false,
+  });
+  return lines(whole);
+}
+
+/** How many git processes `run` starts. */
+async function gitRuns(run: () => Promise<unknown>): Promise<number> {
+  const file = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "vault-git-trace-")), "trace");
+  const saved = process.env.GIT_TRACE;
+  process.env.GIT_TRACE = file;
+  try {
+    await run();
+  } finally {
+    if (saved === undefined) delete process.env.GIT_TRACE;
+    else process.env.GIT_TRACE = saved;
+  }
+  return (await fs.readFile(file, "utf8")).split("built-in: git ").length - 1;
+}
+
+// ------------------------------------------------------------------- paging
+
+test("an item's pages list each change once when other items' commits lie between", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "one" });
+  await vault.createItem({ project: "SA", summary: "two", description: CHECKLIST });
+  for (let i = 1; i <= 5; i++) {
+    await vault.updateItem("SA-1", { summary: `one v${i}` });
+    await vault.updateItem("SA-2", { summary: `two v${i}a` });
+    await vault.updateItem("SA-2", { summary: `two v${i}b` });
+  }
+
+  assert.deepEqual(await historyOf(vault, "SA-1", [1, 2, 3]), [
+    "modified SA-1 summary=one v5",
+    "modified SA-1 summary=one v4",
+    "modified SA-1 summary=one v3",
+    "modified SA-1 summary=one v2",
+    "modified SA-1 summary=one v1",
+    "added SA-1",
+  ]);
+});
+
+// ------------------------------------------------------ only its own changes
+
+test("an item created with nearly the same text lists only its own changes", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Release", description: CHECKLIST });
+  await vault.updateItem("SA-1", { priority: "high" });
+  await vault.createItem({ project: "SA", summary: "Release", description: CHECKLIST });
+  await vault.updateItem("SA-2", { priority: "high" });
+
+  assert.deepEqual(await historyOf(vault, "SA-2"), [
+    "modified SA-2 priority=high",
+    "added SA-2",
+  ]);
+});
+
+test("a byte-identical copy starts at the copy, before and after its key is edited", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Original", description: CHECKLIST });
+  await vault.updateItem("SA-1", { priority: "high" });
+  const text = await readItem(vault, "SA-1");
+  await writeItem(vault, "SA-9", text);
+  await commitAll(vault.root, "Copy");
+  assert.deepEqual(await historyOf(vault, "SA-9"), ["added SA-9"]);
+
+  await writeItem(vault, "SA-9", text.replace("key: SA-1", "key: SA-9"));
+  await commitAll(vault.root, "Edit the key");
+  assert.deepEqual(await historyOf(vault, "SA-9"), ["modified SA-9 key=SA-9", "added SA-9"]);
+  assert.equal((await historyOf(vault, "SA-1")).length, 2, "the original keeps its own");
+});
+
+test("an item created in the commit that removed a similar one starts there", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Release", description: CHECKLIST });
+  await vault.updateItem("SA-1", { priority: "high" });
+  const text = await readItem(vault, "SA-1");
+  await fs.rm(itemFile(vault, "SA-1"));
+  await writeItem(
+    vault,
+    "SA-2",
+    text.replace("key: SA-1", "key: SA-2").replace(/^id: .*$/m, "id: another-id"),
+  );
+  await commitAll(vault.root, "One out, one in");
+
+  assert.deepEqual(await historyOf(vault, "SA-2"), ["added SA-2"]);
+  assert.deepEqual((await historyOf(vault, "SA-1"))[0], "deleted SA-1");
+});
+
+test("an item with a key another one had before does not list that one's changes", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Old", description: CHECKLIST });
+  await vault.updateItem("SA-1", { priority: "high" });
+  await vault.renameProject("SA", "NEW");
+  await vault.createProject({ key: "SA", name: "Again" });
+  // Whichever number it is given: TV-118 may stop SA-1 from being issued again.
+  const { id } = await vault.createItem({ project: "NEW", summary: "New", description: CHECKLIST });
+  await writeItem(
+    vault,
+    "SA-1",
+    (await readItem(vault, "NEW-1"))
+      .replace("key: NEW-1", "key: SA-1")
+      .replace("project: NEW", "project: SA")
+      .replace(/^id: .*$/m, `id: ${id}-other`),
+  );
+  await commitAll(vault.root, "Another SA-1");
+  assert.deepEqual(await historyOf(vault, "SA-1"), ["added SA-1"]);
+
+  // One commit that changes both: each lists its own file only.
+  for (const key of ["SA-1", "NEW-1"]) {
+    await writeItem(
+      vault,
+      key,
+      (await readItem(vault, key)).replace("priority: high", "priority: low"),
+    );
+  }
+  await commitAll(vault.root, "Both");
+  assert.deepEqual(await historyOf(vault, "SA-1"), ["modified SA-1 priority=low", "added SA-1"]);
+  assert.deepEqual(await historyOf(vault, "NEW-1"), [
+    "modified NEW-1 priority=low",
+    "renamed SA-1 > NEW-1 key=NEW-1 project=NEW",
+    "modified SA-1 priority=high",
+    "added SA-1",
+  ]);
+});
+
+test("an item is not paired with another one that leaves its old key in the same commit", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Ours" });
+  await vault.renameProject("SA", "OPS");
+  const ours = await readItem(vault, "OPS-1");
+
+  // Another item now has SA-1. Then both files go in one commit, and what ours
+  // becomes reads much more like the other one than like what it was.
+  const other = ours
+    .replace("key: OPS-1", "key: SA-1")
+    .replace(/^id: .*$/m, "id: other-id")
+    .concat(CHECKLIST, "\n");
+  await writeItem(vault, "SA-1", other);
+  await commitAll(vault.root, "Another SA-1");
+  await fs.rm(itemFile(vault, "SA-1"));
+  await fs.rm(itemFile(vault, "OPS-1"));
+  await writeItem(vault, "NEW-1", ours.replace("key: OPS-1", "key: NEW-1").concat(CHECKLIST, "\n"));
+  await commitAll(vault.root, "One moves, one goes");
+
+  assert.deepEqual(await historyOf(vault, "NEW-1"), [
+    "renamed OPS-1 > NEW-1 key=NEW-1 body",
+    "renamed SA-1 > OPS-1 key=OPS-1 project=OPS",
+    "added SA-1",
+  ]);
+});
+
+// ------------------------------------------------------- older changes kept
+
+for (const nested of [false, true]) {
+  const where = nested ? "a folder in a larger repository" : "its own repository";
+
+  test(`an item keeps its history through re-keys, trash and restore, in ${where}`, async () => {
+    const vault = await gitVault({ nested });
+    await vault.createProject({ key: "OPS", name: "Ops" });
+    // Four near-identical items re-keyed together: similarity cannot tell them
+    // apart, and the id can.
+    for (let i = 0; i < 4; i++) {
+      await vault.createItem({ project: "SA", summary: "Release", description: CHECKLIST });
+    }
+    await vault.updateItem("SA-3", { priority: "high" });
+    await vault.updateItem("SA-1", { priority: "low" });
+    await vault.renameProject("SA", "NEW");
+    await vault.updateItem("NEW-3", { description: `${CHECKLIST}\nAnd one more.` });
+    await vault.moveItemsToProject("NEW-3", "OPS");
+    const [{ trashedTo }] = await vault.deleteItem("OPS-1");
+    await vault.restoreItem(path.posix.basename(trashedTo));
+    await vault.updateItem("OPS-1", { summary: "Release it" });
+
+    assert.deepEqual(await historyOf(vault, "OPS-1"), [
+      "modified OPS-1 summary=Release it",
+      "restored trash/OPS-1 > OPS-1",
+      "trashed OPS-1 > trash/OPS-1",
+      "renamed NEW-3 > OPS-1 key=OPS-1 project=OPS",
+      "modified NEW-3 body",
+      "renamed SA-3 > NEW-3 key=NEW-3 project=NEW",
+      "modified SA-3 priority=high",
+      "added SA-3",
+    ]);
+  });
+
+  test(`an item in the trash reads trashed, and then its older changes, in ${where}`, async () => {
+    const vault = await gitVault({ nested });
+    await vault.createItem({ project: "SA", summary: "Going", description: CHECKLIST });
+    await vault.createItem({ project: "SA", summary: "Going", description: CHECKLIST });
+    await vault.updateItem("SA-1", { priority: "high" });
+    const [{ trashedTo }] = await vault.deleteItem("SA-1");
+
+    const expected = ["trashed SA-1 > trash/SA-1", "modified SA-1 priority=high", "added SA-1"];
+    assert.deepEqual(await historyOf(vault, "SA-1"), expected);
+    const first = await vault.history({ key: "SA-1" });
+    assert.equal(first.entries[0]!.files[0]!.path, trashedTo);
+    const one = await vault.history({ key: "SA-1", limit: 1 });
+    assert.deepEqual(lines(one), expected.slice(0, 1));
+    assert.equal(one.hasMore, true);
+
+    // Its file purged from the trash later: that commit is not at this path.
+    await fs.rm(path.join(vault.root, trashedTo));
+    await commitAll(vault.root, "Empty the trash");
+    assert.deepEqual(await historyOf(vault, "SA-1"), expected);
+  });
+}
+
+test("a key an item no longer has says where the item went", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Moves on" });
+  await vault.renameProject("SA", "NEW");
+  await vault.updateItem("NEW-1", { priority: "high" });
+  assert.deepEqual(await historyOf(vault, "SA-1"), [
+    "renamed SA-1 > NEW-1 key=NEW-1 project=NEW",
+    "added SA-1",
+  ]);
+});
+
+test("a re-key that rewrites more than half the file keeps the older changes", async () => {
+  const vault = await gitVault();
+  const blockers: string[] = [];
+  for (let i = 0; i < 12; i++) {
+    blockers.push((await vault.createItem({ project: "SA", summary: "Before" })).key);
+  }
+  await vault.createItem({ project: "SA", summary: "After", dependsOn: blockers });
+  await vault.updateItem("SA-13", { priority: "high" });
+  await vault.renameProject("SA", "VERYLONG");
+  // The premise: git's own rename detection does not see this one.
+  const status = await git(vault.root, "show", "-M50%", "--name-status", "--format=", "HEAD");
+  assert.match(status, /^A\titems\/VERYLONG-13\.md$/m);
+
+  const history = await historyOf(vault, "VERYLONG-13");
+  assert.match(history[0]!, /^renamed SA-13 > VERYLONG-13 key=VERYLONG-13 /);
+  assert.deepEqual(history.slice(1), ["modified SA-13 priority=high", "added SA-13"]);
+});
+
+test("a file removed and put back by hand is one item, unless its id is another", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Here" });
+  await vault.updateItem("SA-1", { priority: "high" });
+  const text = await readItem(vault, "SA-1");
+  await fs.rm(itemFile(vault, "SA-1"));
+  await commitAll(vault.root, "Gone");
+  await writeItem(vault, "SA-1", text);
+  await commitAll(vault.root, "Back");
+  const before = [
+    "added SA-1",
+    "deleted SA-1",
+    "modified SA-1 priority=high",
+    "added SA-1",
+  ];
+  assert.deepEqual(await historyOf(vault, "SA-1"), before);
+
+  await fs.rm(itemFile(vault, "SA-1"));
+  await commitAll(vault.root, "Gone again");
+  await writeItem(vault, "SA-1", text.replace(/^id: .*$/m, "id: someone-else"));
+  await commitAll(vault.root, "Someone else");
+  assert.deepEqual(await historyOf(vault, "SA-1"), ["added SA-1"]);
+});
+
+test("an id edited by hand is listed as a change, not read as another item", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Same file" });
+  await writeItem(
+    vault,
+    "SA-1",
+    (await readItem(vault, "SA-1")).replace(/^id: .*$/m, "id: edited"),
+  );
+  await commitAll(vault.root, "Edit the id");
+  assert.deepEqual(await historyOf(vault, "SA-1"), ["modified SA-1 id=edited", "added SA-1"]);
+});
+
+test("a change of file mode still names its item", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Executable" });
+  await git(vault.root, "update-index", "--chmod=+x", "items/SA-1.md");
+  await git(vault.root, "commit", "-qm", "Mode");
+  assert.deepEqual(await historyOf(vault, "SA-1"), ["modified SA-1", "added SA-1"]);
+});
+
+test("changes made on two branches are both listed after they are merged", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Shared", description: CHECKLIST });
+  const main = (await git(vault.root, "branch", "--show-current")).trim();
+  await git(vault.root, "switch", "-qc", "side");
+  await vault.updateItem("SA-1", { description: CHECKLIST.replace("step 7", "step seven") });
+  await git(vault.root, "switch", "-q", main);
+  // Only the summary line, so that the merge has nothing to ask about.
+  await writeItem(
+    vault,
+    "SA-1",
+    (await readItem(vault, "SA-1")).replace("summary: Shared", "summary: Renamed"),
+  );
+  await commitAll(vault.root, "Main edit");
+  await git(vault.root, "merge", "-q", "side", "-m", "Merge");
+
+  const history = await historyOf(vault, "SA-1");
+  assert.deepEqual([...history].sort(), [
+    "added SA-1",
+    "modified SA-1 body",
+    "modified SA-1 summary=Renamed",
+  ]);
+  assert.equal(history.at(-1), "added SA-1");
+});
+
+test("an item in the repository's first commit starts there, whatever log.* says", async () => {
+  const root = await repo();
+  const vault = await Vault.init(root, { git: false });
+  await vault.createProject({ key: "SA", name: "Sessions" });
+  await vault.createItem({ project: "SA", summary: "From the start" });
+  await commitAll(root, "Everything");
+  await git(root, "config", "log.showRoot", "false");
+  await git(root, "config", "log.follow", "true");
+  assert.deepEqual(await historyOf(vault, "SA-1"), ["added SA-1"]);
+});
+
+// -------------------------------------------------------- failures and cost
+
+test("a git run that fails partway does not give a shorter list", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Whole", description: CHECKLIST });
+  await vault.renameProject("SA", "NEW");
+  await vault.updateItem("NEW-1", { priority: "high" });
+  const whole = await vault.history({ key: "NEW-1" });
+  assert.equal(whole.entries.length, 3);
+
+  // Only the file as it was before the rename is lost, so the first git runs
+  // still succeed. Read as "no match", it would make the rename a creation, and
+  // nothing after it would need the lost file.
+  const blob = (await git(vault.root, "rev-parse", "HEAD~2:items/SA-1.md")).trim();
+  const object = path.join(vault.root, ".git", "objects", blob.slice(0, 2), blob.slice(2));
+  await fs.chmod(object, 0o666);
+  await fs.rm(object);
+  assert.deepEqual(await vault.history({ key: "NEW-1", limit: 2 }), {
+    entries: [],
+    hasMore: false,
+  });
+});
+
+test("the git runs behind a page grow with its re-keys, not with the vault", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "Well travelled" });
+  assert.equal(await gitRuns(() => vault.history({ key: "SA-1" })), 3);
+
+  const keys = ["SA", "AB", "CD", "EF", "GH", "IJ"];
+  for (const [i, to] of keys.slice(1).entries()) await vault.renameProject(keys[i]!, to);
+  assert.equal((await vault.history({ key: "IJ-1" })).entries.length, 6);
+  // Three for each re-key, two for the start of the item, one for the patches.
+  assert.equal(await gitRuns(() => vault.history({ key: "IJ-1" })), 5 * 3 + 2 + 1);
+  assert.equal(
+    await gitRuns(() => vault.history({ key: "IJ-1", limit: 1 })),
+    3 + 1 + 1,
+    "one re-key, one look for an older change, and the patch",
+  );
+});
+
+test("an item is found among more files than one git run reads", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "One of many" });
+  const text = await readItem(vault, "SA-1");
+  const as = (key: string, id: number) =>
+    text.replace("key: SA-1", `key: ${key}`).replace(/^id: .*$/m, `id: item-${id}`);
+  for (let i = 1; i <= 250; i++) await writeItem(vault, `SA-${i}`, as(`SA-${i}`, i));
+  await commitAll(vault.root, "Many");
+  // Renumbered in reverse, so the number in the key points at the wrong file.
+  for (let i = 1; i <= 250; i++) await fs.rm(itemFile(vault, `SA-${i}`));
+  for (let i = 1; i <= 250; i++) await writeItem(vault, `NEW-${251 - i}`, as(`NEW-${251 - i}`, i));
+  await commitAll(vault.root, "Renumber");
+
+  assert.deepEqual(lines(await vault.history({ key: "NEW-1" })), [
+    "renamed SA-250 > NEW-1 key=NEW-1",
+    "added SA-250",
+  ]);
+});

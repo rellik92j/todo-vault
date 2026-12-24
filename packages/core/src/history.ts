@@ -92,6 +92,19 @@ export interface HistoryPage {
  */
 export const HISTORY_LOG_FORMAT = "%x00%H%x00%an%x00%cI%x00%s";
 
+/** The `--format` that goes with `--raw`, for `parseRawLog` to read. */
+export const HISTORY_RAW_FORMAT = "%x00%H";
+
+/** One file in one commit, as `git log --raw --no-abbrev --no-renames` lists it. */
+export interface RawChange {
+  /** A, M, D or T. Never a rename or a copy: `--no-renames` is always passed. */
+  status: string;
+  /** The file's blob on each side. All zeros where it does not exist. */
+  before: string;
+  after: string;
+  path: string;
+}
+
 /**
  * Fields never shown. `updated` changes on every single write and is already
  * implied by the commit timestamp; `sync.contentHash` is a 16-hex-character
@@ -134,6 +147,85 @@ export function keyFromPath(p: string): { subject: FileChange["subject"]; key?: 
 
 function isTrashPath(p: string): boolean {
   return p.startsWith(".trash/");
+}
+
+// ------------------------------------------------- finding an item's commits
+
+/** The `:100644 100644 <blob> <blob> M\t<path>` lines of a `--raw` listing. */
+export function parseRawChanges(stdout: string): RawChange[] {
+  return [...stdout.matchAll(/^:\d+ \d+ ([0-9a-f]+) ([0-9a-f]+) ([A-Z])\d*\t(.+)$/gm)].map(
+    ([, before, after, status, path]) => ({
+      status: status!,
+      before: before!,
+      after: after!,
+      path: path!,
+    }),
+  );
+}
+
+/** Split `git log --raw --format=HISTORY_RAW_FORMAT` into commits. */
+export function parseRawLog(stdout: string): Array<{ hash: string; changes: RawChange[] }> {
+  return stdout
+    .split("\0")
+    .slice(1)
+    .map((record) => {
+      const cut = record.indexOf("\n");
+      return cut === -1
+        ? { hash: record.trim(), changes: [] }
+        : { hash: record.slice(0, cut), changes: parseRawChanges(record.slice(cut + 1)) };
+    });
+}
+
+/**
+ * Read `git cat-file --batch` output into blob → text. A blob git could not
+ * find is left out, so the caller can tell "missing" from "empty".
+ *
+ * Bytes rather than a string, because the sizes git gives are in bytes and one
+ * file that is not valid UTF-8 would put every later one out of step.
+ */
+export function parseBlobBatch(bytes: Uint8Array): Map<string, string> {
+  const decoder = new TextDecoder();
+  const out = new Map<string, string>();
+  let at = 0;
+  while (at < bytes.length) {
+    const eol = bytes.indexOf(10, at);
+    if (eol === -1) break;
+    const [hash, , size] = decoder.decode(bytes.subarray(at, eol)).split(" ");
+    if (size === undefined) {
+      at = eol + 1; // "<hash> missing"
+      continue;
+    }
+    const end = eol + 1 + Number(size);
+    out.set(hash!, decoder.decode(bytes.subarray(eol + 1, end)));
+    at = end + 1;
+  }
+  return out;
+}
+
+/** The `id` in an item file, or undefined when it has none that can be read. */
+export function itemIdOf(text: string): string | undefined {
+  try {
+    const { id } = parseFrontmatter(text).data;
+    return typeof id === "string" || typeof id === "number" ? String(id) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Put the files most likely to be the other end of a move first: the same key
+ * (trash and restore), then the same number (a project rename keeps it). Only
+ * an order for reading them in. What decides is the `id` inside.
+ */
+export function likeliestFirst(path: string, changes: RawChange[]): RawChange[] {
+  const key = keyFromPath(path).key ?? "";
+  const number = key.slice(key.lastIndexOf("-"));
+  const rank = (change: RawChange): number => {
+    const other = keyFromPath(change.path).key ?? "";
+    if (other === key) return 0;
+    return other.slice(other.lastIndexOf("-")) === number ? 1 : 2;
+  };
+  return [...changes].sort((a, b) => rank(a) - rank(b));
 }
 
 // ------------------------------------------------------------ field values
@@ -390,6 +482,18 @@ function stripPrefix(p: string): string {
   return p.replace(/^[ab]\//, "");
 }
 
+/**
+ * The path in `diff --git a/<path> b/<path>`, when both sides name the same
+ * file. The one place git gives the path of a change with no content to show,
+ * such as a change of file mode or an empty new file.
+ */
+function headerPath(line: string): string | undefined {
+  const names = line.slice("diff --git ".length);
+  const half = (names.length - 1) / 2;
+  const before = stripPrefix(names.slice(0, half));
+  return before === stripPrefix(names.slice(half + 1)) ? before : undefined;
+}
+
 function parseFileBlock(block: string): FileChange {
   const lines = block.split("\n");
 
@@ -397,6 +501,8 @@ function parseFileBlock(block: string): FileChange {
   let isDeleted = false;
   let renameFrom: string | undefined;
   let renameTo: string | undefined;
+  let copyFrom: string | undefined;
+  let copyTo: string | undefined;
   let minusPath: string | undefined;
   let plusPath: string | undefined;
   let binary = false;
@@ -412,6 +518,8 @@ function parseFileBlock(block: string): FileChange {
     else if (line.startsWith("deleted file mode")) isDeleted = true;
     else if (line.startsWith("rename from ")) renameFrom = line.slice("rename from ".length);
     else if (line.startsWith("rename to ")) renameTo = line.slice("rename to ".length);
+    else if (line.startsWith("copy from ")) copyFrom = line.slice("copy from ".length);
+    else if (line.startsWith("copy to ")) copyTo = line.slice("copy to ".length);
     else if (line.startsWith("--- ")) minusPath = stripPrefix(line.slice(4));
     else if (line.startsWith("+++ ")) plusPath = stripPrefix(line.slice(4));
     else if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) {
@@ -420,12 +528,14 @@ function parseFileBlock(block: string): FileChange {
   }
 
   const isRename = renameFrom !== undefined && renameTo !== undefined;
-  const fromPath = isRename ? renameFrom! : minusPath;
-  const toPath = isRename ? renameTo! : plusPath;
-  const path = toPath || fromPath || "";
+  const isCopy = copyFrom !== undefined && copyTo !== undefined;
+  const fromPath = isRename ? renameFrom! : isCopy ? copyFrom! : minusPath;
+  const toPath = isRename ? renameTo! : isCopy ? copyTo! : plusPath;
+  const path = toPath || fromPath || headerPath(lines[0]!) || "";
 
   let kind: FileChangeKind = "modified";
-  if (isNew) kind = "added";
+  // A copy is a new file, and `fromPath` says what it was copied from.
+  if (isNew || isCopy) kind = "added";
   else if (isDeleted) kind = "deleted";
   else if (isRename) {
     const from = renameFrom!;
@@ -439,7 +549,7 @@ function parseFileBlock(block: string): FileChange {
   const base: FileChange = {
     kind,
     path,
-    ...(isRename || (fromPath && toPath && fromPath !== toPath) ? { fromPath } : {}),
+    ...(isRename || isCopy || (fromPath && toPath && fromPath !== toPath) ? { fromPath } : {}),
     subject,
     ...(pathKey ? { key: pathKey } : {}),
     fields: [],

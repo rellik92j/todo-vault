@@ -1350,8 +1350,32 @@ safety, and nothing is lost because attaching a file also rewrites the item's
 render as `trashed`/`restored` rather than as a raw path into `.trash`. And a
 project rename scores only 57–75% similarity, because the key is rewritten
 inside the file as well as in the filename — so rename detection stays at git's
-default 50%. Tightening to 90% would have broken exactly the case `--follow`
-most needs to survive.
+default 50%, and tightening it to 90% would have lost those. One item's history
+no longer depends on similarity at all; see the next paragraph.
+
+**One item is followed by its `id`, not by `git log --follow`** (TV-112). The
+first version used `--follow`, and it was wrong in three ways. It follows copies
+as well as renames, so an item created with nearly the same text as another one
+listed that item's changes too. It counts every commit in the vault for
+`--skip`, not only the item's, so pages repeated changes, or lost the older ones
+when a rename was in the skipped part. And it needs 50% similarity, while an item
+with a dozen `dependsOn` keys scores 45% after a project rename, because every
+key in it is rewritten. No threshold fixes both ends of that: a lower one follows
+more copies. The `id` has neither problem, since a re-key keeps it and a new item
+gets its own. So core lists the commits on the item's path without patches. Where
+that path was added, it compares the `id` with those of the item files deleted in
+the same commit. A match is a re-key, a move, the trash or a restore, and the
+walk goes on from there; no match is where the item starts. Only then does it
+read patches, for the page's commits and the item's own paths. A copy is left
+out, not reported: its first entry is `added`, like any other item's.
+
+It costs more git runs, by design: three for an item that was never re-keyed,
+and three more for each re-key the page reaches, plus one for every further 100
+item files deleted in the same commit. Any of them failing fails the whole read.
+A short list would claim that the item starts where the reading stopped. Two
+limits remain. A re-key split over two commits by hand (new file first, old one
+deleted later) looks like a copy, and an item with no readable `id` is not
+followed past a re-key.
 
 **A pathspec is always passed, never omitted.** `gitStatus()` already models
 `repoRoot !== root` because a vault can live inside a larger notes repo; with no

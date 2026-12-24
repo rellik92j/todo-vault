@@ -212,7 +212,7 @@ still running in the folder makes removing it fail with `EPERM`. In order:
    does.
 3. It waits for the work already started: every queued write, reload,
    snapshot, `prime` and scratch read, with their `git` calls, and the work
-   that runs outside the queue: `getHistory`'s `git log`, and an `open` or
+   that runs outside the queue: `getHistory`'s `git` calls, and an `open` or
    `init` part-way through.
 4. It drops the vault, so `isOpen` is `false` and `root` is `undefined`.
 

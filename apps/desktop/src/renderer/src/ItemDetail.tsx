@@ -903,9 +903,8 @@ export function ItemDetail({
             <>
               <HistoryList entries={history} liveKeys={inWindow} showDays={false} />
               {/*
-                --follow is a heuristic: a project rename rewrites the key inside
-                the file as well as the filename, which scores as low as 57%
-                similarity, so git can lose the thread exactly where it matters.
+                Core follows the item by its id through key changes, and an
+                entry keeps the key the item had when it was made.
               */}
               <div className="field-note">
                 History from before a key change may be listed under the old key.
