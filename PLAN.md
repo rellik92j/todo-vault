@@ -1407,10 +1407,22 @@ can. A commit that changed the `id` ties the two together, whichever of them the
 item has now, so an edit on a branch whose file the merge did not keep counts too.
 An `id` edited in a merge commit cannot be seen that way, because merges are not
 in the log. It shows as a history without a commit that added the file, and then
-nothing is left out. In both cases another item's changes can be listed, as
-`--follow` did: when one commit made by hand put another item in the file, also on
-a side branch, or when an item whose `id` was edited in a merge has a key that
-another one had. Other mixes of a hand-edited `id` and a merge are not chased.
+nothing is left out. Other mixes of a hand-edited `id` and a merge are not chased.
+
+**Another item's changes can still be listed**, as `--follow` did, in two cases:
+
+- One commit made by hand put another item in the file, also on a side branch.
+- A merge edited the item's `id`, or put the item at a key or folder path that
+  another item also had. The second needs no edited `id`. For example, both
+  branches create an item that gets the same key, one branch also moves the
+  vault's folder, and the merge keeps the other branch's item. Or a merge keeps
+  both of two items under one key, and gives one a key that a trashed or re-keyed
+  item had. The list then holds that other item's changes, and not the item's own
+  from before the merge.
+
+Nothing core writes does either on its own. Telling the two merges apart was tried
+in review, and left such an item with an empty history until its next edit. Too
+much was judged better than nothing.
 
 **What `--follow` showed and this does not**, both accepted on purpose:
 

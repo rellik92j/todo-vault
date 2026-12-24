@@ -305,12 +305,13 @@ export interface HistoryQuery {
    * One item's own changes, back to its creation. It is followed by its `id`
    * through key changes, the trash and restores, and a move of the vault's
    * folder inside its repository. An item it was copied from is not listed, nor
-   * one that had this key before, unless a single commit, on any merged branch,
-   * replaced the one's file with the other's: that reads as an `id` edited by
-   * hand. Left out are changes made on a parallel branch while
-   * the other one re-keyed, trashed and restored, or moved the item (its
-   * vault's folder included), once the two are merged. Mutually exclusive with
-   * project.
+   * one that had this key before, with two exceptions. A single commit, on any
+   * merged branch, replaced the one's file with the other's: that reads as an
+   * `id` edited by hand. Or a merge itself edited this item's `id`, or put the
+   * item at a key or folder path that the other one also had. Left out are
+   * changes made on a parallel branch while the other one re-keyed, trashed and
+   * restored, or moved the item (its vault's folder included), once the two are
+   * merged. Mutually exclusive with project.
    */
   key?: string;
   /** One project's items and its project file. */
@@ -3905,8 +3906,9 @@ export class Vault {
         continue;
       }
       // An item starts where its file is added. When none of these commits does
-      // that, the id was edited in a merge, which is not in the log, and says
-      // nothing about the commits before it. So leave none of them out.
+      // that, a merge did it, and merges are not in the log: it edited the id,
+      // or put the item at a path another one also had. The two look the same
+      // here, so leave no commit out. For the second, those are the other item's.
       return mine.some((c) => c.status === "A")
         ? mine
         : log.map((c) => ({ ...c, own: idOf(c) !== undefined }));
