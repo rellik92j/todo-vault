@@ -6152,3 +6152,22 @@ taking the item out and putting it back in, after every single write.
 `ranking-writes.test.ts`: which files change and that the rest are the same bytes,
 `updated`, commits, a write that fails partway, and the Jira plan.
 `concurrent-writes.test.ts`: another process's items.
+
+## A write never replaces an unread file ✅ built
+
+TV-127. A write re-reads its item under the lock, and used to pass over a file it
+could not open or parse. It went on from the older copy in memory, replaced the
+file with that and reported success. A hand edit saved with broken YAML after the
+last load was lost this way, in v0.13.1 as well. v0.14.0 added a second way in:
+it keeps the loaded items when `items/` cannot be listed.
+
+**Refuse the write, not the read.** The older copy is fine for what a write only
+looks at, such as a neighbour's rank, so it stays in the index and the files that
+failed are noted beside it. `itemToWrite` refuses by that note, and
+`writeAndIndex` checks it again for a caller that forgot. Refusing for every
+unread file among the keys would have been simpler, but `moveItem` passes the
+whole project, so one broken file would have stopped all ordering in it.
+
+**One that never loaded** is still refused as a target, neighbour or parent. Its
+name is all there is to say it is an item. The error names the file rather than
+calling the key unknown.

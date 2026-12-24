@@ -242,7 +242,7 @@ test("an item with a description key in its frontmatter is rejected, and its fil
   assert.throws(() => vault.getItem(item.key), /No item with key ACME-1/);
   assert.deepEqual(vault.listItems({ project: "ACME" }).items, []);
 
-  await assert.rejects(vault.updateItem(item.key, { summary: "Overwrite" }), /No item with key/);
+  await assert.rejects(vault.updateItem(item.key, { summary: "Overwrite" }), /ACME-1 was not changed, .*items\/ACME-1\.md: description/);
   assert.equal(await fs.readFile(file, "utf8"), before, "the file is byte for byte as it was");
 
   // A fresh open, as an MCP server starting up, rejects it the same way.

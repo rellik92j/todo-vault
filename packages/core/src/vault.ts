@@ -66,6 +66,7 @@ import {
   randomUUID,
   RANK_GAP,
   rankBetween,
+  retryTransient,
   startOfMonth,
   startOfWeek,
   todayIso,
@@ -174,6 +175,18 @@ interface UnreadItem {
   readableNow: boolean;
   /** What it gives for these fields, in upper case, as far as its text shows. */
   says: { key: string[]; project: string[]; parent: string[] };
+}
+
+/** Why an item's own file, which is there, gave no item with its key (TV-127). */
+class UnreadFile {
+  /** `line` is `items/<key>.md: <reason>`. */
+  constructor(readonly line: string) {}
+}
+
+/** What a write knows about the files it re-read under the lock. */
+interface WriteScope {
+  /** By key, the ones whose file is there but could not be read as that item. No write may replace them. */
+  unread: Map<string, UnreadFile>;
 }
 
 interface Counters {
@@ -408,8 +421,8 @@ export class Vault {
   private keptItems: ReadonlyMap<string, Kept<ParsedFile<Item>>> = new Map();
   private keptProjects: ReadonlyMap<string, Kept<ParsedFile<Project>>> = new Map();
   private lastCommitError?: string;
-  /** Set inside freshWrite, so a nested write knows the lock is already held. */
-  private readonly writing = new AsyncLocalStorage<true>();
+  /** Set inside freshWrite, so a nested write knows the lock is already held, and what could not be read under it. */
+  private readonly writing = new AsyncLocalStorage<WriteScope>();
   /**
    * Bumped when an outermost freshWrite starts and again when it ends, so a
    * load() whose read overlapped any part of a write in this process sees it
@@ -781,6 +794,12 @@ export class Vault {
    * whose writes read their note from disk already and need only to not
    * interleave with each other.
    *
+   * An item whose own file is there but cannot be read, or declares another
+   * key, keeps the copy the index had, and is noted in the WriteScope (TV-127).
+   * That copy may be older than the file, so it is good enough to read (a
+   * neighbour's rank, a link's target) and never to write: `itemToWrite`
+   * refuses, and `writeAndIndex` does if a caller forgot to ask.
+   *
    * Re-entrant within one call chain (transition calls updateItem, addComment
    * calls addComments), so an inner write runs inside the outer one's lock
    * rather than waiting on it forever. Two unrelated calls in one process are
@@ -791,7 +810,8 @@ export class Vault {
     fn: () => Promise<T>,
   ): Promise<T> {
     if (this.writing.getStore()) return fn();
-    return this.writing.run(true, async () => {
+    const scope: WriteScope = { unread: new Map() };
+    return this.writing.run(scope, async () => {
       this.writeStarted();
       let release: () => Promise<void>;
       try {
@@ -810,6 +830,12 @@ export class Vault {
               throw new VaultError(`Nothing was changed: the ${folder} folder could not be listed (${reason}).`);
             }
           }
+          for (const { name, error } of read.itemFiles.unread) {
+            const own = fileKey(name);
+            // On a case-sensitive file system `acme-2.md` can sit beside ACME-2.md, and is not its file.
+            if (read.itemFiles.declaring.get(own)?.includes(`${own}.md`)) continue;
+            scope.unread.set(own, new UnreadFile(`items/${name}: ${readFailure(error)}`));
+          }
           // Swapped and then fn started with no await between, as below.
           if (keys === "all") this.swapIndex(read);
           else this.projects = read.projects;
@@ -819,7 +845,8 @@ export class Vault {
         // Applied and then fn started with no await between, so a load()
         // finishing elsewhere in this process cannot swap an older index in.
         for (const [key, item] of fresh) {
-          if (item) this.items.set(key, item);
+          if (item instanceof UnreadFile) scope.unread.set(key, item);
+          else if (item) this.items.set(key, item);
           else this.items.delete(key);
         }
         return await fn();
@@ -891,30 +918,51 @@ export class Vault {
 
   /**
    * The current file of each key, or `null` for one that is no longer on disk
-   * (deleted or re-keyed by another process). A file that will not parse is
-   * left out, so the index keeps whatever it had, as `load()` would have.
+   * (deleted or re-keyed by another process), or an `UnreadFile` for one that
+   * is there and cannot be opened, will not parse, or declares another key. A
+   * file that another program holds open for a moment is tried again first.
    */
-  private async readItemFiles(keys: readonly string[]): Promise<Map<string, Item | null>> {
-    const fresh = new Map<string, Item | null>();
+  private async readItemFiles(keys: readonly string[]): Promise<Map<string, Item | UnreadFile | null>> {
+    const fresh = new Map<string, Item | UnreadFile | null>();
     await Promise.all(
       [...new Set(keys)].filter((key) => ITEM_KEY_RE.test(key)).map(async (key) => {
-        let raw: string;
         try {
-          raw = await fs.readFile(this.itemPath(key), "utf8");
+          const { value } = parseItemFile(await retryTransient(() => fs.readFile(this.itemPath(key), "utf8")));
+          fresh.set(
+            key,
+            value.key === key ? value : new UnreadFile(`items/${key}.md: it declares key: ${value.key}`),
+          );
         } catch (err) {
-          if (hasErrorCode(err, "ENOENT")) fresh.set(key, null);
-          return;
-        }
-        try {
-          const { data, body } = parseFrontmatter(raw);
-          const parsed = ItemFrontmatterSchema.parse(data);
-          if (parsed.key === key) fresh.set(key, { ...parsed, description: body });
-        } catch {
-          // As in load(): reported there, not here.
+          fresh.set(key, hasErrorCode(err, "ENOENT") ? null : new UnreadFile(`items/${key}.md: ${readFailure(err)}`));
         }
       }),
     );
     return fresh;
+  }
+
+  /**
+   * `getItem` for an item this write is about to replace. Refuses when its file
+   * could not be read under the lock, since the index then has an older copy,
+   * or none, and writing it would lose what is in the file (TV-127).
+   */
+  private itemToWrite(key: string): Item {
+    const unread = this.writing.getStore()?.unread.get(key);
+    if (unread) throw notWritable(key, unread);
+    return this.getItem(key);
+  }
+
+  /** The lines of the files, of those `keys` name, that this write could not read. */
+  private unreadAmong(keys: readonly string[]): string[] {
+    const unread = this.writing.getStore()?.unread;
+    return keys.flatMap((key) => unread?.get(key)?.line ?? []);
+  }
+
+  /** Why `key` is missing from the index although it has a file, if that is so. */
+  private unreadLine(key: string): string | undefined {
+    const now = this.writing.getStore()?.unread.get(key);
+    if (now) return now.line;
+    const then = this.itemFiles.unread.find(({ name }) => fileKey(name) === key);
+    return then && `items/${then.name}: ${readFailure(then.error)}`;
   }
 
   private assertLoaded(): void {
@@ -929,6 +977,10 @@ export class Vault {
     this.assertLoaded();
     const item = this.items.get(key);
     if (!item) {
+      const unread = this.unreadLine(key);
+      if (unread) {
+        throw new VaultError(`No item with key ${key} is loaded, because its file could not be read: ${unread}`);
+      }
       const suggestion = this.nearestKey(key);
       throw new VaultError(
         `No item with key ${key}.${suggestion ? ` Did you mean ${suggestion}?` : ""}`,
@@ -1256,6 +1308,8 @@ export class Vault {
    * instead. Cheaper to reject it here, where there is a caller to tell.
    */
   private async writeAndIndex(next: Item, exclusive = false): Promise<Item> {
+    const unread = exclusive ? undefined : this.writing.getStore()?.unread.get(next.key);
+    if (unread) throw notWritable(next.key, unread);
     const frontmatter = ItemFrontmatterSchema.parse(stripDescription(next));
     const item: Item = { ...frontmatter, description: next.description };
     await this.writeItem(item, exclusive);
@@ -1468,7 +1522,7 @@ export class Vault {
    * stamping startDate the next time that rule changes.
    */
   private mergeUpdate(key: string, rawPatch: unknown, editedDependsOn?: string[]): Item {
-    const existing = this.getItem(key);
+    const existing = this.itemToWrite(key);
     const patch = UpdateItemInput.parse(rawPatch);
     // A list from addDependsOn/removeDependsOn (applyDependsOnEdits), which
     // may carry malformed entries already on the item; a replacement in the
@@ -1577,7 +1631,7 @@ export class Vault {
     }
 
     const remove = new Set(edits.removeDependsOn ?? []);
-    const dependsOn = this.getItem(key).dependsOn.filter((dep) => !remove.has(dep));
+    const dependsOn = this.itemToWrite(key).dependsOn.filter((dep) => !remove.has(dep));
     for (const dep of edits.addDependsOn ?? []) {
       if (!dependsOn.includes(dep)) dependsOn.push(dep);
     }
@@ -1614,7 +1668,7 @@ export class Vault {
     // a hand edit left in the file, so a no-op add could still change the
     // label set and mark a pushed item drifted.
     const remove = new Set(edits.removeLabels ?? []);
-    const labels = this.getItem(key).labels.filter((label) => !remove.has(label));
+    const labels = this.itemToWrite(key).labels.filter((label) => !remove.has(label));
     for (const label of edits.addLabels ?? []) {
       if (!labels.includes(label)) labels.push(label);
     }
@@ -1643,7 +1697,7 @@ export class Vault {
         try {
           const resolved: Record<string, unknown> = { ...patch };
           if (patch.labels) {
-            const existing = this.getItem(key);
+            const existing = this.itemToWrite(key);
             resolved.labels = resolveLabels(existing.labels, patch.labels);
           }
           candidates.push(this.mergeUpdate(key, resolved));
@@ -1705,7 +1759,7 @@ export class Vault {
 
       for (const { key, add } of additions) {
         try {
-          const existing = this.getItem(key);
+          const existing = this.itemToWrite(key);
           const fresh = add.filter((dep) => !existing.dependsOn.includes(dep));
           if (!fresh.length) continue;
           // Passed as the edited list, not a { dependsOn } replacement: a
@@ -1773,7 +1827,7 @@ export class Vault {
       if (name.length > 120) {
         throw new VaultError("An agent name can be at most 120 characters, the same as an assignee.");
       }
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       const holder = existing.assignee?.trim() || undefined;
 
       if (holder && holder !== name) {
@@ -1811,7 +1865,7 @@ export class Vault {
    */
   async tickItem(key: string, on: string = todayIso()): Promise<Item> {
     return this.freshWrite([key], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       if (existing.cadence === "none") {
         throw new VaultError(
           `${key} has no cadence, so a tick has no period to apply to. Give it one ` +
@@ -1839,7 +1893,7 @@ export class Vault {
    */
   async untickItem(key: string, on: string = todayIso()): Promise<Item> {
     return this.freshWrite([key], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       if (!existing.completions.includes(on)) return existing;
 
       return this.persist(
@@ -1876,8 +1930,17 @@ export class Vault {
         throw new VaultError("Name at least one item to comment on");
       }
       const unique = [...new Set(keys)];
-      // One key keeps getItem's own message, with its "did you mean" hint.
-      if (unique.length === 1) this.getItem(unique[0]);
+      // One key keeps the single item's own message, with its "did you mean" hint.
+      if (unique.length === 1) this.itemToWrite(unique[0]);
+      const unread = this.unreadAmong(unique);
+      if (unread.length) {
+        throw new VaultError(
+          [
+            `No comment was added, and nothing was changed. ${unread.length} item file(s) cannot be read. ${FIX_FIRST}:`,
+            ...nameFiles(unread),
+          ].join("\n"),
+        );
+      }
       const unknown = unique.filter((k) => !this.items.has(k));
       if (unknown.length) {
         throw new VaultError(
@@ -1957,13 +2020,22 @@ export class Vault {
     links: Array<{ type: string; target: string; label?: string }>,
   ): Promise<{ item: Item; results: Array<{ type: string; target: string; label?: string; added: boolean }> }> {
     return this.freshWrite([key, ...links.filter((l) => l.type === "item").map((l) => l.target)], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       if (links.length === 0) {
         throw new VaultError("Name at least one link to add");
       }
       const missing = [
         ...new Set(links.filter((l) => l.type === "item" && !this.items.has(l.target)).map((l) => l.target)),
       ];
+      // A target already loaded is linked to even if its file cannot be read
+      // now: only its key is needed. One that never loaded is not vouched for.
+      if (missing.some((target) => this.unreadLine(target))) {
+        const named = missing.map((target) => {
+          const line = this.unreadLine(target);
+          return line ? `${target}, whose file could not be read (${line})` : target;
+        });
+        throw new VaultError(`No link was added. Not loaded in this vault: ${named.join("; ")}`);
+      }
       if (missing.length === 1 && links.length === 1) {
         throw new VaultError(`Cannot link to ${missing[0]} — no such item in this vault`);
       }
@@ -2041,7 +2113,7 @@ export class Vault {
     label?: string,
   ): Promise<Item> {
     return this.freshWrite([key], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       const matches = (l: Item["links"][number]) =>
         l.target === target &&
         (type === undefined || l.type === type) &&
@@ -2080,7 +2152,7 @@ export class Vault {
     link: { type: Item["links"][number]["type"]; target: string; label?: string; newLabel: string },
   ): Promise<{ item: Item; changed: boolean }> {
     return this.freshWrite([key], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       const { type, target, label, newLabel } = link;
       const candidates = existing.links
         .map((l, index) => ({ l, index }))
@@ -2130,6 +2202,9 @@ export class Vault {
     sourcePath: string,
     opts: { copy?: boolean; title?: string } = {},
   ): Promise<Item> {
+    // Before the copy, so that a refusal leaves no file behind and replaces none.
+    const own = (await this.readItemFiles([key])).get(key);
+    if (own instanceof UnreadFile) throw notWritable(key, own);
     this.getItem(key);
     const copy = opts.copy ?? true;
     const absSource = path.resolve(sourcePath);
@@ -2182,6 +2257,13 @@ export class Vault {
     // Only the item write takes the lock, not the copy above: a large file
     // can take longer to copy than a lock is allowed to look alive for.
     return this.freshWrite([key], async () => {
+      const [unread] = this.unreadAmong([key]);
+      if (unread) {
+        throw new VaultError(
+          `${relative} was copied into the vault but not recorded on ${key}, because the item's file ` +
+            `cannot be read any more. ${FIX_FIRST}, then attach it again: ${unread}`,
+        );
+      }
       const existing = this.getItem(key);
       // Re-attaching a file of the same name replaces its entry. Spread the old
       // one first so a field a newer build put on it survives (TV-11); every
@@ -2217,7 +2299,7 @@ export class Vault {
    */
   async markPushed(key: string, jiraKey: string, jiraId?: string): Promise<Item> {
     return this.freshWrite([key], async () => {
-      const existing = this.getItem(key);
+      const existing = this.itemToWrite(key);
       return this.persist(
         {
           ...existing,
@@ -2251,13 +2333,15 @@ export class Vault {
    *
    * Writes the moved item, and any other the new place cannot be had without:
    * `planRanking` says which. Those get a rank and keep their `updated`.
+   * Refused, with nothing written, if the file of one of them cannot be read.
+   * One that is only passed over does not stop the move (TV-127).
    */
   async moveItem(
     key: string,
     position: { after?: string; before?: string } = {},
   ): Promise<Item> {
     return this.freshWrite(() => this.projectItemKeys(key, [position.after, position.before]), async () => {
-      const item = this.getItem(key);
+      const item = this.itemToWrite(key);
       if (position.after === key || position.before === key) {
         throw new VaultError(`Cannot position ${key} relative to itself`);
       }
@@ -2283,6 +2367,19 @@ export class Vault {
         throw new VaultError(
           `Cannot place ${key} after ${position.after} and before ${position.before}: ` +
             `${position.before} does not come after ${position.after}`,
+        );
+      }
+
+      // The plan may go by an older rank of an item whose file cannot be read
+      // now, but it may not write that item.
+      const unread = this.unreadAmong([...ranks.keys()]);
+      if (unread.length) {
+        throw new VaultError(
+          [
+            `${key} was not moved, and nothing was changed. That place needs a new rank on ${unread.length} other ` +
+              `item(s) whose file cannot be read. ${FIX_FIRST}:`,
+            ...nameFiles(unread),
+          ].join("\n"),
         );
       }
 
@@ -2322,6 +2419,9 @@ export class Vault {
       // Deepest first, so a partial failure never leaves a parent pointing at
       // something already gone.
       const doomed = [...below.reverse(), item];
+      // An item loaded from a copy under another name has a file of its own
+      // that could not be read, and trashing would take that one.
+      for (const target of doomed) this.itemToWrite(target.key);
       const results: DeleteResult[] = [];
       for (const target of doomed) {
         results.push(await this.trashOne(target));
@@ -2439,6 +2539,25 @@ export class Vault {
       if (this.items.has(frontmatter.key)) {
         throw new VaultError(
           `${frontmatter.key} exists again — restoring would overwrite it. Rename the live one first.`,
+        );
+      }
+      // The index has nothing from a file that cannot be read, and the rename
+      // below would replace it (TV-127).
+      const live = (await this.readItemFiles([frontmatter.key])).get(frontmatter.key);
+      if (live instanceof UnreadFile) {
+        throw new VaultError(
+          `${file} was not restored, and nothing was changed. There is already a file for ${frontmatter.key}, ` +
+            `which cannot be read. Fix, rename or move it first: ${live.line}`,
+        );
+      }
+      if (live) {
+        throw new VaultError(`${file} was not restored: ${frontmatter.key} appeared just now, so try again`);
+      }
+      const parentUnread = frontmatter.parent && !this.items.has(frontmatter.parent) && this.unreadLine(frontmatter.parent);
+      if (parentUnread) {
+        throw new VaultError(
+          `${file} was not restored, and nothing was changed. ${frontmatter.key} hangs off ${frontmatter.parent}, ` +
+            `whose file cannot be read. ${FIX_FIRST}: ${parentUnread}`,
         );
       }
       if (frontmatter.parent && !this.items.has(frontmatter.parent)) {
@@ -3160,8 +3279,7 @@ export class Vault {
       } catch (err) {
         // Gone since the folder was read, so there is nothing to leave behind.
         if (hasErrorCode(err, "ENOENT")) continue;
-        // The first line only: a YAML error goes on to quote the file.
-        reason = formatZodError(text === undefined ? error : err).split(/\r?\n/)[0].replace(/:$/, "");
+        reason = readFailure(text === undefined ? error : err);
       }
       const shown = whatItSays(text);
       // Rather than one schema error for every field an item needs.
@@ -4631,6 +4749,18 @@ function parseItemFile(raw: string): ParsedFile<Item> {
   const { data, body } = parseFrontmatter(raw);
   const value = { ...ItemFrontmatterSchema.parse(data), description: body };
   return { value, unknown: unknownFrontmatterKeys("item", data) };
+}
+
+/** Why a file could not be read or parsed. The first line only: a YAML error goes on to quote the file. */
+function readFailure(err: unknown): string {
+  return formatZodError(err).split(/\r?\n/)[0].replace(/:$/, "");
+}
+
+const FIX_FIRST = "Fix that first, or try again if another program has the file open";
+
+/** The refusal to write one item over a file that could not be read as it (TV-127). */
+function notWritable(key: string, { line }: UnreadFile): VaultError {
+  return new VaultError(`${key} was not changed, because its file cannot be read. ${FIX_FIRST}: ${line}`);
 }
 
 function itemText({ description, ...frontmatter }: Item): string {
