@@ -6122,8 +6122,8 @@ says "before 6" should not find the item below 6.
 **`updated` stays on items nobody moved.** It is what lists of recent work sort
 by, and a rank given in passing is not work on the item. The cost is that the same
 `updated` no longer means the same file, which `EMBED.md` says. The desktop's item
-panel reads history again only when `updated` changes, so it can miss a rank line
-until it is reopened (TV-124). The Jira push goes by a hash of the fields it sends,
+panel read history again only when `updated` changed, so it missed a rank line until
+it was reopened. It now goes by `rank` as well (TV-124). The Jira push goes by a hash of the fields it sends,
 and `rank` is not one, so neither half of this reaches it.
 
 **When a gap closes,** the few ranked items after the drop are spread out, not the
