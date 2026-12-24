@@ -1648,7 +1648,7 @@ Positions are list positions, not rank numbers: give the neighbours it should la
 
 Ranks are per project, so both neighbours must be in the same project as the item. If you name both, 'before' must come after 'after' in rank order, or the move is refused and nothing is written.
 
-Closed items (done or disregard) are always listed after open ones. So an open item placed next to a closed one, or a closed one next to an open one, is not beside it yet: it takes that place once its status changes to match, and until then its place among the items of its own kind may change too. If both neighbours are named and only one is closed, 'after' decides.
+Closed items (done or disregard) are always listed after open ones. So an open item placed next to a closed one, or a closed one next to an open one, is not beside it yet: it takes that place once its status changes to match, and until then its place among the items of its own kind may change too. If both neighbours are named and only one of them is closed, the one that matches the item decides: a closed item goes next to the closed one, an open item next to the open one.
 
 Args:
   - key (string, required)

@@ -6086,7 +6086,9 @@ place an item after a closed one and then close it. The first version dropped su
 a neighbour and put the item at the nearest end, so closing it left it in the wrong
 place, where the old code had it right. Found in review. The item now gets the rank
 next to that neighbour, and the listing on its own side shows it wherever that
-falls, rather than writing more files for a place it is about to leave.
+falls, rather than writing more files for a place it is about to leave. With a
+neighbour named on each side, the one on its own side decides, since a caller who
+says "before 6" should not find the item below 6.
 
 **`updated` stays on items nobody moved.** It is what lists of recent work sort
 by, and a rank given in passing is not work on the item. The cost is that the same

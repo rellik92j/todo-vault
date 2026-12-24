@@ -49,12 +49,14 @@ export function compareByRank(a: Item, b: Item): number {
  * `items` is every item of the project, `moved` included. It goes right after
  * `after`, or else right before `before`, or else at the end of its own side.
  * The sides are the open and the closed items, since closed ones always follow
- * open ones.
+ * open ones. With `after` and `before` on different sides, the one on its own
+ * side decides, as that is the one it is listed beside at once.
  *
- * **A neighbour on the other side** cannot be next to it yet. The rank it gets is
- * the one next to that neighbour all the same, with the neighbour's side ranked
- * as far as that takes, so it is where it was dropped once its status changes to
- * that side. Until then its own side lists it wherever that rank falls.
+ * **A neighbour on the other side**, with none on its own, cannot be next to it
+ * yet. The rank it gets is the one next to that neighbour all the same, with the
+ * neighbour's side ranked as far as that takes, so it is where it was dropped
+ * once its status changes to that side. Until then its own side lists it wherever
+ * that rank falls.
  *
  * - **Below unranked items**, those have to come before it, and an unranked item
  *   sorts after every ranked one. So they are ranked too, in the order they
@@ -84,11 +86,12 @@ export function planRanking(
   if (after && before && compareByRank(before, after) <= 0) return undefined;
 
   const others = items.filter((i) => i.key !== moved.key);
-  const neighbour = after ?? before;
+  const own = [after, before].find((i) => i && isClosed(i) === isClosed(moved));
+  const neighbour = own ?? after ?? before;
   const side = others.filter((i) => isClosed(i) === isClosed(neighbour ?? moved)).sort(compareByRank);
 
   let at = side.length;
-  if (neighbour) at = side.findIndex((i) => i.key === neighbour.key) + (after ? 1 : 0);
+  if (neighbour) at = side.findIndex((i) => i.key === neighbour.key) + (neighbour === after ? 1 : 0);
 
   const ranked = others.filter((i) => i.rank !== undefined).sort(compareByManualRank);
   const plan = new Map<string, number>();

@@ -84,9 +84,22 @@ test("next to an item on the other side, it gets the rank for when its status ma
     order: "T-1 T-2 T-3 T-6 T-4 T-5",
     then: "T-1 T-6 T-2 T-3 T-4 T-5",
   });
-  // One on each side: `after` decides.
-  assert.deepEqual(then(3, { after: 1, before: 5 }, "todo").plan, [["T-1", 1000], ["T-3", 2000]]);
-  assert.deepEqual(then(6, { after: 1, before: 5 }, "todo").then, "T-1 T-6 T-2 T-3 T-4 T-5");
+});
+
+test("with a neighbour on each side, the item is beside the one on its own side at once", () => {
+  const items = [item(1, 5000), item(2, 6000), item(3), item(4, 8000), ...[1000, 2000, 3000].map((r, i) => item(i + 5, r, "done"))];
+  assert.deepEqual(move(items, 7, { after: 1, before: 6 }), { plan: [["T-7", 1500]], order: "T-1 T-2 T-4 T-3 T-5 T-7 T-6" });
+  assert.deepEqual(move(items, 4, { after: 1, before: 6 }), { plan: [["T-4", 5500]], order: "T-1 T-4 T-2 T-3 T-5 T-6 T-7" });
+
+  const unranked = items.map((i) => ({ ...i, rank: undefined }));
+  assert.deepEqual(move(unranked, 7, { after: 1, before: 6 }), {
+    plan: [["T-5", 1000], ["T-7", 2000]],
+    order: "T-1 T-2 T-3 T-4 T-5 T-7 T-6",
+  });
+  assert.deepEqual(move(unranked, 4, { after: 1, before: 6 }), {
+    plan: [["T-1", 1000], ["T-4", 2000]],
+    order: "T-1 T-4 T-2 T-3 T-5 T-6 T-7",
+  });
 });
 
 test("neighbours in the wrong order are refused", () => {
@@ -153,12 +166,13 @@ test("random projects: every other item keeps its place, after every single writ
     }
 
     // Taken out, and put back in where it was dropped.
-    // On the other side of its neighbour, that is once its status matches.
-    const target = position.after ?? position.before ?? moved;
+    // Next to one on the other side only, that is once its status matches.
+    const named = [position.after, position.before].filter((i) => i !== undefined);
+    const target = named.find((i) => closed(i) === closed(moved)) ?? named[0] ?? moved;
     const side = others.filter((i) => closed(i) === closed(target));
     let at = side.length;
-    if (position.before) at = side.indexOf(position.before);
-    if (position.after) at = side.indexOf(position.after) + 1;
+    if (target === position.after) at = side.indexOf(target) + 1;
+    else if (target === position.before) at = side.indexOf(target);
     const expected = side.map((i) => i.key);
     expected.splice(at, 0, moved.key);
 

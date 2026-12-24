@@ -268,8 +268,9 @@ Closed items always come after open ones, so an open item can't sit next to a
 closed one, nor the other way round. Naming such a neighbour still works: the item
 gets the rank next to it, and takes that place once its status changes to match.
 Until then it is listed among the items on its own side wherever that rank falls.
-With both neighbours named and only one of them closed, `after` decides. If
-`before` does not come after `after`, the move is refused and nothing is written.
+With both neighbours named and only one of them closed, the one on the item's own
+side decides, so it lands beside that one at once. If `before` does not come after
+`after`, the move is refused and nothing is written.
 
 In each case only the moved item gets a new `updated`. The others were not
 worked on, so a new `rank` with an old `updated` is normal, and "same `updated`"
