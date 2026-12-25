@@ -834,11 +834,15 @@ extension, and the CLI. The defences:
   seconds (a heartbeat), so a lock whose mtime is older than 15 seconds can
   only be one whose holder died, and a waiter breaks it. After 30 seconds of
   waiting a writer gives up with an error naming the lock rather than writing
-  unguarded. Most writes hold the lock for one item's read, write and commit,
-  well under a second. The manual ordering holds it longest: it re-reads every
-  item in the project and may rewrite them all and commit twice, which on a
-  project of a few hundred items can take seconds, and every other writer
-  waits behind it.
+  unguarded. A `mkdir` refused with a permission error is either a folder that
+  cannot be written to, which is refused after a few quick retries, or a lock
+  that Windows has not finished removing. A writer that has seen a lock
+  therefore waits up to 5 seconds for such errors in a row to pass (builds up
+  to v0.15.0 waited about 0.14 seconds and then failed the write). Most writes
+  hold the lock for one item's read, write and commit, well under a second.
+  The manual ordering holds it longest: it re-reads every item in the project
+  and may rewrite them all and commit twice, which on a project of a few
+  hundred items can take seconds, and every other writer waits behind it.
   Covered: every edit, transition, claim, tick, comment, link and attachment
   on existing items, and the manual ordering. Also covered (TV-80): deleting
   and restoring items and projects, moving items to another project and
