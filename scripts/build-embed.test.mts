@@ -52,6 +52,8 @@ const RULES_EXPORTS = [
   "ALLOWED_EXTERNAL_SCHEMES", "EXECUTABLE_EXTENSIONS", "classifyOpen",
   // todo-vault/handoff (TV-77)
   "isHandoff",
+  // todo-vault/description and todo-vault/description-editor (TV-109)
+  "parseDescription", "serializeDescription", "isLosslessDescription", "docFromBlocks", "blocksFromDoc",
   // todo-vault/constants
   "isClosed", "DONE_STATUSES", "ITEM_TYPES", "STATUSES", "PRIORITIES", "CADENCES", "LINK_TYPES", "SYNC_STATES",
   "AGENDA_SCOPES", "UMBRELLA_LABEL", "TRANSITIONS", "PROJECT_KEY_RE", "ITEM_KEY_RE", "FRONTMATTER_ORDER",
@@ -199,6 +201,24 @@ test("rules.cjs exports exactly the pinned names, and they work", () => {
   const isHandoff = rules.isHandoff as (c: { body: string }) => boolean;
   assert.equal(isHandoff({ body: "HANDOFF  \r\nState: x" }), true);
   assert.equal(isHandoff({ body: "HANDOFF notes" }), false);
+});
+
+test("rules.cjs takes a description to an editor's document and back", () => {
+  // TV-109, for SessionsAI's formatted description editor (SA-522).
+  const rules = createRequire(outDir + path.sep)(path.join(outDir, "rules.cjs")) as {
+    parseDescription(source: string): unknown[];
+    serializeDescription(blocks: unknown[]): string;
+    isLosslessDescription(source: string): boolean;
+    docFromBlocks(blocks: unknown[]): { type?: string; content?: { type?: string }[] };
+    blocksFromDoc(doc: unknown): unknown[];
+  };
+  const source = "# Title\n\nSome **bold** text\nand a [link](https://example.com).\n\n- one\n- two";
+  assert.equal(rules.isLosslessDescription(source), true);
+  assert.equal(rules.isLosslessDescription("_em_"), false);
+  const doc = rules.docFromBlocks(rules.parseDescription(source));
+  assert.deepEqual(doc.content?.map((n) => n.type), ["heading", "paragraph", "bulletList"]);
+  // Through JSON, since a webview and the extension host pass it as a message.
+  assert.equal(rules.serializeDescription(rules.blocksFromDoc(JSON.parse(JSON.stringify(doc)))), source);
 });
 
 test("rules.cjs has no Node builtin in it, so a webview can bundle it", () => {
@@ -354,13 +374,21 @@ test("rules.d.cts needs no Node types, so a webview bundle can type it", () => {
   const { status, output } = typecheckConsumer(
     "consumer-rules",
     `import { isClosed, isHandoff, STATUSES, type OpenDecision, type Comment, type Link } from "../dist-embed/rules.cjs";
-${IS_ANY}${notAnyChecks("Rules", "../dist-embed/rules.cjs", [...NAMED_CORE_TYPES, "Comment", "Link"])}
+import { blocksFromDoc, docFromBlocks, isLosslessDescription, parseDescription, serializeDescription } from "../dist-embed/rules.cjs";
+${IS_ANY}${notAnyChecks("Rules", "../dist-embed/rules.cjs", [...NAMED_CORE_TYPES, "Comment", "Link", "Block", "Inline", "EditorNode"])}
 export const open = STATUSES.filter((s) => !isClosed(s));
 export const allowed = (d: OpenDecision): boolean => d.allowed;
 export const byWhom = (c: Comment): string => c.author;
 export const handedOff = (c: Comment): boolean => isHandoff(c);
 export const draftIsHandoff: boolean = isHandoff({ body: "HANDOFF\\nState: x" });
 export const where = (l: Link): string => l.target;
+export const opened = (source: string): RulesEditorNode => docFromBlocks(parseDescription(source));
+export const saved = (doc: RulesEditorNode): string => serializeDescription(blocksFromDoc(doc));
+export const unchanged = (source: string): boolean => isLosslessDescription(source) && saved(opened(source)) === source;
+export const linkTo = (run: RulesInline): string | undefined => (run.kind === "link" ? run.href : undefined);
+export const levels = (blocks: RulesBlock[]): number[] => blocks.flatMap((b) => (b.kind === "heading" ? [b.level] : []));
+// @ts-expect-error a document is a node, not its text
+export const wrong: string = docFromBlocks([]);
 `,
     [],
   );
@@ -459,7 +487,7 @@ test("host.d.cts declares close() as taking nothing and resolving to nothing", (
 test("rules.d.cts exports rules.cjs's runtime names, the leaf modules' types and core's data types, and no more", () => {
   const leafTypes = [
     "AgendaScope", "BacklogRow", "BoardLane", "RowGroup", "LinkRow", "RelabelLinkArgs", "ItemFormValues", "ItemFormSeed",
-    "OpenTarget", "OpenDecision",
+    "OpenTarget", "OpenDecision", "Block", "Inline", "EditorNode",
   ];
   assert.deepEqual(
     declaredExports(path.join(outDir, "rules.d.cts")),
