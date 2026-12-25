@@ -4,13 +4,15 @@
  * view used to swap the pages it had for the reason.
  *
  * The app's `vault:get-history` handler is wrapped so that it can be told to
- * fail or to wait. The failure has the shape and the wording core's own will
- * have (TV-114), since no damage to a repository makes core reject today.
+ * fail or to wait. The failure has the shape and the wording of core's own
+ * (TV-114), which the last cases get from a repository that is really damaged.
  */
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { after, before, beforeEach, describe, test } from "node:test";
+import { promisify } from "node:util";
 
 import type { Page } from "playwright-core";
 import { Vault } from "todo-vault";
@@ -230,7 +232,29 @@ describe("a history read that fails says so", { concurrency: 1 }, () => {
     await content(page).locator(".history-entry").first().waitFor();
   });
 
-  // Last: it takes the vault's repository away.
+  test("a damaged repository: both places show git's reason, and read again once it is mended", async () => {
+    const { page, vaultRoot } = harness;
+    const head = await promisify(execFile)("git", ["symbolic-ref", "HEAD"], { cwd: vaultRoot });
+    const ref = path.join(vaultRoot, ".git", head.stdout.trim());
+    const good = await fs.readFile(ref);
+    await fs.writeFile(ref, "garbage\n");
+    try {
+      await openCard(first);
+      await show();
+      await panel(page).getByText(REASON).waitFor();
+      assert.equal(await panel(page).getByText("Nothing recorded").count(), 0);
+
+      await page.getByRole("tab", { name: "History" }).click();
+      await content(page).getByText(REASON).waitFor();
+    } finally {
+      await fs.writeFile(ref, good);
+    }
+    await content(page).getByRole("button", { name: "Try again" }).click();
+    await content(page).locator(".history-entry").first().waitFor();
+    assert.equal(await content(page).getByText(REASON).count(), 0);
+  });
+
+  // The last two: this one takes the vault's repository away.
   test("History view: the failure shows ahead of what the git status says", async () => {
     const { page, stem, vaultRoot } = harness;
     await fs.rename(path.join(vaultRoot, ".git"), path.join(stem, "git-away"));
@@ -245,5 +269,18 @@ describe("a history read that fails says so", { concurrency: 1 }, () => {
     await page.getByRole("tab", { name: "History" }).click();
     await content(page).getByText(REASON).waitFor();
     assert.equal(await notARepo.count(), 0);
+  });
+
+  test("item panel: with no history to read, it says which case it is", async () => {
+    const { page, vaultRoot } = harness;
+    await openCard(first);
+    await show();
+    const note = panel(page).locator(".field-note");
+    await note.getByText("This vault folder is not a git repository, so no history is being kept.").waitFor();
+
+    await promisify(execFile)("git", ["init", "-q", vaultRoot]);
+    await openCard(second);
+    await note.getByText("Nothing has been committed in this vault yet.").waitFor();
+    assert.equal(await panel(page).locator(".history-error").count(), 0);
   });
 });

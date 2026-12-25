@@ -3362,14 +3362,22 @@ test("history stays inside the vault when the vault sits in a bigger repo", asyn
   );
 });
 
-test("history is empty rather than an error without a repo or without commits", async () => {
+test("history is empty rather than an error without a repo or without commits, and says which", async () => {
   const notARepo = await tmpVault();
-  assert.deepEqual(await notARepo.history(), { entries: [], hasMore: false });
+  assert.deepEqual(await notARepo.history(), {
+    entries: [],
+    hasMore: false,
+    noHistory: "not-a-repo",
+  });
 
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vault-fresh-git-"));
   await execFileAsync("git", ["init"], { cwd: dir });
   const fresh = await Vault.init(dir, { git: false });
-  assert.deepEqual(await fresh.history(), { entries: [], hasMore: false });
+  assert.deepEqual(await fresh.history(), {
+    entries: [],
+    hasMore: false,
+    noHistory: "no-commits",
+  });
 
   // A key that is not a key gets a clean empty answer, not a git pathspec error.
   const vault = await gitVault();

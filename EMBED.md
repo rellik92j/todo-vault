@@ -97,7 +97,7 @@ typed list of its members; by name, they are:
   core `Vault`).
 - agent sessions: `prime(opts)`, below.
 - items: `listItems`, `getAgenda`, `getRelated`, `getDependencies` (below),
-  `getHistory`, `createItem`, `updateItem`, `updateItems`, `transition`,
+  `getHistory` (below), `createItem`, `updateItem`, `updateItems`, `transition`,
   `tick`, `moveItem`,
   `addComment` (see [Signing writes](#signing-writes)), `addLink`,
   `removeLink`, `relabelLink`, `attachPaths`, `deleteItem`, `restoreItem`,
@@ -310,6 +310,32 @@ if (typeof service.getDependencies === "function") {
   const { dependencies, dependents } = service.getDependencies("TV-78");
 }
 ```
+
+#### `getHistory(query)`
+
+`getHistory({ key?, project?, limit?, offset? }): Promise<HistoryPage>` reads a
+page of the vault's git log. From the release after v0.15.0 (TV-114), a read
+that failed can be told from an empty history:
+
+- **A failed read rejects** with core's `VaultError`, "This vault's history
+  could not be read: " and then git's reason, such as "fatal: your current branch
+  appears to be broken". The message is a whole sentence, so show it as it is.
+  Any reason git gives that core does not know counts as a failure.
+- **An empty page with `noHistory`** says why there is nothing to read:
+  `"no-git"` (git is not installed), `"not-a-repo"` (the vault is not in a git
+  repository) or `"no-commits"` (nothing has been committed yet).
+- **An empty page without `noHistory`** means that git answered and nothing
+  matched: an item or project with no commits, an `offset` past the end, or a
+  malformed key. A vault that its repository ignores ends up here too, and
+  `git.ignored` in the snapshot tells you about it.
+
+**Before that release, an empty page can be a failed read.** `getHistory` in
+v0.15.0 and earlier gives `{ entries: [], hasMore: false }` for every one of the
+cases above, failures included, and never sets `noHistory`. An app that pins an
+older `host.cjs` must not read its empty page as "no history". `noHistory` being
+absent does not tell the two apart either, so go by the `version` in
+[`embed-manifest.json`](#embed-manifestjson). With an older one, say no more
+than that nothing was found, or run git yourself to check.
 
 #### `close()`
 

@@ -722,6 +722,9 @@ export class VaultService extends EventEmitter {
    * which a write is part-way through rewriting.
    *
    * Unqueued but tracked, so `close()` still waits for its `git log` to exit.
+   *
+   * Rejects with core's VaultError when the log cannot be read. An empty page
+   * is an answer, and `noHistory` on it says when the vault has no history.
    */
   getHistory(query: HistoryQuery): Promise<HistoryPage> {
     if (this.closed) return Promise.reject(closedError());

@@ -10,12 +10,13 @@ import {
 } from "todo-vault/constants";
 import { isTickedFor, todayIso } from "todo-vault/recurrence";
 import { classifyLinkTarget } from "todo-vault/link-target";
-import type { HistoryEntry, Item } from "todo-vault";
+import type { HistoryPage, Item } from "todo-vault";
 import type { Result, VaultSnapshot } from "@shared/api";
 import { labelChanged, type LinkRow } from "todo-vault/link-rows";
 
 import { parseUriList } from "./drops";
 import { HistoryList } from "./History";
+import { emptyHistoryNote } from "./history-format";
 import { Markdown } from "./Markdown";
 import { openThrough } from "./open-through";
 import { RichEditor } from "./RichEditor";
@@ -122,7 +123,7 @@ export function ItemDetail({
   */
   const [showHistory, setShowHistory] = useState(false);
   /** null until the first page arrives — distinct from an item with no history. */
-  const [history, setHistory] = useState<HistoryEntry[] | null>(null);
+  const [history, setHistory] = useState<HistoryPage | null>(null);
   /** Why the last read failed. The list from the read before it can still be there. */
   const [historyError, setHistoryError] = useState<string | null>(null);
   // Kept by item outside this panel, so it is never on screen for another one,
@@ -231,7 +232,7 @@ export function ItemDetail({
         return;
       }
       setHistoryError(null);
-      setHistory(result.value.entries);
+      setHistory(result.value);
     });
     return () => {
       live = false;
@@ -949,16 +950,13 @@ export function ItemDetail({
             </div>
           )}
           {/* After a failed read, "nothing recorded" would be a guess. */}
-          {!showHistory || (historyError !== null && !history?.length) ? null : history === null ? (
+          {!showHistory || (historyError !== null && !history?.entries.length) ? null : history === null ? (
             <div className="field-note">Reading the git log…</div>
-          ) : history.length === 0 ? (
-            <div className="field-note">
-              Nothing recorded for this item. Either this vault is not a git repository, or
-              nothing has been committed yet.
-            </div>
+          ) : history.entries.length === 0 ? (
+            <div className="field-note">{emptyHistoryNote(history.noHistory)}</div>
           ) : (
             <>
-              <HistoryList entries={history} liveKeys={inWindow} showDays={false} />
+              <HistoryList entries={history.entries} liveKeys={inWindow} showDays={false} />
               {/*
                 Core follows the item by its id through key changes, and an
                 entry keeps the key the item had when it was made.

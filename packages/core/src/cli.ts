@@ -5,6 +5,7 @@ import path from "node:path";
 import { Vault, VaultError } from "./vault.js";
 import { additionsByProject, formatLinkImportPlan, planLinkImport } from "./deps-import.js";
 import { listEveryItem } from "./every-item.js";
+import type { HistoryPage } from "./history.js";
 import { buildPushPlan, loadJiraMap, toJiraCsv } from "./jira.js";
 import { discoverJiraMap } from "./jira-discover.js";
 import {
@@ -309,6 +310,20 @@ function notePassedOver(files: string[] | undefined, why: string): void {
   if (!files) return;
   process.stdout.write(`Note: these item files could not be read and ${why}:\n`);
   for (const file of files) process.stdout.write(`  ${file}\n`);
+}
+
+/** What `vault history` says about an empty page. */
+function noHistoryLine(page: HistoryPage, root: string): string {
+  switch (page.noHistory) {
+    case "no-git":
+      return "No history. git is not installed, or not on the PATH.";
+    case "not-a-repo":
+      return `No history. This vault is not a git repository. To start one, run: git init ${root}`;
+    case "no-commits":
+      return "No history. Nothing has been committed yet.";
+    default:
+      return "No changes found.";
+  }
 }
 
 async function main(): Promise<void> {
@@ -962,9 +977,7 @@ async function main(): Promise<void> {
         return;
       }
       if (!page.entries.length) {
-        process.stdout.write(
-          "No history. Either this vault is not a git repo, or nothing has been committed yet.\n",
-        );
+        process.stdout.write(`${noHistoryLine(page, vault.root)}\n`);
         return;
       }
       const showDiff = flags.diff === true;

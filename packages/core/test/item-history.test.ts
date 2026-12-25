@@ -13,7 +13,7 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 import { parseGitLog, parseRawLog, type FileChange, type HistoryPage } from "../src/history.js";
-import { Vault } from "../src/vault.js";
+import { Vault, VaultError } from "../src/vault.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -870,7 +870,7 @@ test("the user's diff settings do not hide what changed, and are left as they ar
 
 // -------------------------------------------------------- failures and cost
 
-test("a git run that fails partway does not give a shorter list", async () => {
+test("a git run that fails partway fails the read, and does not give a shorter list", async () => {
   const vault = await gitVault();
   await vault.createItem({ project: "SA", summary: "Whole", description: CHECKLIST });
   await vault.renameProject("SA", "NEW");
@@ -885,9 +885,10 @@ test("a git run that fails partway does not give a shorter list", async () => {
   const object = path.join(vault.root, ".git", "objects", blob.slice(0, 2), blob.slice(2));
   await fs.chmod(object, 0o666);
   await fs.rm(object);
-  assert.deepEqual(await vault.history({ key: "NEW-1", limit: 2 }), {
-    entries: [],
-    hasMore: false,
+  await assert.rejects(vault.history({ key: "NEW-1", limit: 2 }), (err: unknown) => {
+    assert.ok(err instanceof VaultError);
+    assert.equal(err.message, `This vault's history could not be read: git has no blob ${blob}`);
+    return true;
   });
 });
 
