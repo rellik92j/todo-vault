@@ -41,7 +41,7 @@ const NOTE = /Editing as markdown/;
 describe("the description editor, driven end to end", { concurrency: 1 }, () => {
   let harness: Harness;
   let page: Page;
-  const keys = { ordinary: "", altered: "", list: "" };
+  const keys = { ordinary: "", altered: "", list: "", carriageReturn: "", separator: "" };
 
   const section = (): Locator =>
     page.locator(".detail-section").filter({ has: page.locator("h3", { hasText: "Description" }) });
@@ -102,6 +102,8 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
     keys.ordinary = await add("An ordinary description", ORDINARY);
     keys.altered = await add("A description the editor would alter", ALTERED);
     keys.list = await add("A description with a list", LIST);
+    keys.carriageReturn = await add("A list item with a carriage return", "- a\rb");
+    keys.separator = await add("A list item starting with a line separator", "- \u2028a");
     for (const note of (await vault.listScratch()).notes) await vault.removeScratch(note.id);
     await vault.addScratch(`Promoted with its own spacing\n${ALTERED}`);
 
@@ -157,6 +159,24 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
       async () => (await onDisk(keys.altered)).description,
       (text) => text === `${ALTERED} more`,
     );
+  });
+
+  test("list items with unusual line separators open as markdown too, and leaving them writes nothing", async () => {
+    for (const [key, source] of [
+      [keys.carriageReturn, "- a\rb"],
+      [keys.separator, "- \u2028a"],
+    ]) {
+      await openItem(page, key);
+      const before = await onDisk(key);
+      assert.equal(before.description, source);
+      await edit();
+      const box = section().locator("textarea");
+      await box.waitFor({ state: "visible" });
+      assert.equal(await surface(section()).count(), 0);
+      await leave();
+      await box.waitFor({ state: "detached" });
+      await stays("the item on disk after leaving it", () => onDisk(key), before);
+    }
   });
 
   test("Tab in a list item, then a save, keeps every item's words", async () => {
