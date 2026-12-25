@@ -92,6 +92,23 @@ test("a whole description goes through the editor's document byte for byte", () 
   assert.equal(written(docFromBlocks(parseDescription(source))), source);
 });
 
+test("a lone carriage return in a paragraph stays as it is, inside every inline kind too", () => {
+  // Not a line end to the grammar, and a vault can hold one, so turning it
+  // into a break would rewrite a file nobody edited.
+  const source = "one\rtwo **a\rb** *c\rd* `e\rf` [g\rh](https://example.com)\nnext\rline";
+  assert.equal(isLosslessDescription(source), true);
+  const blocks = parseDescription(source);
+  assert.deepEqual(through(blocks), blocks);
+  assert.equal(written(docFromBlocks(blocks)), source);
+  assert.equal(written(doc(p(t("a\r\nb\nc")))), "a\nb\nc", "a line end with a newline in it is still a break");
+});
+
+test("a lone carriage return ends a line where the parser could not read it back", () => {
+  assert.equal(written(doc({ type: "heading", attrs: { level: 1 }, content: [t("a\rb")] })), "# a b");
+  assert.equal(written(doc(ul(li(p(t("a\rb", bold)))))), "- **a** **b**");
+  assert.equal(written(doc(quote(p(t("a\rb"))))), "> a\n> b");
+});
+
 test("an empty document has a paragraph for the cursor, and writes nothing", () => {
   assert.deepEqual(docFromBlocks([]), { type: "doc", content: [{ type: "paragraph" }] });
   assert.deepEqual(blocksFromDoc(docFromBlocks([])), []);

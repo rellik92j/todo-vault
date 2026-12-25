@@ -447,6 +447,10 @@ const markdown = serializeDescription(blocksFromDoc(editor.getJSON()));
   one line, anything inside a quote becomes lines of the quote, and a node of
   an unknown type is replaced by what it holds. This is a safety net, not a
   feature: the words are kept, the nesting is not.
+- **Some blank space is not read back as it was written.** A paragraph of its
+  own that starts or ends with a hard break, has two hard breaks in a row, or
+  holds only spaces is written with blank lines, which the next read collapses
+  or takes for the end of the paragraph. No words are lost.
 - **The grammar has no escaping.** Text typed as `# not a heading` or
   `*not italic*` is read back as markup, and a link address is cut at its
   first `)`.

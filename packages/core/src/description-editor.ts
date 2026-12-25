@@ -137,6 +137,20 @@ function holdsText(node: EditorNode): boolean {
 }
 
 /**
+ * What ends a line inside a text node, for the blocks that hold one line at a
+ * time: headings, list items and quotes. The parser cannot read a lone
+ * carriage return back in any of them.
+ */
+const ANY_LINE_END = /\r\n?|\n/;
+
+/**
+ * The same for a paragraph, where a lone carriage return is ordinary text. The
+ * grammar reads and writes it as it is, so changing it here would rewrite a
+ * file nobody edited.
+ */
+const PARAGRAPH_LINE_END = /\r?\n/;
+
+/**
  * One text node as inline runs.
  *
  * The grammar has no nesting — `**bold *and italic***` is not something
@@ -146,16 +160,15 @@ function holdsText(node: EditorNode): boolean {
  * dropped mark is visible immediately, provided the caller re-renders from what
  * was written rather than from what was on screen.
  */
-function textToInline(node: EditorNode, text: string): Inline[] {
+function textToInline(node: EditorNode, text: string, lineEnd: RegExp): Inline[] {
   // A code block's text has real newlines in it, and this is reached with one
   // when the block sits inside a list item or a quote. A run cannot span lines.
-  if (/[\r\n]/.test(text)) {
-    return text
-      .split(/\r\n?|\n/)
-      .flatMap((line, index): Inline[] => [
-        ...(index > 0 ? [{ kind: "break" } as const] : []),
-        ...textToInline(node, line),
-      ]);
+  const lines = text.split(lineEnd);
+  if (lines.length > 1) {
+    return lines.flatMap((line, index): Inline[] => [
+      ...(index > 0 ? [{ kind: "break" } as const] : []),
+      ...textToInline(node, line, lineEnd),
+    ]);
   }
   if (!text) return [];
 
@@ -201,7 +214,7 @@ function textToInline(node: EditorNode, text: string): Inline[] {
  * thing inside it, however deep, which is the only shape the grammar has for a
  * quotation of more than one line.
  */
-function inlineUnder(node: EditorNode): Inline[] {
+function inlineUnder(node: EditorNode, lineEnd: RegExp = ANY_LINE_END): Inline[] {
   const flowing = holdsText(node);
   const out: Inline[] = [];
   let previous: EditorNode | undefined;
@@ -210,8 +223,8 @@ function inlineUnder(node: EditorNode): Inline[] {
     const apart = previous && (!flowing || isBlock(previous) || isBlock(child));
     if (apart && out.length) out.push({ kind: "break" });
     if (child.type === "hardBreak") out.push({ kind: "break" });
-    else if (child.text) out.push(...textToInline(child, child.text));
-    else out.push(...inlineUnder(child));
+    else if (child.text) out.push(...textToInline(child, child.text, lineEnd));
+    else out.push(...inlineUnder(child, lineEnd));
     previous = child;
   }
   return out;
@@ -311,7 +324,7 @@ function blocksUnder(node: EditorNode): Block[] {
     }
     default: {
       if (!holdsText(node)) return (node.content ?? []).flatMap(blocksUnder);
-      const content = inlineUnder(node);
+      const content = inlineUnder(node, PARAGRAPH_LINE_END);
       // An empty paragraph is the cursor resting between blocks, not a block.
       // Kept out, or every save would grow the file by a blank line.
       return content.length ? [{ kind: "paragraph", content }] : [];
@@ -322,8 +335,10 @@ function blocksUnder(node: EditorNode): Block[] {
 /**
  * The blocks an editor's document stands for, ready for serializeDescription.
  *
- * A document the grammar can hold comes back exactly. One that it cannot is
- * flattened, never cut: see the rule above.
+ * A document the grammar can hold comes back as it was, but for space at the
+ * edge of a mark (see textToInline) or at the start of a line that has a marker
+ * (see oneLine). One that it cannot hold is flattened, never cut: see the rule
+ * above.
  */
 export function blocksFromDoc(doc: EditorNode): Block[] {
   return blocksUnder(doc);
