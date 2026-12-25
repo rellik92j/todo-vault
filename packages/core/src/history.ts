@@ -83,6 +83,13 @@ export interface HistoryPage {
   entries: HistoryEntry[];
   /** git had more past `limit`. Drives "Load more". */
   hasMore: boolean;
+  /**
+   * Why there is no history to read, on an empty page only: git is not
+   * installed, the vault is not in a repository, or nothing is committed yet.
+   * An empty page without it means git answered and nothing matched. A read
+   * that failed is neither: `Vault.history()` rejects.
+   */
+  noHistory?: "no-git" | "not-a-repo" | "no-commits";
 }
 
 /**

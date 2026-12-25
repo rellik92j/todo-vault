@@ -436,6 +436,9 @@ export interface VaultApi {
    *
    * Pass `key` for one item's history, `project` to scope the global view, or
    * neither for the whole vault. `hasMore` on the result drives "Load more".
+   *
+   * `ok: false` when the log could not be read. An empty page is an answer, and
+   * `noHistory` on it says when there is no history to read at all.
    */
   getHistory(query: HistoryQuery): Promise<Result<HistoryPage>>;
 

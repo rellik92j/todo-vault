@@ -1462,6 +1462,33 @@ and unclosed frontmatter each produce a coarser answer with an `unparsed`
 reason, never an exception. A history view that dies on one odd commit is worse
 than one that says "changed — too large to summarise".
 
+**A read that fails is the exception, and it throws** (TV-114). It used to give an
+empty page like everything else here, so a damaged repository looked like an item
+with no history. Now it rejects with git's own reason. The normal cases without a
+history stay an empty page and say which one it is in `noHistory`: git is not
+installed, no repository, or no commits. It is not a flag for failures too, since
+a caller that does not know the flag would still show "no history", which was the
+bug. A missing git is not a failure, because it is a lasting state of the machine,
+as `gitStatus` and `turnOnHistory` have it.
+
+They are told apart by what the failed run itself printed, so a good read starts
+no extra git process. `LC_ALL=C` keeps git's messages in English, and anything
+that is not one of the known texts is a failure: if git rewords one, a new vault
+shows an error, and a broken one never shows as empty. Git says exactly "not a git
+repository (or any of the parent directories)" about a `.git` it finds damaged,
+so that text only counts when the vault's own folder has no `.git`, not even a
+link whose target is gone. It also says "does not have any commits yet" about a
+branch whose ref is lost, which would tell a vault with a full history that
+nothing was ever committed. So that answer is checked against the branch's reflog,
+a file of its own: a lost ref still has one, and a new branch has none. The
+branch's and not HEAD's, which also exists on a new branch beside an old one.
+
+Three limits. A vault inside a larger repository whose `.git` is damaged that way
+still reads as not being in one. Looking in every parent folder would close that,
+but would call a normal vault broken where git stops at a file system boundary. A
+lost ref reads as having no commits where reflogs are off, or when that reflog is
+gone too. And a git that never answers still never returns.
+
 **`updated` is hidden entirely** — it changes on every write and is implied by
 the commit timestamp — as is `sync.contentHash`, a digest nobody reads. **`id`
 is deliberately not hidden**: the schema calls it "stable identity, survives

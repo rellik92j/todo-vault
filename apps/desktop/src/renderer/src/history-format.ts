@@ -1,4 +1,4 @@
-import type { EntryChange, FieldChange, FileChange, HistoryEntry } from "todo-vault";
+import type { EntryChange, FieldChange, FileChange, HistoryEntry, HistoryPage } from "todo-vault";
 
 /**
  * The pure half of the History view: labels, truncation, and the day grouping.
@@ -82,6 +82,20 @@ export function fallbackNote(file: FileChange): string | null {
   if (file.bodyChanged) return null; // the description line covers it
   if (kindBadge(file.kind)) return null; // created / trashed / restored says it
   return "touched, no visible change";
+}
+
+/** What an item's history says when the page is empty. */
+export function emptyHistoryNote(noHistory: HistoryPage["noHistory"]): string {
+  switch (noHistory) {
+    case "no-git":
+      return "Git is not installed, so nothing is being recorded.";
+    case "not-a-repo":
+      return "This vault folder is not a git repository, so no history is being kept.";
+    case "no-commits":
+      return "Nothing has been committed in this vault yet.";
+    default:
+      return "Nothing recorded for this item.";
+  }
 }
 
 /** `2026-08-04T09:50:12+01:00` → `09:50`. */

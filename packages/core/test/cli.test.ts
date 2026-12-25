@@ -356,3 +356,38 @@ test("a write command refuses a flag it does not know, and writes nothing", asyn
   assert.equal(item.status, "todo");
   assert.deepEqual(item.labels, []);
 });
+
+// --- history -----------------------------------------------------------------
+
+test("vault history says which case an empty answer is, and exits 0", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vault-cli-test-"));
+  await Vault.init(dir);
+  assert.equal(
+    await vault(["history", "--vault", dir]),
+    `No history. This vault is not a git repository. To start one, run: git init "${dir}"\n`,
+  );
+  assert.equal(JSON.parse(await vault(["history", "--json", "--vault", dir])).noHistory, "not-a-repo");
+
+  await execFileAsync("git", ["init"], { cwd: dir });
+  assert.equal(await vault(["history", "--vault", dir]), "No history. Nothing has been committed yet.\n");
+
+  assert.equal(await vault(["history", "ACME-9", "--vault", await gitVault()]), "No changes found.\n");
+});
+
+test("vault history reports a failed read on stderr and exits 1", async () => {
+  const dir = await gitVault();
+  const { stdout } = await execFileAsync("git", ["symbolic-ref", "HEAD"], { cwd: dir });
+  await fs.writeFile(path.join(dir, ".git", stdout.trim()), "garbage\n");
+  for (const args of [["history"], ["history", "ACME-1"], ["history", "--json"]]) {
+    await assert.rejects(vault([...args, "--vault", dir]), (err: unknown) => {
+      const failed = err as { code: number; stdout: string; stderr: string };
+      assert.equal(failed.code, 1);
+      assert.equal(failed.stdout, "");
+      assert.equal(
+        failed.stderr.trim(),
+        "Error: This vault's history could not be read: fatal: your current branch appears to be broken",
+      );
+      return true;
+    });
+  }
+});

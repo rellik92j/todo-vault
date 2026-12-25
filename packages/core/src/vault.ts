@@ -402,6 +402,33 @@ const HISTORY_CONFIG = [
   ...["-c", "diff.relative=false"],
 ];
 
+/** The most that is read of one page's patches. */
+const PATCH_LIMIT_MB = 32;
+
+/** What a failed git run printed on stderr, or "" when it never ran. */
+function gitStderr(err: unknown): string {
+  const { stderr } = (err ?? {}) as { stderr?: Buffer | string };
+  return (stderr ?? "").toString().replace(/\r\n/g, "\n");
+}
+
+async function isFolder(p: string): Promise<boolean> {
+  try {
+    return (await fs.stat(p)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether there is nothing at all at `p`, not even a link whose target is gone. */
+async function isAbsent(p: string): Promise<boolean> {
+  try {
+    await fs.lstat(p);
+    return false;
+  } catch (err) {
+    return hasErrorCode(err, "ENOENT");
+  }
+}
+
 /** How many item files one `git cat-file` reads while looking for an `id`. */
 const ID_BATCH = 100;
 
@@ -3970,6 +3997,9 @@ export class Vault {
    * The subjects this writes are deliberately terse (`Update OPS-5`, `Update 2
    * items`), so a list of them would say nothing. All the meaning is in the
    * diff, which is why this fetches patches rather than just a log.
+   *
+   * Throws a VaultError when the log cannot be read. An empty page is an answer:
+   * `noHistory` on it says when there is no history to read at all.
    */
   async history(query: HistoryQuery = {}): Promise<HistoryPage> {
     const limit = Math.min(Math.max(query.limit ?? 25, 1), 100);
@@ -4017,11 +4047,93 @@ export class Vault {
       ]);
       const entries = parseGitLog(stdout);
       return { entries: entries.slice(0, limit), hasMore: entries.length > limit };
-    } catch {
-      // git log exits 128 both for "not a repo" and "no commits yet". History
-      // is a bonus, not a dependency — the same posture commit() takes.
-      return { entries: [], hasMore: false };
+    } catch (err) {
+      let failure = err;
+      try {
+        const noHistory = await this.whyNoHistory(err);
+        if (noHistory) return { entries: [], hasMore: false, noHistory };
+      } catch (found) {
+        failure = found;
+      }
+      throw new VaultError(`This vault's history could not be read: ${this.readGitFailure(failure)}`);
     }
+  }
+
+  /**
+   * Which normal state without a history a failed read was, or undefined for a
+   * real failure. Only the texts known here count, so that whatever else git
+   * says, now or in a later version, is never taken for an empty history.
+   *
+   * Goes by what the failed run printed, which `readGit` keeps in English. git
+   * exits 128 for these and for a damaged repository alike. Throws when a
+   * closer look finds the failure, or fails itself.
+   */
+  private async whyNoHistory(err: unknown): Promise<HistoryPage["noHistory"]> {
+    // Node reports a folder that is gone in the same way as a git that is.
+    if (hasErrorCode(err, "ENOENT")) return (await isFolder(this.root)) ? "no-git" : undefined;
+
+    const said = gitStderr(err);
+    if (/^fatal: your current branch .* does not have any commits yet$/m.test(said)) {
+      await this.assertBranchIsNew();
+      return "no-commits";
+    }
+    // "(or any of the parent directories)" or "(or any parent up to mount point
+    // …)". git says the same about a `.git` it finds damaged.
+    if (
+      /^fatal: not a git repository \(or any /m.test(said) &&
+      (await isAbsent(path.join(this.root, ".git")))
+    ) {
+      return "not-a-repo";
+    }
+    return undefined;
+  }
+
+  /**
+   * Throws when the current branch has had commits. git says "does not have any
+   * commits yet" about a branch whose ref is lost too, but the log it keeps of
+   * a branch's changes is another file, and is still there. A branch that is
+   * new has none, also when others have commits.
+   */
+  private async assertBranchIsNew(): Promise<void> {
+    const ref = (await this.readGit(["symbolic-ref", "HEAD"])).toString("utf8").trimEnd();
+    try {
+      await this.readGit(["reflog", "exists", ref]);
+    } catch (err) {
+      if ((err as { code?: unknown }).code === 1) return; // no such log
+      throw err;
+    }
+    throw new VaultError(
+      `there have been commits on the branch ${ref.replace(/^refs\/heads\//, "")}, ` +
+        "but git can no longer find the newest one",
+    );
+  }
+
+  /** Why a history read failed, in git's words where it gave any. */
+  private readGitFailure(err: unknown): string {
+    if (hasErrorCode(err, "ENOENT") || hasErrorCode(err, "ENOTDIR")) {
+      return `there is no folder at ${this.root}`;
+    }
+    if (hasErrorCode(err, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")) {
+      return `the changes on this page are over ${PATCH_LIMIT_MB} MB, the most that is read at once`;
+    }
+    const lines = gitStderr(err)
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const reason =
+      lines.find((line) => line.startsWith("fatal:")) ??
+      lines.find((line) => line.startsWith("error:")) ??
+      lines[0];
+    // Reads like the normal case, which `whyNoHistory` has ruled out.
+    if (reason?.startsWith("fatal: not a git repository (or any ")) {
+      return `git does not accept the .git in the vault's folder (${reason})`;
+    }
+    if (reason) return reason;
+    // Node's own message for a git that ran and failed is its whole command line.
+    const { code, signal } = err as { code?: unknown; signal?: unknown };
+    if (signal) return `git was stopped by ${String(signal)}`;
+    if (typeof code === "number") return `git exited with code ${code} and gave no reason`;
+    return err instanceof Error ? err.message : String(err);
   }
 
   /**
@@ -4365,12 +4477,12 @@ export class Vault {
       ...args,
     ];
     // Cheap insurance the measurements say we will not need.
-    return (await this.readGit(read, { maxBuffer: 32 * 1024 * 1024 })).toString("utf8");
+    return (await this.readGit(read, { maxBuffer: PATCH_LIMIT_MB * 1024 * 1024 })).toString("utf8");
   }
 
   /**
    * Run one git command that only reads, and return what it printed. Throws
-   * when it fails: `history()` decides what a failed read looks like, so that
+   * git's own error when it fails: `history()` decides what that means, so that
    * several runs behind one page cannot fail in different ways.
    */
   private async readGit(
@@ -4380,6 +4492,9 @@ export class Vault {
     // execFile takes an argv array, so there is no shell to inject into.
     const running = execFileAsync("git", [...HISTORY_CONFIG, ...args], {
       cwd: this.root,
+      // `whyNoHistory` reads git's messages, which are translated on some
+      // systems. What git prints about commits and files does not depend on it.
+      env: { ...process.env, LC_ALL: "C" },
       encoding: "buffer",
       // execFile's own default is 1 MB, and a read that passes the limit fails.
       // None by default: these are lists of files, and at most ID_BATCH item

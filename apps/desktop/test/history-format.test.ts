@@ -7,6 +7,7 @@ import {
   bodySummary,
   changeLine,
   displayValue,
+  emptyHistoryNote,
   entryLine,
   fallbackNote,
   fieldLabel,
@@ -132,4 +133,12 @@ test("commits group into calendar days without being re-sorted", () => {
     entry("2026-08-04T07:00:00+01:00", "3333333333"),
   ]);
   assert.equal(jumbled.length, 3);
+});
+
+test("an empty history says which case it is, and guesses none of them", () => {
+  assert.match(emptyHistoryNote("no-git"), /^Git is not installed/);
+  assert.match(emptyHistoryNote("not-a-repo"), /not a git repository/);
+  assert.match(emptyHistoryNote("no-commits"), /^Nothing has been committed/);
+  // Git answered, so neither a missing repository nor a missing commit is named.
+  assert.equal(emptyHistoryNote(undefined), "Nothing recorded for this item.");
 });
