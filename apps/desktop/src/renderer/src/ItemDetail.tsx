@@ -890,6 +890,9 @@ export function ItemDetail({
               });
             }}
           >
+            {/* No onAltered: this opens empty or on a draft it wrote itself, so
+                there is no file to protect, and Comment posts the draft as it
+                was typed, not as the editor would write it back. */}
             <RichEditor key={`${item.id}:${commentGeneration}`} value={comment} onChange={setComment} />
             <button className="btn" type="submit" disabled={!comment.trim()}>
               Comment

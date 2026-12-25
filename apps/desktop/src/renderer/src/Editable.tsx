@@ -329,6 +329,10 @@ export function Suggest({
  * those fall back to the raw box, saying why. Lossless or plain text, never
  * lossy.
  *
+ * That question is about the grammar. The editor's own document can still differ
+ * — `** bold** text` is written back with the space moved — so the loaded editor
+ * is asked too, and `onAltered` leads to the same raw box.
+ *
  * `editing` is the caller's state so the heading button can open the field
  * without reaching in here.
  */
@@ -353,7 +357,11 @@ export function EditableMarkdown({
   const [draft, setDraft] = useState(value);
   const ref = useRef<HTMLTextAreaElement | null>(null);
 
-  const rich = !source && isLosslessDescription(value);
+  // The text the rich editor could not hold as it is. Kept as the text rather
+  // than a flag, so another item or a change to this one is asked afresh.
+  const [altered, setAltered] = useState<string | null>(null);
+
+  const rich = !source && altered !== value && isLosslessDescription(value);
 
   useEffect(() => {
     if (!editing || rich) return;
@@ -369,7 +377,12 @@ export function EditableMarkdown({
 
   if (editing && rich) {
     return (
-      <RichEditor value={value} onCommit={commit} onCancel={() => setEditing(false)} />
+      <RichEditor
+        value={value}
+        onCommit={commit}
+        onCancel={() => setEditing(false)}
+        onAltered={() => setAltered(value)}
+      />
     );
   }
 
