@@ -164,10 +164,19 @@ the release after v0.14.0 (TV-128):
   the next vault, not of the one you wrote to. A `changed` event for the last
   vault can also still arrive after the next one has taken over.
 - **`opening` on a snapshot says which one it is of.** It is 1 for the first
-  vault a service opens and higher each time it opens one, the same folder again
-  included. Every snapshot of one opening has the same number. Compare it with
-  the last one you showed, and drop a snapshot whose number is lower. A number
-  can be missing from what you see, when an `open()` failed part-way.
+  vault a service opens and higher each time that service opens one, the same
+  folder again included. Every snapshot of one opening has the same number.
+  Compare it with the last one you showed from the same service, and drop a
+  snapshot whose number is lower. A number can be missing from what you see,
+  when an `open()` failed part-way.
+- **With more than one service, compare the service before the number.** The
+  number belongs to one `VaultService`, and each new one starts at 1 again. Keep
+  which service gave the snapshot you show. When you replace a service
+  (`close()` it and make a new one), take the new one's first snapshot although
+  its number may be lower, and drop whatever still arrives from the old one,
+  since a write or a `snapshot()` made before `close()` still resolves. With
+  several services shown side by side, keep a last number for each. Do not go
+  by `root` to tell services apart, as two can have the same folder open.
 - **With no vault open, a write rejects**, even if you call `open()` right after
   it. Wait for `open()` first.
 

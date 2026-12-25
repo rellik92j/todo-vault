@@ -34,9 +34,12 @@ export interface VaultSnapshot {
   /**
    * Which opening of a vault this is a snapshot of: 1 for the first vault the
    * service opened, and higher each time it opens one, the same folder again
-   * included. A snapshot with a lower number than one already shown is of a
-   * vault that has been left (TV-128). `VaultService` always sets it; it is
-   * optional because an older host did not.
+   * included. The number belongs to one service, and each new `VaultService`
+   * starts at 1 again. So among snapshots of one service, a lower number than
+   * one already shown is of a vault that has been left (TV-128); a host with
+   * more than one compares which service gave the snapshot first (EMBED.md,
+   * "Opening another vault"). `VaultService` always sets it; it is optional
+   * because an older host did not.
    */
   opening?: number;
   projects: ProjectSummary[];
