@@ -71,6 +71,17 @@ function inlineNodes(text: string): Inline[] {
 }
 
 /**
+ * A list item's whole line, with its text captured.
+ *
+ * A line ends at \n and nowhere else, but `.` also stops at a lone carriage
+ * return, U+2028 and U+2029, and a paste can bring any of them in. So the text
+ * is matched with the `s` flag, and the space after the marker leaves those
+ * three to the text rather than taking them for part of the marker.
+ */
+const BULLET_ITEM_RE = /^\s*[-*+][^\S\r\u2028\u2029]+(.*)$/s;
+const ORDERED_ITEM_RE = /^\s*\d+[.)][^\S\r\u2028\u2029]+(.*)$/s;
+
+/**
  * Parse a description body into blocks.
  *
  * The one place this departs from strict markdown: a newline inside a paragraph
@@ -85,9 +96,12 @@ export function parseDescription(markdown: string): Block[] {
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
   let i = 0;
 
+  // Called on a line its own pattern has matched, so it always takes at least
+  // that one. Deciding with a looser pattern than this reads with is how the
+  // loop below once came back to the same line forever.
   const flushList = (ordered: boolean): Block => {
     const items: Inline[][] = [];
-    const pattern = ordered ? /^\s*\d+[.)]\s+(.*)$/ : /^\s*[-*+]\s+(.*)$/;
+    const pattern = ordered ? ORDERED_ITEM_RE : BULLET_ITEM_RE;
     while (i < lines.length) {
       const m = pattern.exec(lines[i]);
       if (!m) break;
@@ -129,11 +143,11 @@ export function parseDescription(markdown: string): Block[] {
       continue;
     }
 
-    if (/^\s*[-*+]\s+/.test(line)) {
+    if (BULLET_ITEM_RE.test(line)) {
       blocks.push(flushList(false));
       continue;
     }
-    if (/^\s*\d+[.)]\s+/.test(line)) {
+    if (ORDERED_ITEM_RE.test(line)) {
       blocks.push(flushList(true));
       continue;
     }
