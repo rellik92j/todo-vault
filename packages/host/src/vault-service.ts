@@ -3,7 +3,7 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { isDeepStrictEqual } from "node:util";
 
-import chokidar, { type FSWatcher } from "chokidar";
+import { FSWatcher } from "chokidar";
 import { SCRATCH_DIR } from "todo-vault/constants";
 import {
   itemDependencies,
@@ -80,6 +80,31 @@ async function isDirectory(target: string): Promise<boolean> {
   } catch {
     // A missing path is not a directory; addAttachment reports it properly.
     return false;
+  }
+}
+
+/**
+ * A chokidar watcher that stays closed (TV-107).
+ *
+ * chokidar 4 and 5 finish a `stat` that was under way when `close()` was
+ * called, and if the file has gone they may `add()` its folder, to see it come
+ * back. `add()` reopens a closed watcher. When the folder has gone too it goes
+ * up to the nearest one that exists, so a vault deleted as its service closed
+ * left a watch on the folder above it, which kept the process running.
+ *
+ * chokidar 6 refuses `add()` after `close()` itself, so this can go once we are
+ * on it.
+ */
+class ClosableWatcher extends FSWatcher {
+  private stopped = false;
+
+  override add(...args: Parameters<FSWatcher["add"]>): FSWatcher {
+    return this.stopped ? this : super.add(...args);
+  }
+
+  override close(): Promise<void> {
+    this.stopped = true;
+    return super.close();
   }
 }
 
@@ -441,15 +466,13 @@ export class VaultService extends EventEmitter {
    * add plus unlink plus change in quick succession.
    */
   private startWatching(root: string): void {
-    const watcher = chokidar.watch(
-      [path.join(root, "items"), path.join(root, "projects"), path.join(root, SCRATCH_DIR)],
-      {
-        ignoreInitial: true,
-        // Temp files from writeFileAtomic are transient and never worth a reload.
-        ignored: (candidate) => candidate.includes(".tmp-"),
-        awaitWriteFinish: { stabilityThreshold: 120, pollInterval: 40 },
-      },
-    );
+    const watcher = new ClosableWatcher({
+      ignoreInitial: true,
+      // Temp files from writeFileAtomic are transient and never worth a reload.
+      ignored: (candidate) => candidate.includes(".tmp-"),
+      awaitWriteFinish: { stabilityThreshold: 120, pollInterval: 40 },
+    });
+    watcher.add([path.join(root, "items"), path.join(root, "projects"), path.join(root, SCRATCH_DIR)]);
 
     const onChange = (): void => {
       if (this.debounce) clearTimeout(this.debounce);
