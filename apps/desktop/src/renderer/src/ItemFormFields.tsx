@@ -48,7 +48,13 @@ export function ItemFormFields({
   // Same rule the detail panel keeps: the rich editor is offered only for text
   // it can write back unchanged. A Claude draft is the one thing here that can
   // arrive using formatting outside the grammar's single spelling of it.
-  const rich = !source && isLosslessDescription(values.description);
+  //
+  // `altered` is the generation whose text the loaded editor would have changed
+  // by itself. It stays set while that text is edited as markdown, so the box
+  // is not swapped mid-word, and a refill or the toggle asks again.
+  const [altered, setAltered] = useState<number | null>(null);
+  const rich =
+    !source && altered !== descriptionGeneration && isLosslessDescription(values.description);
 
   return (
     <>
@@ -203,7 +209,10 @@ export function ItemFormFields({
           <button
             type="button"
             className="add-btn"
-            onClick={() => setSource((v) => !v)}
+            onClick={() => {
+              setSource((v) => !v);
+              setAltered(null);
+            }}
             title="Edit the raw markdown"
           >
             {source ? "rich" : "source"}
@@ -218,6 +227,7 @@ export function ItemFormFields({
             value={values.description}
             onChange={(v) => set("description", v)}
             onSubmit={onSubmit}
+            onAltered={() => setAltered(descriptionGeneration)}
           />
         ) : (
           <>

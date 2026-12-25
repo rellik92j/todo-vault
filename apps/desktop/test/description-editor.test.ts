@@ -5,26 +5,24 @@
  * workspace. Core declares the document's shape for itself, as `EditorNode`,
  * and this is what says that shape is tiptap's.
  *
- * The extension list repeats RichEditor.tsx's, which is not exported.
+ * The extensions are RichEditor's own, and the last tests run them through a
+ * real editor, which needs no window until it is given an element.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { getSchema, type JSONContent } from "@tiptap/core";
-import { StarterKit } from "@tiptap/starter-kit";
-import { parseDescription, serializeDescription } from "todo-vault/description";
+import { Editor, getSchema, type JSONContent } from "@tiptap/core";
+import { isLosslessDescription, parseDescription, serializeDescription } from "todo-vault/description";
 import { blocksFromDoc, docFromBlocks, type EditorNode } from "todo-vault/description-editor";
 
-const schema = getSchema([
-  StarterKit.configure({
-    strike: false,
-    underline: false,
-    horizontalRule: false,
-    trailingNode: false,
-    heading: { levels: [1, 2, 3, 4, 5, 6] },
-    link: { openOnClick: false, autolink: false },
-  }),
-]);
+import {
+  documentFor,
+  EXTENSIONS,
+  markdownIn,
+  opensUnchanged,
+} from "../src/renderer/src/description-document.js";
+
+const schema = getSchema(EXTENSIONS);
 
 /** What the editor would hand back for a document it was given: checked, and with tiptap's own attributes. */
 function throughEditor(doc: EditorNode): JSONContent {
@@ -77,4 +75,51 @@ test("a document tiptap allows and the grammar cannot hold keeps its words", () 
     ],
   });
   assert.equal(serializeDescription(blocksFromDoc(doc)), "- first\n- second\n- quoted twice\n\n> third");
+});
+
+/** An editor as RichEditor opens it on this text, but for the window. */
+function opened(t: { after: (fn: () => void) => void }, source: string): Editor {
+  const editor = new Editor({ element: null, extensions: EXTENSIONS, content: documentFor(source) });
+  t.after(() => editor.destroy());
+  return editor;
+}
+
+for (const [name, source] of Object.entries(SOURCES)) {
+  test(`${name} opens unchanged, so the rich editor is offered`, (t) => {
+    const editor = opened(t, source);
+    assert.equal(opensUnchanged(editor, source), true);
+    assert.equal(markdownIn(editor), source);
+  });
+}
+
+// Each is lossless to the grammar, so nothing but the loaded editor can say no.
+const ALTERED: Record<string, string> = {
+  "a space at the edge of bold": "** bold** text",
+  "a space at the edge of italic": "*a *b",
+  "spaces at the edges of a link": "[ l ](https://x.y)",
+  "two bold runs side by side": "**a****b**",
+  "a space inside bold at the start of a bullet": "- ** a**",
+  "a lone carriage return in a bullet": "- a\rb",
+  "a line separator at the start of a bullet": "- \u2028a",
+};
+
+for (const [name, source] of Object.entries(ALTERED)) {
+  test(`${name} passes the grammar's check and is caught once loaded`, (t) => {
+    assert.equal(isLosslessDescription(source), true);
+    const editor = opened(t, source);
+    assert.equal(opensUnchanged(editor, source), false, markdownIn(editor));
+  });
+}
+
+test("nesting a list item, as Tab does, keeps every item's words", (t) => {
+  const editor = opened(t, "- first\n- second\n- third");
+  let inSecond = 0;
+  editor.state.doc.descendants((node, pos) => {
+    if (node.text === "second") inSecond = pos + 1;
+  });
+  editor.commands.setTextSelection(inSecond);
+  assert.equal(editor.commands.sinkListItem("listItem"), true);
+  // The control: the item really is nested, not left where it was.
+  assert.equal(editor.getJSON().content?.[0]?.content?.length, 2);
+  assert.equal(markdownIn(editor), "- first\n- second\n- third");
 });

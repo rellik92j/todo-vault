@@ -1,12 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import { EditorContent, useEditor, type Editor, type JSONContent } from "@tiptap/react";
-import { StarterKit } from "@tiptap/starter-kit";
-import {
-  parseDescription,
-  serializeDescription,
-  type Block,
-  type Inline,
-} from "todo-vault/description";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { EditorContent, useEditor, type Editor } from "@tiptap/react";
+
+import { documentFor, EXTENSIONS, markdownIn, opensUnchanged } from "./description-document";
 
 /**
  * A description, edited as formatting rather than as syntax.
@@ -16,35 +11,17 @@ import {
  * Jira push read. The editor is a way of typing into the document, not a second
  * copy of it.
  *
- * There is deliberately no markdown library here. The grammar lives in the
- * core's description.ts, shared with the ADF converter, and this maps TipTap's
- * document to and from that AST. A second markdown implementation in the
- * renderer is exactly the drift the core module exists to prevent.
+ * There is deliberately no markdown library here, and no mapping either. The
+ * grammar lives in the core's description.ts, shared with the ADF converter, and
+ * description-editor.ts beside it maps TipTap's document to and from that AST. A
+ * second implementation of either in the renderer is exactly the drift the core
+ * modules exist to prevent.
  *
- * Callers must check `isLosslessDescription` before mounting this. The mapping
- * below normalises — one spelling per construct — so on content that does not
+ * A caller whose text already exists in a file must check
+ * `isLosslessDescription` before mounting this, and pass `onAltered`. The
+ * mapping normalises — one spelling per construct — so on content that does not
  * already round-trip it would rewrite the file on the way out.
  */
-
-/** The subset the core grammar can express, and therefore all this may produce. */
-const EXTENSIONS = [
-  StarterKit.configure({
-    // Everything the grammar has no node for. Turned off at the schema rather
-    // than merely left off the toolbar: a paste, a keyboard shortcut or an
-    // input rule would otherwise create something the file cannot hold, and it
-    // would vanish on save with no way for anyone to see why.
-    strike: false,
-    underline: false,
-    horizontalRule: false,
-    // Appends a stray paragraph after a trailing block, which would serialize
-    // as blank lines the file never had.
-    trailingNode: false,
-    heading: { levels: [1, 2, 3, 4, 5, 6] },
-    // The renderer never navigates a link itself — the main process owns that,
-    // and its scheme allowlist is the reason why.
-    link: { openOnClick: false, autolink: false },
-  }),
-];
 
 const LINK_SCHEMES = ["http:", "https:", "mailto:"];
 
@@ -54,6 +31,7 @@ export function RichEditor({
   onCommit,
   onCancel,
   onSubmit,
+  onAltered,
 }: {
   value: string;
   /**
@@ -74,6 +52,13 @@ export function RichEditor({
    * is passed on. Called after `onCommit`, if there is one.
    */
   onSubmit?: () => void;
+  /**
+   * The editor has loaded `value` and would already write something else, so
+   * the caller should show the markdown instead. Called before the first paint,
+   * so this editor is never seen and nothing can have been typed into it.
+   * Omitted where there is no text of anyone's to protect.
+   */
+  onAltered?: () => void;
 }): React.JSX.Element {
   const [linkForm, setLinkForm] = useState<{ href: string; error: string | null } | null>(null);
   const linkRef = useRef<HTMLInputElement | null>(null);
@@ -88,16 +73,24 @@ export function RichEditor({
     // longer allows. The same rules are in index.css instead; without them a
     // run of spaces collapses while you type.
     injectCSS: false,
-    content: docFromBlocks(parseDescription(value)),
+    content: documentFor(value),
     editorProps: {
       // Reuses the read view's block styling, so the text does not change shape
       // between reading it and editing it.
       attributes: { class: "description prose rich-surface" },
     },
     ...(onChange
-      ? { onUpdate: ({ editor: e }) => onChange(serializeDescription(blocksFromDoc(e.getJSON()))) }
+      ? { onUpdate: ({ editor: e }) => onChange(markdownIn(e)) }
       : {}),
   });
+
+  // Once per editor, against the text it was opened with: from then on `value`
+  // follows the typing in a form, and a difference is somebody's edit.
+  const opened = useRef(value);
+  useLayoutEffect(() => {
+    if (editor && !opensUnchanged(editor, opened.current)) onAltered?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor]);
 
   useEffect(() => {
     if (linkForm) linkRef.current?.focus();
@@ -108,7 +101,7 @@ export function RichEditor({
   const commit = (): void => {
     if (settled.current || !onCommit) return;
     settled.current = true;
-    onCommit(serializeDescription(blocksFromDoc(editor.getJSON())));
+    onCommit(markdownIn(editor));
   };
 
   const cancel = (): void => {
@@ -272,186 +265,4 @@ function ToolButton({
       {label}
     </button>
   );
-}
-
-// ------------------------------------------------------- the AST, both ways
-
-function inlineToNodes(nodes: Inline[]): JSONContent[] {
-  return nodes.flatMap((node) => {
-    if (node.kind === "break") return [{ type: "hardBreak" }];
-    // ProseMirror rejects an empty text node outright.
-    if (!node.text) return [];
-    switch (node.kind) {
-      case "strong":
-        return [{ type: "text", text: node.text, marks: [{ type: "bold" }] }];
-      case "em":
-        return [{ type: "text", text: node.text, marks: [{ type: "italic" }] }];
-      case "code":
-        return [{ type: "text", text: node.text, marks: [{ type: "code" }] }];
-      case "link":
-        return [
-          { type: "text", text: node.text, marks: [{ type: "link", attrs: { href: node.href } }] },
-        ];
-      default:
-        return [{ type: "text", text: node.text }];
-    }
-  });
-}
-
-export function docFromBlocks(blocks: Block[]): JSONContent {
-  const content = blocks.map((block): JSONContent => {
-    switch (block.kind) {
-      case "heading":
-        return {
-          type: "heading",
-          attrs: { level: block.level },
-          content: inlineToNodes(block.content),
-        };
-      case "list":
-        return {
-          type: block.ordered ? "orderedList" : "bulletList",
-          content: block.items.map((item) => ({
-            type: "listItem",
-            content: [{ type: "paragraph", content: inlineToNodes(item) }],
-          })),
-        };
-      case "quote":
-        return {
-          type: "blockquote",
-          content: [{ type: "paragraph", content: inlineToNodes(block.content) }],
-        };
-      case "code":
-        return {
-          type: "codeBlock",
-          attrs: { language: block.language ?? null },
-          content: block.text ? [{ type: "text", text: block.text }] : [],
-        };
-      default:
-        return { type: "paragraph", content: inlineToNodes(block.content) };
-    }
-  });
-
-  // An empty document still needs somewhere to put the cursor.
-  return { type: "doc", content: content.length ? content : [{ type: "paragraph" }] };
-}
-
-/**
- * TipTap's text nodes back to inline runs.
- *
- * The grammar has no nesting — `**bold *and italic***` is not something
- * parseDescription can read back — so a run carrying two marks has to pick one.
- * The order below is by how much meaning each mark carries: a link is a
- * destination, code is a literal, and emphasis is the least of the three. The
- * dropped mark is visible immediately, because the field re-renders from what
- * was written rather than from what was on screen.
- */
-function nodesToInline(nodes: JSONContent[] | undefined): Inline[] {
-  const out: Inline[] = [];
-
-  /**
-   * A marked run with its surrounding spaces pushed outside the markers.
-   *
-   * Double-clicking or Ctrl+Shift+Right takes the trailing space with the word,
-   * which would write `**bold **text` or `[label ](url)text`. Our own parser
-   * reads both back, but CommonMark does not accept the first — a closing `**`
-   * may not follow whitespace — so every other tool that opens the file would
-   * show the asterisks instead of bold text. The space belongs to the sentence,
-   * not to the emphasis or the label.
-   */
-  const spaced = (text: string, make: (core: string) => Inline): void => {
-    const [, lead, core, trail] = /^(\s*)([\s\S]*?)(\s*)$/.exec(text) as RegExpExecArray;
-    if (lead) out.push({ kind: "text", text: lead });
-    if (core) out.push(make(core));
-    else if (!lead && trail) out.push({ kind: "text", text: trail });
-    if (core && trail) out.push({ kind: "text", text: trail });
-  };
-
-  for (const node of nodes ?? []) {
-    if (node.type === "hardBreak") {
-      out.push({ kind: "break" });
-      continue;
-    }
-    if (node.type !== "text" || !node.text) continue;
-
-    const marks = (node.marks ?? []).map((m) => m.type);
-    const href = node.marks?.find((m) => m.type === "link")?.attrs?.href as string | undefined;
-
-    // Inline code keeps its text verbatim — a space inside a code span is part
-    // of the literal, and it round-trips as written.
-    if (href) spaced(node.text, (text) => ({ kind: "link", text, href }));
-    else if (marks.includes("code")) out.push({ kind: "code", text: node.text });
-    else if (marks.includes("bold")) spaced(node.text, (text) => ({ kind: "strong", text }));
-    else if (marks.includes("italic")) spaced(node.text, (text) => ({ kind: "em", text }));
-    else out.push({ kind: "text", text: node.text });
-  }
-  return out;
-}
-
-/**
- * Flattens breaks to spaces for the two blocks that are one line by definition.
- *
- * Shift+Enter works anywhere in a ProseMirror document, including inside a
- * heading or a list item. Written out, that newline would end the block: the
- * second half of a heading would read back as a paragraph. Turning it into a
- * space keeps the words and loses only a line break that the file could not
- * have held anyway.
- */
-function oneLine(nodes: Inline[]): Inline[] {
-  return nodes.map((node) => (node.kind === "break" ? { kind: "text", text: " " } : node));
-}
-
-export function blocksFromDoc(doc: JSONContent): Block[] {
-  const blocks: Block[] = [];
-
-  for (const node of doc.content ?? []) {
-    switch (node.type) {
-      case "heading":
-        blocks.push({
-          kind: "heading",
-          level: (node.attrs?.level as number) ?? 1,
-          content: oneLine(nodesToInline(node.content)),
-        });
-        break;
-      case "bulletList":
-      case "orderedList":
-        blocks.push({
-          kind: "list",
-          ordered: node.type === "orderedList",
-          // A list item holds paragraphs; the grammar's items hold one line, so
-          // a hard-wrapped item flattens into a single run.
-          items: (node.content ?? []).map((item) =>
-            oneLine((item.content ?? []).flatMap((child) => nodesToInline(child.content))),
-          ),
-        });
-        break;
-      case "blockquote": {
-        // Several paragraphs in one quote become one quote with breaks in it,
-        // which is the only shape the grammar has for a multi-line quotation.
-        const content: Inline[] = [];
-        for (const child of node.content ?? []) {
-          if (content.length) content.push({ kind: "break" });
-          content.push(...nodesToInline(child.content));
-        }
-        blocks.push({ kind: "quote", content });
-        break;
-      }
-      case "codeBlock": {
-        const language = (node.attrs?.language as string | null) ?? undefined;
-        blocks.push({
-          kind: "code",
-          ...(language ? { language } : {}),
-          text: (node.content ?? []).map((c) => c.text ?? "").join(""),
-        });
-        break;
-      }
-      default: {
-        const content = nodesToInline(node.content);
-        // An empty paragraph is the cursor resting between blocks, not a block.
-        // Kept out, or every save would grow the file by a blank line.
-        if (content.length) blocks.push({ kind: "paragraph", content });
-      }
-    }
-  }
-
-  return blocks;
 }
