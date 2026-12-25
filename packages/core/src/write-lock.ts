@@ -54,7 +54,7 @@ export class WriteLockTimeoutError extends Error {
 
 /**
  * The lock could not be created: the vault's folder refuses it. Keeps the
- * `code` of the `mkdir` error, which callers tell the failure by.
+ * `code` of the error it was refused with, which callers tell the failure by.
  */
 export class WriteLockDeniedError extends Error {
   readonly code: string;
@@ -95,6 +95,10 @@ const MKDIR_ERROR_RETRIES = 3;
  * be scheduled again, which on a loaded machine can be far longer than the
  * quick retries (TV-142). Bounded well below `WRITE_LOCK_WAIT_MS`, since a
  * folder that lost its write permission meanwhile gives the same error.
+ *
+ * The same time is allowed for a stale lock that may not be renamed aside: in
+ * a folder that cannot be written to, `mkdir` says only that the lock is
+ * there, and the refused rename is what tells.
  */
 const LOCK_REMOVAL_WAIT_MS = 5_000;
 
@@ -129,6 +133,9 @@ export async function acquireWriteLock(
   let mkdirErrors = 0;
   let firstErrorAt = 0;
   let lockSeen = false;
+  // The same for refusals in a row to break a stale lock.
+  let breakRefusals = 0;
+  let firstRefusalAt = 0;
 
   for (let attempt = 0; ; attempt++) {
     try {
@@ -140,6 +147,7 @@ export async function acquireWriteLock(
       if (code !== "EEXIST") {
         if (hasCode(err, "EROFS")) throw new WriteLockDeniedError(lockPath, err as NodeJS.ErrnoException, false);
         if (!isPermissionError(err)) throw err;
+        breakRefusals = 0;
         if (mkdirErrors === 0) firstErrorAt = Date.now();
         mkdirErrors += 1;
         lockSeen ||= await lockIsThere(lockPath);
@@ -160,6 +168,15 @@ export async function acquireWriteLock(
     }
 
     const outcome = await breakIfStale(lockPath, staleMs);
+    if (typeof outcome === "object") {
+      if (breakRefusals === 0) firstRefusalAt = Date.now();
+      breakRefusals += 1;
+      if (breakRefusals > MKDIR_ERROR_RETRIES && Date.now() - firstRefusalAt >= LOCK_REMOVAL_WAIT_MS) {
+        throw new WriteLockDeniedError(lockPath, outcome.refused, true);
+      }
+    } else {
+      breakRefusals = 0;
+    }
     if (Date.now() >= deadline) throw new WriteLockTimeoutError(lockPath, waitMs);
     if (outcome === "broken") {
       // Gone or just broken: try again almost at once, but never in a tight loop.
@@ -275,7 +292,15 @@ function isPermissionError(err: unknown): boolean {
   return hasCode(err, "EPERM") || hasCode(err, "EACCES");
 }
 
-async function breakIfStale(lockPath: string, staleMs: number): Promise<"broken" | "held"> {
+/**
+ * `refused` is a stale lock that the folder's permissions, or a read-only file
+ * system, kept from being renamed. Any other failed rename means someone else
+ * dealt with the lock first.
+ */
+async function breakIfStale(
+  lockPath: string,
+  staleMs: number,
+): Promise<"broken" | "held" | { refused: NodeJS.ErrnoException }> {
   let stat;
   try {
     stat = await fs.stat(lockPath, { bigint: true });
@@ -287,7 +312,8 @@ async function breakIfStale(lockPath: string, staleMs: number): Promise<"broken"
   const aside = `${lockPath}.stale-${process.pid}-${randomUUID().slice(0, 8)}`;
   try {
     await fs.rename(lockPath, aside);
-  } catch {
+  } catch (err) {
+    if (isPermissionError(err) || hasCode(err, "EROFS")) return { refused: err as NodeJS.ErrnoException };
     return "held"; // another waiter broke it first, or it was released
   }
   const moved = await fs.stat(aside, { bigint: true }).catch(() => undefined);

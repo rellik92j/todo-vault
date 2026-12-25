@@ -593,7 +593,10 @@ process running 0.11.0 or older takes no lock, so while one writes the same
 vault, its writes can still revert fields; vendor a bundle with the lock
 before relying on it. No new export or file: the guard is inside core, and a
 write that cannot get the lock in 30 seconds rejects with a `VaultError` whose
-message names the lock.
+message names the lock. A write refused because the vault folder cannot be
+written to rejects with a plain `Error` instead, not a `VaultError`: its
+`code` is the errno name (`EPERM`, `EACCES` or `EROFS`), and after v0.15.0 its
+message names the folder.
 
 **A write to an item whose file cannot be read is refused**, from the release
 after v0.14.0 (TV-127). It rejects with core's `VaultError`, and nothing was

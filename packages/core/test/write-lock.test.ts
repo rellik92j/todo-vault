@@ -149,6 +149,80 @@ test("a wait shorter than the removal still ends when it said it would", async (
   assert.ok(Date.now() - started < 4000);
 });
 
+// In a folder that cannot be written to but has a lock in it, mkdir says only
+// EEXIST. What is refused is breaking the lock, once it is stale.
+
+async function staleLock(): Promise<string> {
+  const lock = await lockPath();
+  await fs.mkdir(lock);
+  const old = new Date(Date.now() - 60_000);
+  await fs.utimes(lock, old, old);
+  return lock;
+}
+
+test("a stale lock that may not be broken is refused in seconds, naming the folder", async (t) => {
+  const lock = await staleLock();
+  const rename = mock.method(fs, "rename", async () => {
+    throw errnoError("EPERM", "rename", lock);
+  });
+  t.after(() => rename.mock.restore());
+
+  const started = Date.now();
+  await assert.rejects(acquireWriteLock(lock), (err: unknown) => {
+    assert.equal((err as NodeJS.ErrnoException).code, "EPERM", String(err));
+    assert.ok((err as Error).message.includes(`the vault folder ${path.dirname(lock)} cannot be written to`));
+    return true;
+  });
+  const took = Date.now() - started;
+  assert.ok(took >= 4900 && took < 15_000, `about 5 s, not the 30 s lock wait: ${took} ms`);
+  await fs.access(lock); // left as it was
+
+  await assert.rejects(acquireWriteLock(lock, { waitMs: 300 }), WriteLockTimeoutError, "a shorter wait ends first");
+});
+
+test("a stale lock that may not be broken for a moment is broken once it may", async (t) => {
+  const lock = await staleLock();
+  const realRename = fs.rename.bind(fs);
+  const until = Date.now() + 1500;
+  let refused = 0;
+  const rename = mock.method(fs, "rename", async (...args: Parameters<typeof fs.rename>) => {
+    if (Date.now() < until) {
+      refused += 1;
+      throw errnoError("EPERM", "rename", lock);
+    }
+    return realRename(...args);
+  });
+  t.after(() => rename.mock.restore());
+
+  const release = await acquireWriteLock(lock);
+  assert.ok(refused > 3, `refused ${refused} times first`);
+  await release();
+  assert.deepEqual(await fs.readdir(path.dirname(lock)), [], "neither the lock nor the one set aside is left");
+});
+
+test("only refusals in a row to break a stale lock count, not ones with a live lock between", async (t) => {
+  const lock = await staleLock();
+  const realRename = fs.rename.bind(fs);
+  const started = Date.now();
+  let revived = false;
+  // Refused for 6 s in all, but at 3 s the lock is briefly a live holder's.
+  const rename = mock.method(fs, "rename", async (...args: Parameters<typeof fs.rename>) => {
+    const elapsed = Date.now() - started;
+    if (elapsed >= 6000) return realRename(...args);
+    if (elapsed >= 3000 && !revived) {
+      revived = true;
+      const now = new Date();
+      await fs.utimes(lock, now, now);
+    }
+    throw errnoError("EPERM", "rename", lock);
+  });
+  t.after(() => rename.mock.restore());
+
+  const release = await acquireWriteLock(lock, { staleMs: 500 });
+  assert.ok(revived);
+  await release();
+});
+
 for (const code of ["EPERM", "EACCES", "EROFS"]) {
   test(`a folder that cannot be written to (${code}) is refused at once, naming the folder`, async (t) => {
     const lock = await lockPath();
