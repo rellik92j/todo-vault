@@ -154,7 +154,8 @@ test("a damaged .git in the vault's own folder is not taken for a missing one", 
 
   const pointer = await Vault.init(await tmp());
   await fs.writeFile(path.join(pointer.root, ".git"), "gitdir: /nowhere/at/all\n");
-  await everyViewFails(pointer, "fatal: not a git repository");
+  // No more than that: git's own words for this one differ between versions.
+  await everyViewFails(pointer, "could not be read: fatal: ");
 });
 
 test("a vault folder that is gone fails the read, and is not taken for a missing git", async () => {
