@@ -5876,9 +5876,17 @@ file watcher plays no part (it is the desktop's, and only triggers reloads).
   naming the lock rather than writing unguarded. `mkdir` failing with
   anything but `EEXIST` is thrown after at most three quick retries (Windows
   reports EPERM for a directory mid-removal), so a read-only root fails at
-  once. A release retries a failed `rmdir` three times, since an antivirus or
-  indexer handle would otherwise leave a lock that stalls every writer until
-  it goes stale. No new dependency.
+  once. Three were too few on a loaded machine (TV-142), so once a waiter has
+  seen a lock, by `EEXIST` or by `stat`, it waits out up to 5 s of permission
+  errors in a row. A stale lock that may not be renamed aside gets the same
+  5 s: in an unwritable folder with a lock left in it, `mkdir` gives only
+  `EEXIST`, and the refused rename is the first sign. While that lock is not
+  yet stale it looks like a live holder's, so the refusal waits for that too.
+  A test directory beside the lock would tell the two causes apart for
+  certain, but would be litter in the vault after a crash. A release retries a
+  failed `rmdir` three times, since an antivirus or indexer handle would
+  otherwise leave a lock that stalls every writer until it goes stale. No new
+  dependency.
 
   The first version had no heartbeat. Review measured a full load of a copy
   of the agent vault (538 items, Windows) at 6-9 s idle and up to 66 s under
