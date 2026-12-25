@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { Editor, getSchema, type JSONContent } from "@tiptap/core";
+import { StarterKit } from "@tiptap/starter-kit";
 import { isLosslessDescription, parseDescription, serializeDescription } from "todo-vault/description";
 import { blocksFromDoc, docFromBlocks, type EditorNode } from "todo-vault/description-editor";
 
@@ -25,8 +26,8 @@ import {
 const schema = getSchema(EXTENSIONS);
 
 /** What the editor would hand back for a document it was given: checked, and with tiptap's own attributes. */
-function throughEditor(doc: EditorNode): JSONContent {
-  const node = schema.nodeFromJSON(doc);
+function throughEditor(doc: EditorNode, by = schema): JSONContent {
+  const node = by.nodeFromJSON(doc);
   node.check();
   return node.toJSON() as JSONContent;
 }
@@ -53,9 +54,11 @@ for (const [name, source] of Object.entries(SOURCES)) {
   });
 }
 
+// By tiptap's own schema: this app's refuses the document (flat-blocks.ts), but
+// another editor on the same mapping may not.
 test("a document tiptap allows and the grammar cannot hold keeps its words", () => {
   const p = (text: string): EditorNode => ({ type: "paragraph", content: [{ type: "text", text }] });
-  const doc = throughEditor({
+  const nested: EditorNode = {
     type: "doc",
     content: [
       {
@@ -73,7 +76,8 @@ test("a document tiptap allows and the grammar cannot hold keeps its words", () 
       },
       { type: "blockquote", content: [{ type: "orderedList", content: [{ type: "listItem", content: [p("third")] }] }] },
     ],
-  });
+  };
+  const doc = throughEditor(nested, getSchema([StarterKit]));
   assert.equal(serializeDescription(blocksFromDoc(doc)), "- first\n- second\n- quoted twice\n\n> third");
 });
 
@@ -110,16 +114,3 @@ for (const [name, source] of Object.entries(ALTERED)) {
     assert.equal(opensUnchanged(editor, source), false, markdownIn(editor));
   });
 }
-
-test("nesting a list item, as Tab does, keeps every item's words", (t) => {
-  const editor = opened(t, "- first\n- second\n- third");
-  let inSecond = 0;
-  editor.state.doc.descendants((node, pos) => {
-    if (node.text === "second") inSecond = pos + 1;
-  });
-  editor.commands.setTextSelection(inSecond);
-  assert.equal(editor.commands.sinkListItem("listItem"), true);
-  // The control: the item really is nested, not left where it was.
-  assert.equal(editor.getJSON().content?.[0]?.content?.length, 2);
-  assert.equal(markdownIn(editor), "- first\n- second\n- third");
-});

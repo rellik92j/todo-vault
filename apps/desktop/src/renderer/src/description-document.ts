@@ -3,6 +3,8 @@ import { StarterKit } from "@tiptap/starter-kit";
 import { parseDescription, serializeDescription } from "todo-vault/description";
 import { blocksFromDoc, docFromBlocks, type EditorNode } from "todo-vault/description-editor";
 
+import { FLAT_BLOCKS } from "./flat-blocks";
+
 /**
  * What RichEditor loads and what it writes, without the component, so the tests
  * can run the same extensions through a real editor with no window.
@@ -20,6 +22,9 @@ export const EXTENSIONS = [
     strike: false,
     underline: false,
     horizontalRule: false,
+    // Replaced below by ones that hold only lines, as the file does.
+    listItem: false,
+    blockquote: false,
     // Appends a stray paragraph after a trailing block, which would serialize
     // as blank lines the file never had.
     trailingNode: false,
@@ -28,6 +33,7 @@ export const EXTENSIONS = [
     // and its scheme allowlist is the reason why.
     link: { openOnClick: false, autolink: false },
   }),
+  ...FLAT_BLOCKS,
 ];
 
 /** The document to open the editor with. */
