@@ -10,6 +10,7 @@ import {
 import type { JiraExtraField, JiraMapState, JiraMappingChoice, JiraPersonLink, VaultIssueType } from "@shared/api";
 
 import { ExtraFields, PeopleLinks, convertedDefaults, newExtraField } from "./JiraMappingExtras";
+import { useVaultCalls } from "./vault-calls";
 
 const VAULT_TYPES: Array<[VaultIssueType, string]> = [
   ["epic", "Epic"],
@@ -44,6 +45,7 @@ const USUAL_NAMES: Record<VaultIssueType, string[]> = {
  * `baseUrl`, `auth` and `cloudId` from the verified credential.
  */
 export function JiraMapping({ vaultPeople }: { vaultPeople: string[] }): React.JSX.Element {
+  const calls = useVaultCalls();
   const [map, setMap] = useState<JiraMapState | null>(null);
   const [projectKey, setProjectKey] = useState("");
   const [meta, setMeta] = useState<ProjectMeta | null>(null);
@@ -65,7 +67,7 @@ export function JiraMapping({ vaultPeople }: { vaultPeople: string[] }): React.J
 
   useEffect(() => {
     let live = true;
-    void window.vault.jiraLoadMap().then((result) => {
+    void calls.jiraLoadMap().then((result) => {
       if (!live) return;
       if (!result.ok) {
         setError(result.message);
@@ -101,7 +103,7 @@ export function JiraMapping({ vaultPeople }: { vaultPeople: string[] }): React.J
     setProjectKey(loaded.projectKey);
     // Main now has this project's create screens, so the saved map can be
     // checked against them before anything is changed.
-    void window.vault.jiraLoadMap().then((fresh) => {
+    void calls.jiraLoadMap().then((fresh) => {
       if (fresh.ok) setMap(fresh.value);
     });
     // Keep a mapped type the project still has. Otherwise guess by the usual
@@ -151,7 +153,7 @@ export function JiraMapping({ vaultPeople }: { vaultPeople: string[] }): React.J
     setBusy("save");
     setError(null);
     setSaved(false);
-    const result = await window.vault.jiraSaveMap({
+    const result = await calls.jiraSaveMap({
       projectKey: meta.projectKey,
       issueTypes: types,
       fields,

@@ -12,6 +12,7 @@ import {
   timeOfDay,
   truncate,
 } from "./history-format";
+import { useVaultCalls } from "./vault-calls";
 
 /** One page. The core caps `limit` at 100 and the vault will reach thousands. */
 const PAGE = 25;
@@ -225,6 +226,7 @@ export function History({
   liveKeys: Set<string>;
   onSelect: (key: string) => void;
 }): React.JSX.Element {
+  const calls = useVaultCalls();
   /*
     Pages accumulate rather than one growing `limit`: the core caps a request at
     100 commits and this vault will reach thousands.
@@ -263,7 +265,7 @@ export function History({
   useEffect(() => {
     let live = true;
     setLoading(true);
-    void window.vault
+    void calls
       .getHistory({
         project: project ?? undefined,
         offset: (pageCount - 1) * PAGE,

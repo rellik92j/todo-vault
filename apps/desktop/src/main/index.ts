@@ -1,7 +1,17 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promises as fs } from "node:fs";
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  shell,
+  type MessageBoxOptions,
+  type MessageBoxReturnValue,
+  type OpenDialogOptions,
+  type OpenDialogReturnValue,
+} from "electron";
 
 import {
   fetchProjectMeta,
@@ -46,7 +56,7 @@ import {
   type StoredJiraCredential,
 } from "./jira-credential.js";
 import { mapState, mappingEdits, normaliseProjectKey } from "./jira-mapping.js";
-import { markInSync, previewPush, resolveUncertain, runPush } from "./jira-push.js";
+import { markInSync, previewPush, pushRunning, resolveUncertain, runPush } from "./jira-push.js";
 import { CLAUDE_MODEL, draftItem } from "./claude.js";
 import { attachZoomShortcuts, restoreZoom } from "./zoom.js";
 import { applySavedTheme, applyTheme, backgroundColor, currentTheme } from "./theme.js";
@@ -55,6 +65,8 @@ import { isInAppNavigation } from "./navigation.js";
 import { closeWithin } from "./close-within.js";
 import { openAttachmentRefusal, openPathRefusal } from "./open-path-check.js";
 import { APP_NAME } from "../shared/app-name.js";
+import { OtherVaultError, assertOpenVault } from "./vault-guard.js";
+import { switchVault } from "./vault-switch.js";
 
 const service = new VaultService();
 let mainWindow: BrowserWindow | undefined;
@@ -132,9 +144,63 @@ function handle<A extends unknown[], T>(
       // through to err.message for everything that is not a zod error.
       const message = formatZodError(err);
       console.error(`[main] ${channel} failed:`, message);
-      return { ok: false, message };
+      return { ok: false, message, ...(err instanceof OtherVaultError ? { code: err.code } : {}) };
     }
   });
+}
+
+/**
+ * `handle` for a call that touches a vault. The preload sends the vault it is
+ * for first, or null when the caller did not say, and it is refused if another
+ * one is open. See vault-guard.ts.
+ *
+ * `check` is for a handler that waits for something before it calls the
+ * service: another vault may have been opened meanwhile, so it asks again.
+ */
+function handleVault<A extends unknown[], T>(
+  channel: string,
+  fn: (check: () => void, ...args: A) => Promise<T> | T,
+): void {
+  handle(channel, (meant: string | null, ...args: A) => {
+    const check = (): void => assertOpenVault(service.root, meant);
+    check();
+    return fn(check, ...args);
+  });
+}
+
+/** Set while a vault is being opened, so that a push does not start in the middle of it. */
+let switching = false;
+
+/**
+ * Every way the window opens a vault comes through here: one at a time, not
+ * during a Jira push, and remembered for the next launch.
+ */
+async function openInstead(open: () => Promise<VaultSnapshot>): Promise<VaultSnapshot> {
+  if (pushRunning()) {
+    throw new Error("A push to Jira is running. Open another vault once it has finished.");
+  }
+  if (switching) throw new Error("Another vault is being opened already.");
+  switching = true;
+  try {
+    const snapshot = await switchVault(service, open);
+    await rememberVault(snapshot.root);
+    return snapshot;
+  } finally {
+    switching = false;
+  }
+}
+
+/** Modal to the window, so nothing can be typed into a view that is about to be replaced. */
+function showOpenDialog(options: OpenDialogOptions): Promise<OpenDialogReturnValue> {
+  return mainWindow && !mainWindow.isDestroyed()
+    ? dialog.showOpenDialog(mainWindow, options)
+    : dialog.showOpenDialog(options);
+}
+
+function showMessageBox(options: MessageBoxOptions): Promise<MessageBoxReturnValue> {
+  return mainWindow && !mainWindow.isDestroyed()
+    ? dialog.showMessageBox(mainWindow, options)
+    : dialog.showMessageBox(options);
 }
 
 function createWindow(): void {
@@ -266,7 +332,7 @@ function registerHandlers(): void {
   );
 
   handle<[], MaybeSnapshot>(CHANNELS.chooseVault, async () => {
-    const result = await dialog.showOpenDialog({
+    const result = await showOpenDialog({
       title: "Choose a vault folder",
       properties: ["openDirectory", "createDirectory"],
       buttonLabel: "Open vault",
@@ -274,11 +340,7 @@ function registerHandlers(): void {
     if (result.canceled || !result.filePaths[0]) return null;
 
     const root = result.filePaths[0];
-    if (await VaultService.looksLikeVault(root)) {
-      const snapshot = await service.open(root);
-      await rememberVault(root);
-      return snapshot;
-    }
+    if (await VaultService.looksLikeVault(root)) return openInstead(() => service.open(root));
 
     // Not a vault. Offer to make one rather than dead-ending on an error.
     const empty = await VaultService.isEmptyish(root);
@@ -287,7 +349,7 @@ function registerHandlers(): void {
     // rather than offered and left to fail. The banner explains that case
     // once the vault is open.
     const offerHistory = await gitOnPath();
-    const choice = await dialog.showMessageBox({
+    const choice = await showMessageBox({
       type: "question",
       title: "Not a vault yet",
       message: `${path.basename(root)} has no items/ folder, so it is not a vault.`,
@@ -303,9 +365,9 @@ function registerHandlers(): void {
     });
     if (choice.response !== 0) return null;
 
-    await service.init(root);
-    await rememberVault(root);
-    if (offerHistory && choice.checkboxChecked) {
+    return openInstead(async () => {
+      const made = await service.init(root);
+      if (!offerHistory || !choice.checkboxChecked) return made;
       // Anything short of `done` (no identity yet, or an ignoring outer repo)
       // shows up as the banner, which offers the same action with room for the
       // two fields and the explanation a message box has no space for. A
@@ -315,30 +377,22 @@ function registerHandlers(): void {
       } catch (err) {
         console.error("[main] turning on history for a new vault failed:", err);
       }
-    }
-    return service.snapshot();
+      return service.snapshot();
+    });
   });
 
-  handle<[string], MaybeSnapshot>(CHANNELS.openVault, async (root) => {
-    const snapshot = await service.open(root);
-    await rememberVault(root);
-    return snapshot;
-  });
+  handle<[string], MaybeSnapshot>(CHANNELS.openVault, (root) => openInstead(() => service.open(root)));
 
-  handle<[string], MaybeSnapshot>(CHANNELS.initVault, async (root) => {
-    const snapshot = await service.init(root);
-    await rememberVault(root);
-    return snapshot;
-  });
+  handle<[string], MaybeSnapshot>(CHANNELS.initVault, (root) => openInstead(() => service.init(root)));
 
   handle<[], MaybeSnapshot>(CHANNELS.reload, async () =>
     service.isOpen ? await service.reload() : null,
   );
 
-  handle(CHANNELS.listItems, (filter: Record<string, unknown>) => service.listItems(filter ?? {}));
-  handle(CHANNELS.getAgenda, (scope: AgendaScope) => service.getAgenda(scope));
-  handle(CHANNELS.getRelated, (key: string) => service.getRelated(key));
-  handle(CHANNELS.getHistory, (query: HistoryQuery) => service.getHistory(query ?? {}));
+  handleVault(CHANNELS.listItems, (_check, filter: Record<string, unknown>) => service.listItems(filter ?? {}));
+  handleVault(CHANNELS.getAgenda, (_check, scope: AgendaScope) => service.getAgenda(scope));
+  handleVault(CHANNELS.getRelated, (_check, key: string) => service.getRelated(key));
+  handleVault(CHANNELS.getHistory, (_check, query: HistoryQuery) => service.getHistory(query ?? {}));
   handle(CHANNELS.getSuggestedVault, () => suggestedVault());
 
   handle<[], ThemePreference>(CHANNELS.getTheme, () => currentTheme());
@@ -356,150 +410,151 @@ function registerHandlers(): void {
   // --------------------------------------------------------------- mutations
   // Each returns a fresh snapshot so the renderer replaces rather than merges.
 
-  handle(CHANNELS.createItem, async (input: unknown) => {
+  handleVault(CHANNELS.createItem, async (_check, input: unknown) => {
     const item = await service.createItem(input);
     return { snapshot: await service.snapshot(), key: item.key };
   });
 
-  handle(CHANNELS.updateItem, async (key: string, patch: unknown) => {
+  handleVault(CHANNELS.updateItem, async (_check, key: string, patch: unknown) => {
     await service.updateItem(key, patch);
     return service.snapshot();
   });
 
-  handle(CHANNELS.updateItems, async (keys: string[], patch: unknown) => {
+  handleVault(CHANNELS.updateItems, async (_check, keys: string[], patch: unknown) => {
     const { updated, skipped } = await service.updateItems(keys, patch);
     return { snapshot: await service.snapshot(), updated: updated.length, skipped };
   });
 
-  handle(CHANNELS.transitionItem, async (key: string, status: Status) => {
+  handleVault(CHANNELS.transitionItem, async (_check, key: string, status: Status) => {
     await service.transition(key, status);
     return service.snapshot();
   });
 
-  handle(CHANNELS.tickItem, async (key: string, on: string | undefined, undo: boolean) => {
+  handleVault(CHANNELS.tickItem, async (_check, key: string, on: string | undefined, undo: boolean) => {
     await service.tick(key, on, undo === true);
     return service.snapshot();
   });
 
-  handle(
+  handleVault(
     CHANNELS.moveItem,
-    async (key: string, position: { after?: string; before?: string }) => {
+    async (_check, key: string, position: { after?: string; before?: string }) => {
       await service.moveItem(key, position);
       return service.snapshot();
     },
   );
 
-  handle(CHANNELS.addComment, async (key: string, body: string) => {
+  handleVault(CHANNELS.addComment, async (_check, key: string, body: string) => {
     await service.addComment(key, body);
     return service.snapshot();
   });
 
-  handle(
+  handleVault(
     CHANNELS.addLink,
-    async (key: string, link: { type: string; target: string; label?: string }) => {
+    async (_check, key: string, link: { type: string; target: string; label?: string }) => {
       await service.addLink(key, link);
       return service.snapshot();
     },
   );
 
-  handle(CHANNELS.removeLink, async (key: string, link: LinkRow) => {
+  handleVault(CHANNELS.removeLink, async (_check, key: string, link: LinkRow) => {
     await service.removeLink(key, link);
     return service.snapshot();
   });
 
-  handle(CHANNELS.relabelLink, async (key: string, link: LinkRow, newLabel: string) => {
+  handleVault(CHANNELS.relabelLink, async (_check, key: string, link: LinkRow, newLabel: string) => {
     await service.relabelLink(key, link, newLabel);
     return service.snapshot();
   });
 
-  handle(CHANNELS.attachViaDialog, async (key: string, copy: boolean) => {
-    const result = await dialog.showOpenDialog({
+  handleVault(CHANNELS.attachViaDialog, async (check, key: string, copy: boolean) => {
+    const result = await showOpenDialog({
       title: copy ? "Attach a copy" : "Link a file, leaving it where it is",
       properties: ["openFile", "multiSelections"],
       buttonLabel: copy ? "Copy in" : "Link",
     });
     if (result.canceled || !result.filePaths.length) return null;
+    check();
     await service.attachPaths(key, result.filePaths, copy);
     return service.snapshot();
   });
 
-  handle(CHANNELS.attachPaths, async (key: string, paths: string[], copy: boolean) => {
+  handleVault(CHANNELS.attachPaths, async (_check, key: string, paths: string[], copy: boolean) => {
     // `downgradeSynced` is on here and off in the dialog handler above: see
     // VaultService.attachPaths for why a drop and a picker differ.
     const { linkedInstead, skippedNoPath } = await service.attachPaths(key, paths, copy, true);
     return { snapshot: await service.snapshot(), linkedInstead, skippedNoPath };
   });
 
-  handle(CHANNELS.deleteItem, async (key: string, cascade: boolean) => {
+  handleVault(CHANNELS.deleteItem, async (_check, key: string, cascade: boolean) => {
     const trashed = await service.deleteItem(key, cascade);
     return { snapshot: await service.snapshot(), trashed };
   });
 
-  handle(CHANNELS.restoreItem, async (file: string) => {
+  handleVault(CHANNELS.restoreItem, async (_check, file: string) => {
     await service.restoreItem(file);
     return service.snapshot();
   });
 
-  handle(CHANNELS.listTrash, () => service.listTrash());
+  handleVault(CHANNELS.listTrash, () => service.listTrash());
 
   // The scratch pad. Notes are not items: no keys, no projects, nothing for the
   // Jira push to see. The snapshot carries the list, so a write answers with a
   // snapshot like every other mutation and the sidebar updates from it.
-  handle(CHANNELS.listScratch, () => service.listScratch());
-  handle(CHANNELS.addScratch, async (text: string) => {
+  handleVault(CHANNELS.listScratch, () => service.listScratch());
+  handleVault(CHANNELS.addScratch, async (_check, text: string) => {
     const note = await service.addScratch(text);
     return { snapshot: await service.snapshot(), note };
   });
-  handle(CHANNELS.updateScratch, async (id: string, text: string) => {
+  handleVault(CHANNELS.updateScratch, async (_check, id: string, text: string) => {
     const note = await service.updateScratch(id, text);
     return { snapshot: await service.snapshot(), note };
   });
-  handle(CHANNELS.removeScratch, async (id: string) => {
+  handleVault(CHANNELS.removeScratch, async (_check, id: string) => {
     const removed = await service.removeScratch(id);
     return { snapshot: await service.snapshot(), removed };
   });
-  handle(CHANNELS.listTrashedScratch, () => service.listTrashedScratch());
-  handle(CHANNELS.promoteScratch, async (id: string, input: CreateItemInput, keep: boolean) => {
+  handleVault(CHANNELS.listTrashedScratch, () => service.listTrashedScratch());
+  handleVault(CHANNELS.promoteScratch, async (_check, id: string, input: CreateItemInput, keep: boolean) => {
     const item = await service.promoteScratch(id, input, keep === true);
     return { snapshot: await service.snapshot(), item };
   });
-  handle(CHANNELS.restoreScratch, async (file: string) => {
+  handleVault(CHANNELS.restoreScratch, async (_check, file: string) => {
     const note = await service.restoreScratch(file);
     return { snapshot: await service.snapshot(), note };
   });
 
-  handle(
+  handleVault(
     CHANNELS.createProject,
-    async (input: { key: string; name: string; description?: string }) => {
+    async (_check, input: { key: string; name: string; description?: string }) => {
       await service.createProject(input);
       return service.snapshot();
     },
   );
 
-  handle(CHANNELS.updateProject, async (key: string, patch: unknown) => {
+  handleVault(CHANNELS.updateProject, async (_check, key: string, patch: unknown) => {
     await service.updateProject(key, patch);
     return service.snapshot();
   });
 
-  handle(
+  handleVault(
     CHANNELS.moveProject,
-    async (key: string, position: { after?: string; before?: string }) => {
+    async (_check, key: string, position: { after?: string; before?: string }) => {
       await service.moveProject(key, position);
       return service.snapshot();
     },
   );
 
-  handle(CHANNELS.hideProject, async (key: string) => {
+  handleVault(CHANNELS.hideProject, async (_check, key: string) => {
     await service.hideProject(key);
     return service.snapshot();
   });
 
-  handle(CHANNELS.unhideProject, async (key: string) => {
+  handleVault(CHANNELS.unhideProject, async (_check, key: string) => {
     await service.unhideProject(key);
     return service.snapshot();
   });
 
-  handle(CHANNELS.turnOnHistory, async (options: TurnOnHistoryOptions) => {
+  handleVault(CHANNELS.turnOnHistory, async (_check, options: TurnOnHistoryOptions) => {
     const result = await service.turnOnHistory(options ?? {});
     return { result, snapshot: await service.snapshot() };
   });
@@ -551,7 +606,7 @@ function registerHandlers(): void {
   // The mapping. Reads go to Jira with the stored credential. The save goes
   // to the vault's jira-map.yaml, queued and committed like any other write.
 
-  handle(CHANNELS.jiraLoadMap, async (): Promise<JiraMapState> => {
+  handleVault(CHANNELS.jiraLoadMap, async (): Promise<JiraMapState> => {
     const root = service.root;
     if (!root) throw new Error("Open a vault first: the Jira mapping lives in it.");
     const file = jiraMapPath(root);
@@ -572,8 +627,9 @@ function registerHandlers(): void {
     return meta;
   });
 
-  handle(CHANNELS.jiraSaveMap, async (choice: JiraMappingChoice) => {
+  handleVault(CHANNELS.jiraSaveMap, async (check, choice: JiraMappingChoice) => {
     const stored = await requireJiraCredential();
+    check();
     const map = await service.saveJiraMap((current) => mappingEdits(choice, stored, current));
     return mapState(map, mappingMetaFor(stored.site));
   });
@@ -617,27 +673,29 @@ function registerHandlers(): void {
 
   // The push. Keys and ask values in, a preview or an outcome out; the
   // credential stays in main. See jira-push.ts.
-  handle(CHANNELS.jiraPreviewPush, (keys: string[], askValues: Record<string, unknown>) =>
+  handleVault(CHANNELS.jiraPreviewPush, (_check, keys: string[], askValues: Record<string, unknown>) =>
     previewPush(service, keys, askValues ?? {}),
   );
 
-  handle(CHANNELS.jiraPush, (keys: string[], askValues: Record<string, unknown>, updateFields: Record<string, JiraUpdateChoice>) =>
-    runPush(service, keys, askValues ?? {}, updateFields ?? {}, (progress) => {
+  handleVault(CHANNELS.jiraPush, (_check, keys: string[], askValues: Record<string, unknown>, updateFields: Record<string, JiraUpdateChoice>) => {
+    if (switching) throw new Error("Another vault is being opened. Push once it is open.");
+    return runPush(service, keys, askValues ?? {}, updateFields ?? {}, (progress) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send(CHANNELS.jiraPushProgress, progress);
       }
-    }),
-  );
+    });
+  });
 
-  handle(CHANNELS.jiraMarkInSync, (localKey: string) => markInSync(service, localKey));
+  handleVault(CHANNELS.jiraMarkInSync, (_check, localKey: string) => markInSync(service, localKey));
 
-  handle(CHANNELS.jiraResolveUncertain, (localKey: string, jiraKey: string | null) =>
+  handleVault(CHANNELS.jiraResolveUncertain, (_check, localKey: string, jiraKey: string | null) =>
     resolveUncertain(service, localKey, jiraKey),
   );
 
-  handle(CHANNELS.draftItem, async (prompt: string, defaultProject: string | null) => {
+  handleVault(CHANNELS.draftItem, async (check, prompt: string, defaultProject: string | null) => {
     if (!service.isOpen) throw new Error("Open a vault before drafting.");
     const snapshot = await service.snapshot();
+    check();
 
     // The categories and labels already in the vault are passed in so a draft
     // reuses the user's own vocabulary instead of inventing a parallel one.
@@ -651,9 +709,9 @@ function registerHandlers(): void {
     });
   });
 
-  handle(
+  handleVault(
     CHANNELS.revealPath,
-    async (target: { kind: "item" | "attachment" | "vault"; value?: string }) => {
+    async (_check, target: { kind: "item" | "attachment" | "vault"; value?: string }) => {
       if (!service.root) throw new Error("No vault is open");
 
       if (target.kind === "vault") {
@@ -683,9 +741,9 @@ function registerHandlers(): void {
     },
   );
 
-  handle(
+  handleVault(
     CHANNELS.openTarget,
-    async (target: { kind: "attachment" | "file" | "folder" | "external"; value: string }) => {
+    async (_check, target: { kind: "attachment" | "file" | "folder" | "external"; value: string }) => {
       if (target.kind === "external") {
         const decision = classifyOpen({ kind: "external", value: target.value });
         if (!decision.allowed) throw new Error(decision.reason);

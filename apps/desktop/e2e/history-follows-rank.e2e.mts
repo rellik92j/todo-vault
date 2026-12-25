@@ -9,7 +9,8 @@
  * agent would do through the MCP server, so that the field keeps the focus.
  *
  * The list on screen is kept during a re-read, so the last scenario checks that
- * it is not kept for another vault's item with the same key.
+ * it is not kept for another vault's item with the same key. A switch closes the
+ * panel (TV-128), so that item is opened there again.
  *
  * One app, but each scenario gets a project of its own and a reloaded window,
  * so one that fails does not fail the rest. The vault switch goes last, since
@@ -222,11 +223,11 @@ describe("an open item's history follows its rank", { concurrency: 1 }, () => {
     }, otherRoot);
     await page.getByRole("button", { name: "Switch", exact: true }).click();
 
-    await eventually(
-      "the panel shows the other vault's item",
-      () => panel(page).locator(".detail-summary").innerText(),
-      (text) => text === "Same key, other vault",
-    );
+    await card(page, first).filter({ hasText: "Same key, other vault" }).waitFor();
+    assert.equal(await panel(page).count(), 0, "the open item closes with its vault");
+    await openCard(page, first);
+    assert.equal(await panel(page).locator(".detail-summary").innerText(), "Same key, other vault");
+    await panel(page).getByRole("button", { name: "show", exact: true }).click();
     await panel(page).getByText("Reading the git log…").waitFor({ timeout: 5_000 });
     assert.equal(await panel(page).locator(".history-entry").count(), 0);
 

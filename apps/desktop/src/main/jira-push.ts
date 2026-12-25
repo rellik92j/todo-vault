@@ -62,6 +62,7 @@ import { choicesFor } from "../shared/jira-choices.js";
 import { fieldName, namedFieldErrors } from "./jira-names.js";
 import { parseStoredCredential } from "./jira-credential.js";
 import { getSecret } from "./secrets.js";
+import { assertOpenVault } from "./vault-guard.js";
 
 // ---------------------------------------------------------------- journal
 
@@ -193,6 +194,7 @@ async function planFor(
   askValues: Record<string, unknown>,
 ): Promise<{ plan: JiraPushPlan; items: Map<string, Item> }> {
   const pending = new Set((await uncertainAttempts(ctx.root)).map((a) => a.localKey));
+  assertOpenVault(service.root, ctx.root);
   return service.read((vault) => {
     const items = new Map(keys.map((key) => [key, vault.getItem(key)]));
     const sendable = [...items.values()].filter((item) => !pending.has(item.key));
@@ -232,6 +234,7 @@ async function readUpdates(
   ctx: PushContext,
   keys: string[],
 ): Promise<{ read: ReadUpdate[]; problems: Array<{ localKey: string; message: string }>; warnings: string[] }> {
+  assertOpenVault(service.root, ctx.root);
   const { updates, warnings, summaries } = await service.read((vault) => {
     const items = keys.map((key) => vault.getItem(key));
     return { ...buildUpdatePlan(items, ctx.map, vault), summaries: new Map(items.map((i) => [i.key, i.summary])) };
@@ -355,6 +358,15 @@ export async function previewPush(
 // ------------------------------------------------------------------- push
 
 let running = false;
+
+/**
+ * Whether a push is under way. Main opens no other vault until it is done: the
+ * keys Jira hands out are stamped on items as they arrive, and they belong on
+ * the items they were made from.
+ */
+export function pushRunning(): boolean {
+  return running;
+}
 
 export async function runPush(
   service: VaultService,
@@ -514,6 +526,8 @@ export async function markInSync(service: VaultService, localKey: string): Promi
     const fields = found.diff.changes.map((c) => c.name).join(", ");
     throw new Error(`${found.update.jiraKey} no longer matches ${localKey}: ${fields} differ. Push again to update it.`);
   }
+  // Jira has been asked since, and another vault may have been opened.
+  assertOpenVault(service.root, ctx.root);
   await service.markPushed(localKey, found.update.jiraKey, found.update.jiraId);
 }
 

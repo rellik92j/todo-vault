@@ -3,6 +3,7 @@ import type { ScratchNote } from "todo-vault";
 
 import { PastePrompt } from "./PastePrompt";
 import { SIDEBAR_NOTES, firstLine, noteCount, shortAge } from "./scratch";
+import { useDraft } from "./drafts";
 import { usePasteSplit } from "./usePasteSplit";
 
 /**
@@ -43,7 +44,7 @@ export function ScratchSection({
   /** The "+ new" button. On the page itself App focuses the page's own box. */
   onNew: () => void;
 }): React.JSX.Element {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useDraft("sidebarNote");
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const paste = usePasteSplit({ draft, setDraft, addNotes: onAddMany });

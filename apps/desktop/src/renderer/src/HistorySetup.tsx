@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { GitStatus, TurnOnHistoryOptions, TurnOnHistoryResult } from "todo-vault";
+import { useVaultCalls } from "./vault-calls";
 
 const GIT_DOWNLOAD = "https://git-scm.com/downloads";
 
@@ -26,6 +27,7 @@ export function HistorySetup({
     options: TurnOnHistoryOptions,
   ) => Promise<{ error: string | null; result: TurnOnHistoryResult | null }>;
 }): React.JSX.Element {
+  const calls = useVaultCalls();
   const [askIdentity, setAskIdentity] = useState(false);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -38,7 +40,7 @@ export function HistorySetup({
       <div className="history-setup">
         <button
           className="btn"
-          onClick={() => void window.vault.openTarget({ kind: "external", value: GIT_DOWNLOAD })}
+          onClick={() => void calls.openTarget({ kind: "external", value: GIT_DOWNLOAD })}
         >
           Get git
         </button>

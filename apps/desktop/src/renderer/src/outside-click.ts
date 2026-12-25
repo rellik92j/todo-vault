@@ -57,9 +57,10 @@ export function outsideClickAction(input: OutsideClickInput): OutsideClickAction
 
   if (input.target === "control") return "ignore";
 
-  // Switching to another item unmounts the comment box's text exactly as
-  // closing does, so the same guard applies. With nothing unsent, the item's
-  // own click handler switches the panel as it always has.
+  // Switching to another item takes the comment out of sight, so the same
+  // guard applies, though the text now waits with its own item (drafts.ts).
+  // With nothing unsent, the item's own click handler switches the panel as it
+  // always has.
   if (input.target === "item") return input.unsentComment ? "stay" : "ignore";
 
   if (input.unsentComment) return "stay";

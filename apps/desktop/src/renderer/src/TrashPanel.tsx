@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { ScratchTrashEntry, TrashEntry } from "todo-vault";
+import { useVaultCalls } from "./vault-calls";
 
 /**
  * What is recoverable.
@@ -18,12 +19,13 @@ export function TrashPanel({
   /** Puts a trashed scratch note back, by the filename listTrashedScratch reported. */
   onRestoreNote: (file: string) => Promise<void>;
 }): React.JSX.Element {
+  const calls = useVaultCalls();
   const [entries, setEntries] = useState<TrashEntry[] | null>(null);
   const [notes, setNotes] = useState<ScratchTrashEntry[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const load = (): void => {
-    void window.vault.listTrash().then((result) => {
+    void calls.listTrash().then((result) => {
       if (result.ok) {
         setEntries(result.value);
         setError(null);
@@ -31,7 +33,7 @@ export function TrashPanel({
         setError(result.message);
       }
     });
-    void window.vault.listTrashedScratch().then((result) => {
+    void calls.listTrashedScratch().then((result) => {
       if (result.ok) setNotes(result.value);
       else setError(result.message);
     });

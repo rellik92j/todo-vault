@@ -37,7 +37,17 @@ import type { AgendaScope, AgendaView, VaultSnapshot } from "@todo-vault/host";
  * already written for a human — "Cannot move an item from todo to in_review.
  * From todo you can go to: ..." — so they are worth carrying deliberately.
  */
-export type Result<T> = { ok: true; value: T } | { ok: false; message: string };
+export type Result<T> =
+  | { ok: true; value: T }
+  | {
+      ok: false;
+      message: string;
+      /**
+       * `other-vault`: the call came through `forVault` and that vault is not
+       * the open one, so nothing was done. Absent for every other failure.
+       */
+      code?: "other-vault";
+    };
 
 /**
  * The snapshot shapes live in `@todo-vault/host`, next to the `VaultService`
@@ -380,6 +390,22 @@ export interface VaultApi {
   /** Re-read from disk. The watcher does this automatically; this is the manual nudge. */
   reload(): Promise<Result<MaybeSnapshot>>;
 
+  /**
+   * The calls that touch a vault, tied to the vault at `root` (a snapshot's
+   * `root`). While another one is open, each comes back refused with the code
+   * `other-vault` and does nothing (TV-128).
+   *
+   * This app's own UI makes every such call through here. Made on `VaultApi`
+   * itself, a call goes to whichever vault is open when it arrives, as it
+   * always has.
+   *
+   * Optional, so a host written before it still satisfies this interface. The
+   * UI then falls back to the unbound calls. A host that can open another vault
+   * while the UI is up should provide it, and check `root` in the same tick as
+   * it calls `VaultService`.
+   */
+  forVault?(root: string): VaultCalls;
+
   listItems(filter: Partial<ItemFilter>): Promise<Result<{ total: number; items: Item[] }>>;
   getAgenda(scope: AgendaScope): Promise<Result<AgendaView[]>>;
   /**
@@ -688,6 +714,60 @@ export interface VaultApi {
   /** Apply and persist, returning what was applied. */
   setTheme(preference: ThemePreference): Promise<Result<ThemePreference>>;
 }
+
+/**
+ * The calls that read or write a vault, and so mean something else once another
+ * one is open. Each takes the vault it is for as its first IPC argument. The
+ * rest are about the app, the machine or the Jira site.
+ */
+export const VAULT_CALLS = [
+  "listItems",
+  "getAgenda",
+  "getRelated",
+  "getHistory",
+  "revealPath",
+  "openTarget",
+  "createItem",
+  "updateItem",
+  "updateItems",
+  "transitionItem",
+  "tickItem",
+  "moveItem",
+  "addComment",
+  "addLink",
+  "removeLink",
+  "relabelLink",
+  "attachViaDialog",
+  "attachPaths",
+  "deleteItem",
+  "restoreItem",
+  "listTrash",
+  "listScratch",
+  "addScratch",
+  "updateScratch",
+  "removeScratch",
+  "listTrashedScratch",
+  "restoreScratch",
+  "promoteScratch",
+  "createProject",
+  "updateProject",
+  "moveProject",
+  "hideProject",
+  "unhideProject",
+  "turnOnHistory",
+  "jiraLoadMap",
+  "jiraSaveMap",
+  "jiraPreviewPush",
+  "jiraPush",
+  "jiraMarkInSync",
+  "jiraResolveUncertain",
+  "draftItem",
+] as const satisfies ReadonlyArray<keyof VaultApi>;
+
+export type VaultCallName = (typeof VAULT_CALLS)[number];
+
+/** Those calls, as `VaultApi.forVault` returns them. */
+export type VaultCalls = Pick<VaultApi, VaultCallName>;
 
 /** Channel names, kept beside the interface so both sides agree. */
 export const CHANNELS = {

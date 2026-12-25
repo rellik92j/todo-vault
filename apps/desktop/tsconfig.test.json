@@ -19,5 +19,5 @@
     "noEmit": true,
     "paths": { "@shared/*": ["./src/shared/*"] }
   },
-  "include": ["test/**/*.ts"]
+  "include": ["test/**/*.ts", "src/shared/global.d.ts"]
 }

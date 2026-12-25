@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CreateItemInput, Item, ScratchNote, TurnOnHistoryResult } from "todo-vault";
-import type { MaybeSnapshot, Result, VaultApi, VaultSnapshot } from "@shared/api";
+import type { MaybeSnapshot, Result, VaultApi, VaultCalls, VaultSnapshot } from "@shared/api";
+
+import { adoptSnapshot } from "./adopt-snapshot";
+import { callsFor } from "./vault-calls";
 
 /**
  * The renderer's whole data layer: one snapshot, replaced wholesale.
@@ -8,6 +11,10 @@ import type { MaybeSnapshot, Result, VaultApi, VaultSnapshot } from "@shared/api
  * No query cache, because there is no network and nothing to invalidate — main
  * pushes a fresh snapshot whenever disk changes, and every call returns the
  * whole thing. A cache here would only be a second copy to keep in sync.
+ *
+ * Every call that touches the vault is tied to the one on screen (TV-128). A
+ * reply that comes after the window has moved to another vault does not bring
+ * the old one back, and leaves neither an Undo nor a selection behind.
  */
 
 /** An offer to undo the last destructive action, shown as a toast. */
@@ -21,6 +28,10 @@ export interface UndoOffer {
 
 export interface VaultState {
   snapshot: VaultSnapshot | null;
+  /** The calls for the vault on screen. While none is, they are all refused. */
+  calls: VaultCalls;
+  /** A switch of vault is under way, from the folder dialog to the new view. */
+  switching: boolean;
   loading: boolean;
   /** Set when a call came back `ok: false`. Cleared on the next success. */
   error: string | null;
@@ -128,9 +139,16 @@ export interface VaultState {
   lastCreated: string | null;
 }
 
+const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+type Attempt<T> =
+  /** `here`: the vault the call was for is still the one on screen. */
+  { ok: true; value: T; here: boolean } | { ok: false; message: string };
+
 export function useVault(): VaultState {
   const [snapshot, setSnapshot] = useState<VaultSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
+  const [switching, setSwitching] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [undo, setUndo] = useState<UndoOffer | null>(null);
@@ -138,6 +156,24 @@ export function useVault(): VaultState {
 
   /** Guards against a late reply from an abandoned call clobbering newer state. */
   const generation = useRef(0);
+
+  /** `snapshot` as of now, for a reply that lands before the next render. */
+  const shown = useRef<VaultSnapshot | null>(null);
+
+  const show = useCallback((incoming: VaultSnapshot | null, options?: { switchReply?: boolean }) => {
+    const before = shown.current;
+    const next = incoming && adoptSnapshot(before, incoming, options);
+    if (next === before) return;
+    shown.current = next;
+    setSnapshot(next);
+    if (before && before.root !== next?.root) {
+      setUndo(null);
+      setLastCreated(null);
+    }
+  }, []);
+
+  const root = snapshot?.root ?? "";
+  const calls = useMemo(() => callsFor(root), [root]);
 
   const run = useCallback(
     async (call: () => Promise<Result<MaybeSnapshot>>, { silent = false } = {}) => {
@@ -148,21 +184,17 @@ export function useVault(): VaultState {
         if (mine !== generation.current) return;
         if (result.ok) {
           setError(null);
-          // Null means "no vault chosen" or "dialog cancelled". Only the former
-          // should clear the view, and that only happens before one is open.
-          if (result.value !== null || snapshot === null) setSnapshot(result.value);
+          if (result.value) show(result.value);
         } else {
           setError(result.message);
         }
       } catch (err) {
-        if (mine === generation.current) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
+        if (mine === generation.current) setError(messageOf(err));
       } finally {
         if (mine === generation.current) setLoading(false);
       }
     },
-    [snapshot],
+    [show],
   );
 
   useEffect(() => {
@@ -175,267 +207,239 @@ export function useVault(): VaultState {
   useEffect(() => {
     return window.vault.onChanged((incoming) => {
       generation.current += 1;
-      setSnapshot(incoming);
+      show(incoming);
       setLoading(false);
     });
-  }, []);
+  }, [show]);
 
-  const mutate = useCallback<VaultState["mutate"]>(async (call, options) => {
-    setBusy(true);
-    try {
-      const result = await call();
-      if (!result.ok) {
-        // Surfaced *and* returned. Most callers pass the result to `void`, so a
-        // failure that is only returned goes unseen — which is how a rejected
-        // reorder looked like a card that simply refused to move. Callers that
-        // treat a refusal as a question (delete, with its cascade prompt) use
-        // the dedicated helpers instead.
-        setError(result.message);
-        return result.message;
-      }
-      generation.current += 1;
+  /**
+   * Open another vault. Not `run`: a disk change or a finished save arriving
+   * meanwhile makes `run` drop its reply, and here that reply is the new vault.
+   */
+  const inSwitch = useRef(false);
+  const switchTo = useCallback(
+    async (call: () => Promise<Result<MaybeSnapshot>>) => {
+      if (inSwitch.current) return;
+      inSwitch.current = true;
+      setSwitching(true);
+      // Cleared now and not on success: a save that is refused because the
+      // other vault has opened must still be readable once that one shows.
       setError(null);
-      if (result.value) setSnapshot(result.value);
-      if (options?.undo) setUndo(options.undo);
-      return null;
-    } catch (err) {
-      return err instanceof Error ? err.message : String(err);
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  const createItem = useCallback(async (input: Record<string, unknown>) => {
-    setBusy(true);
-    try {
-      const result = await window.vault.createItem(input as never);
-      if (!result.ok) return result.message;
-      generation.current += 1;
-      setError(null);
-      setSnapshot(result.value.snapshot);
-      setLastCreated(result.value.key);
-      return null;
-    } catch (err) {
-      return err instanceof Error ? err.message : String(err);
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  const createProject = useCallback<VaultState["createProject"]>(async (input) => {
-    setBusy(true);
-    try {
-      const result = await window.vault.createProject(input);
-      if (!result.ok) return result.message;
-      generation.current += 1;
-      setError(null);
-      setSnapshot(result.value);
-      return null;
-    } catch (err) {
-      return err instanceof Error ? err.message : String(err);
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  const deleteItem = useCallback(async (key: string, cascade: boolean) => {
-    setBusy(true);
-    try {
-      const result = await window.vault.deleteItem(key, cascade);
-      if (!result.ok) return { error: result.message, files: [] };
-      generation.current += 1;
-      setError(null);
-      setSnapshot(result.value.snapshot);
-
-      const files = result.value.trashed.map((t) => t.trashedTo.split("/").pop() as string);
-      const dangling = [...new Set(result.value.trashed.flatMap((t) => t.danglingBacklinks))];
-      setUndo({
-        kind: "items",
-        message:
-          `Trashed ${result.value.trashed.map((t) => t.key).join(", ")}.` +
-          (dangling.length ? ` Still linked from ${dangling.join(", ")}.` : ""),
-        files,
-      });
-      return { error: null, files };
-    } catch (err) {
-      return { error: err instanceof Error ? err.message : String(err), files: [] };
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  const updateItems = useCallback(async (keys: string[], patch: Record<string, unknown>) => {
-    setBusy(true);
-    try {
-      const result = await window.vault.updateItems(keys, patch as never);
-      if (!result.ok) return { error: result.message, updated: 0, skipped: [] };
-      generation.current += 1;
-      setError(null);
-      setSnapshot(result.value.snapshot);
-      return { error: null, updated: result.value.updated, skipped: result.value.skipped };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return { error: message, updated: 0, skipped: [] };
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  const attachPaths = useCallback(async (key: string, paths: string[], copy: boolean) => {
-    setBusy(true);
-    try {
-      const result = await window.vault.attachPaths(key, paths, copy);
-      // A failure still goes to the shared banner — a drop that attached
-      // nothing should not be silent just because this call reports its own
-      // errors as well.
-      if (!result.ok) {
-        setError(result.message);
-        return { error: result.message, linkedInstead: [], skippedNoPath: 0 };
-      }
-      generation.current += 1;
-      setError(null);
-      setSnapshot(result.value.snapshot);
-      return {
-        error: null,
-        linkedInstead: result.value.linkedInstead,
-        skippedNoPath: result.value.skippedNoPath,
+      const before = shown.current;
+      const failed = async (message: string): Promise<void> => {
+        setError(message);
+        // Whatever is open now is what the window has to show, if that is
+        // nothing then nothing.
+        const now = await window.vault.getSnapshot().catch(() => null);
+        const open = now?.ok ? now.value : null;
+        show(open);
+        // Nothing was open, and it can be read after all.
+        if (open && !before) setError(null);
       };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setError(message);
-      return { error: message, linkedInstead: [], skippedNoPath: 0 };
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  const turnOnHistory = useCallback(
-    async (options: Parameters<VaultApi["turnOnHistory"]>[0]) => {
-      setBusy(true);
       try {
-        const result = await window.vault.turnOnHistory(options);
-        if (!result.ok) return { error: result.message, result: null };
-        generation.current += 1;
-        setError(null);
-        setSnapshot(result.value.snapshot);
-        return { error: null, result: result.value.result };
+        const result = await call();
+        // Null is a cancelled dialog.
+        if (result.ok) {
+          if (result.value) show(result.value, { switchReply: true });
+        } else {
+          await failed(result.message);
+        }
       } catch (err) {
-        return { error: err instanceof Error ? err.message : String(err), result: null };
+        await failed(messageOf(err));
+      } finally {
+        inSwitch.current = false;
+        setSwitching(false);
+      }
+    },
+    [show],
+  );
+
+  /**
+   * Make one call about the vault on screen and adopt the snapshot in its reply.
+   *
+   * `banner` shows a failure over the main pane. Without it the caller shows it
+   * where it happened, unless the window has moved to another vault by then:
+   * that place is gone, so the banner has it either way.
+   */
+  const attempt = useCallback(
+    async <T>(
+      call: () => Promise<Result<T>>,
+      snapshotOf: (value: T) => VaultSnapshot | null,
+      { banner = false } = {},
+    ): Promise<Attempt<T>> => {
+      setBusy(true);
+      const here = (): boolean => (shown.current?.root ?? "") === root;
+      const refused = (message: string, always: boolean): Attempt<T> => {
+        if (always || !here()) setError(message);
+        return { ok: false, message };
+      };
+      try {
+        const result = await call();
+        if (!result.ok) return refused(result.message, banner || result.code !== undefined);
+        if (here()) {
+          generation.current += 1;
+          setError(null);
+        }
+        const next = snapshotOf(result.value);
+        if (next) show(next);
+        return { ok: true, value: result.value, here: here() };
+      } catch (err) {
+        return refused(messageOf(err), banner);
       } finally {
         setBusy(false);
       }
     },
-    [],
+    [root, show],
   );
 
-  const restore = useCallback(async (files: string[]) => {
-    setBusy(true);
-    try {
+  const mutate = useCallback<VaultState["mutate"]>(
+    async (call, options) => {
+      // Surfaced *and* returned. Most callers pass the result to `void`, so a
+      // failure that is only returned goes unseen — which is how a rejected
+      // reorder looked like a card that simply refused to move. Callers that
+      // treat a refusal as a question (delete, with its cascade prompt) use
+      // the dedicated helpers instead.
+      const done = await attempt(call, (value) => value, { banner: true });
+      if (!done.ok) return done.message;
+      if (options?.undo && done.here) setUndo(options.undo);
+      return null;
+    },
+    [attempt],
+  );
+
+  const createItem = useCallback(
+    async (input: Record<string, unknown>) => {
+      const done = await attempt(() => calls.createItem(input as never), (value) => value.snapshot);
+      if (!done.ok) return done.message;
+      if (done.here) setLastCreated(done.value.key);
+      return null;
+    },
+    [attempt, calls],
+  );
+
+  const createProject = useCallback<VaultState["createProject"]>(
+    async (input) => {
+      const done = await attempt(() => calls.createProject(input), (value) => value);
+      return done.ok ? null : done.message;
+    },
+    [attempt, calls],
+  );
+
+  const deleteItem = useCallback(
+    async (key: string, cascade: boolean) => {
+      const done = await attempt(() => calls.deleteItem(key, cascade), (value) => value.snapshot);
+      if (!done.ok) return { error: done.message, files: [] };
+
+      const { trashed } = done.value;
+      const files = trashed.map((t) => t.trashedTo.split("/").pop() as string);
+      const dangling = [...new Set(trashed.flatMap((t) => t.danglingBacklinks))];
+      if (done.here) {
+        setUndo({
+          kind: "items",
+          message:
+            `Trashed ${trashed.map((t) => t.key).join(", ")}.` +
+            (dangling.length ? ` Still linked from ${dangling.join(", ")}.` : ""),
+          files,
+        });
+      }
+      return { error: null, files };
+    },
+    [attempt, calls],
+  );
+
+  const updateItems = useCallback(
+    async (keys: string[], patch: Record<string, unknown>) => {
+      const done = await attempt(() => calls.updateItems(keys, patch as never), (value) => value.snapshot);
+      if (!done.ok) return { error: done.message, updated: 0, skipped: [] };
+      return { error: null, updated: done.value.updated, skipped: done.value.skipped };
+    },
+    [attempt, calls],
+  );
+
+  const attachPaths = useCallback(
+    async (key: string, paths: string[], copy: boolean) => {
+      // The banner too: a drop that attached nothing should not be silent just
+      // because this call reports its own errors as well.
+      const done = await attempt(() => calls.attachPaths(key, paths, copy), (value) => value.snapshot, {
+        banner: true,
+      });
+      if (!done.ok) return { error: done.message, linkedInstead: [], skippedNoPath: 0 };
+      return {
+        error: null,
+        linkedInstead: done.value.linkedInstead,
+        skippedNoPath: done.value.skippedNoPath,
+      };
+    },
+    [attempt, calls],
+  );
+
+  const turnOnHistory = useCallback(
+    async (options: Parameters<VaultApi["turnOnHistory"]>[0]) => {
+      const done = await attempt(() => calls.turnOnHistory(options), (value) => value.snapshot);
+      return done.ok ? { error: null, result: done.value.result } : { error: done.message, result: null };
+    },
+    [attempt, calls],
+  );
+
+  const restore = useCallback(
+    async (files: string[]) => {
       // Deepest-first on the way out, so parents come back before their children.
       for (const file of [...files].reverse()) {
-        const result = await window.vault.restoreItem(file);
-        if (!result.ok) {
-          setError(result.message);
-          break;
-        }
-        generation.current += 1;
-        setSnapshot(result.value);
+        const done = await attempt(() => calls.restoreItem(file), (value) => value, { banner: true });
+        if (!done.ok) break;
       }
-      setUndo(null);
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+      if ((shown.current?.root ?? "") === root) setUndo(null);
+    },
+    [attempt, calls, root],
+  );
 
-  const addScratch = useCallback<VaultState["addScratch"]>(async (text) => {
-    setBusy(true);
-    try {
-      const result = await window.vault.addScratch(text);
-      if (!result.ok) return { error: result.message, note: null };
-      generation.current += 1;
-      setError(null);
-      setSnapshot(result.value.snapshot);
-      return { error: null, note: result.value.note };
-    } catch (err) {
-      return { error: err instanceof Error ? err.message : String(err), note: null };
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+  const addScratch = useCallback<VaultState["addScratch"]>(
+    async (text) => {
+      const done = await attempt(() => calls.addScratch(text), (value) => value.snapshot);
+      return done.ok ? { error: null, note: done.value.note } : { error: done.message, note: null };
+    },
+    [attempt, calls],
+  );
 
-  const updateScratch = useCallback<VaultState["updateScratch"]>(async (id, text) => {
-    setBusy(true);
-    try {
-      const result = await window.vault.updateScratch(id, text);
-      if (!result.ok) return { error: result.message, note: null };
-      generation.current += 1;
-      setError(null);
-      setSnapshot(result.value.snapshot);
-      return { error: null, note: result.value.note };
-    } catch (err) {
-      return { error: err instanceof Error ? err.message : String(err), note: null };
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+  const updateScratch = useCallback<VaultState["updateScratch"]>(
+    async (id, text) => {
+      const done = await attempt(() => calls.updateScratch(id, text), (value) => value.snapshot);
+      return done.ok ? { error: null, note: done.value.note } : { error: done.message, note: null };
+    },
+    [attempt, calls],
+  );
 
-  const removeScratch = useCallback<VaultState["removeScratch"]>(async (id) => {
-    setBusy(true);
-    try {
-      const result = await window.vault.removeScratch(id);
-      if (!result.ok) {
-        setError(result.message);
-        return result.message;
+  const removeScratch = useCallback<VaultState["removeScratch"]>(
+    async (id) => {
+      const done = await attempt(() => calls.removeScratch(id), (value) => value.snapshot, { banner: true });
+      if (!done.ok) return done.message;
+      if (done.here) {
+        setUndo({ kind: "scratch", message: "Trashed a scratch note.", files: [done.value.removed.file] });
       }
-      generation.current += 1;
-      setError(null);
-      setSnapshot(result.value.snapshot);
-      setUndo({ kind: "scratch", message: "Trashed a scratch note.", files: [result.value.removed.file] });
       return null;
-    } catch (err) {
-      return err instanceof Error ? err.message : String(err);
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+    },
+    [attempt, calls],
+  );
 
-  const restoreScratch = useCallback<VaultState["restoreScratch"]>(async (file) => {
-    setBusy(true);
-    try {
-      const result = await window.vault.restoreScratch(file);
-      if (!result.ok) {
-        setError(result.message);
-        return { error: result.message, note: null };
-      }
-      generation.current += 1;
-      setError(null);
-      setSnapshot(result.value.snapshot);
-      return { error: null, note: result.value.note };
-    } catch (err) {
-      return { error: err instanceof Error ? err.message : String(err), note: null };
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+  const restoreScratch = useCallback<VaultState["restoreScratch"]>(
+    async (file) => {
+      const done = await attempt(() => calls.restoreScratch(file), (value) => value.snapshot, { banner: true });
+      return done.ok ? { error: null, note: done.value.note } : { error: done.message, note: null };
+    },
+    [attempt, calls],
+  );
 
-  const promoteScratch = useCallback<VaultState["promoteScratch"]>(async (id, input, keep) => {
-    setBusy(true);
-    try {
-      const result = await window.vault.promoteScratch(id, input, keep);
-      if (!result.ok) {
-        const stayed = /^Created (\S+), but the note stayed/.exec(result.message);
-        return { error: result.message, item: null, createdKey: stayed ? stayed[1] : null };
+  const promoteScratch = useCallback<VaultState["promoteScratch"]>(
+    async (id, input, keep) => {
+      const done = await attempt(() => calls.promoteScratch(id, input, keep), (value) => value.snapshot);
+      if (!done.ok) {
+        const stayed = /^Created (\S+), but the note stayed/.exec(done.message);
+        return { error: done.message, item: null, createdKey: stayed ? stayed[1] : null };
       }
-      generation.current += 1;
-      setError(null);
-      setSnapshot(result.value.snapshot);
-      return { error: null, item: result.value.item, createdKey: result.value.item.key };
-    } catch (err) {
-      return { error: err instanceof Error ? err.message : String(err), item: null, createdKey: null };
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+      return { error: null, item: done.value.item, createdKey: done.value.item.key };
+    },
+    [attempt, calls],
+  );
 
   const undoLast = useCallback(async () => {
     if (!undo) return;
@@ -444,20 +448,22 @@ export function useVault(): VaultState {
       const { error: message } = await restoreScratch(file);
       if (message) break;
     }
-    setUndo(null);
-  }, [undo, restore, restoreScratch]);
+    if ((shown.current?.root ?? "") === root) setUndo(null);
+  }, [undo, restore, restoreScratch, root]);
 
   return useMemo<VaultState>(
     () => ({
       snapshot,
+      calls,
+      switching,
       loading,
       busy,
       error,
       undo,
       dismissError: () => setError(null),
       dismissUndo: () => setUndo(null),
-      chooseVault: () => run(() => window.vault.chooseVault()),
-      openVault: (root: string) => run(() => window.vault.openVault(root)),
+      chooseVault: () => switchTo(() => window.vault.chooseVault()),
+      openVault: (target: string) => switchTo(() => window.vault.openVault(target)),
       reload: () => run(() => window.vault.reload(), { silent: true }),
       mutate,
       createItem,
@@ -477,12 +483,15 @@ export function useVault(): VaultState {
     }),
     [
       snapshot,
+      calls,
+      switching,
       loading,
       busy,
       error,
       undo,
       lastCreated,
       run,
+      switchTo,
       mutate,
       createItem,
       createProject,
