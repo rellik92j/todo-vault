@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { promises as fs } from "node:fs";
+import nodeFs, { promises as fs } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -206,3 +207,89 @@ test("after close() every entry point refuses, and close() and stopWatching() st
     await finish(f);
   }
 });
+
+/**
+ * Stand in for `fs.watch` and `fs.promises.stat`, which chokidar imports by
+ * name: `syncBuiltinESMExports` makes those imports see the replacements. Every
+ * folder or file watch opened is recorded until it closes, and once `hold()` is
+ * called each `stat` waits at the gate, then fails as it would for a file that
+ * has gone. They fail together, which real ones would only sometimes do.
+ */
+function spyOnFs() {
+  const realWatch = nodeFs.watch;
+  const realStat = fs.stat;
+  const open = new Map<nodeFs.FSWatcher, string>();
+  const g = gate();
+  let holding = false;
+  const held = new Set<string>();
+  nodeFs.watch = ((target: string, ...rest: []) => {
+    const w = realWatch(target, ...rest);
+    open.set(w, String(target));
+    // On the call and not the event, which comes a tick later.
+    const close = w.close.bind(w);
+    w.close = () => {
+      open.delete(w);
+      close();
+    };
+    return w;
+  }) as typeof nodeFs.watch;
+  fs.stat = (async (...args: Parameters<typeof realStat>) => {
+    if (holding) {
+      held.add(String(args[0]));
+      await g.wait;
+      throw Object.assign(new Error(`ENOENT: no such file or directory, stat '${String(args[0])}'`), { code: "ENOENT" });
+    }
+    return realStat(...args);
+  }) as typeof realStat;
+  syncBuiltinESMExports();
+  return {
+    watched: (): string[] => [...open.values()],
+    held: (target: string): boolean => held.has(target),
+    hold: (): void => void (holding = true),
+    release: g.open,
+    restore(): void {
+      g.open();
+      nodeFs.watch = realWatch;
+      fs.stat = realStat;
+      syncBuiltinESMExports();
+      // So that a failure here does not leave them for the next test.
+      for (const w of open.keys()) w.close();
+    },
+  };
+}
+
+for (const how of ["close", "stopWatching"] as const) {
+  test(`${how}() leaves no watch open when the vault folder is deleted as it closes`, async () => {
+    const spy = spyOnFs();
+    try {
+      const f = await fixture();
+      try {
+        const second = (await f.outside.createItem({ project: "ACME", summary: "Second item" })).key;
+        await f.svc.refresh();
+        const paths = [f.key, second].map((key) => f.svc.itemPath(key));
+        await until(() => paths.every((p) => spy.watched().includes(p)), "both items to be watched");
+        // Nothing of the service's own may be left to stat: only chokidar should wait at the gate.
+        await sleep(1000);
+        await f.svc.snapshot();
+
+        // chokidar answers a change to a watched file with a stat of it. Two
+        // are needed: the first to fail after the close leaves one folder in
+        // its records, and the second then took that for the last thing watched.
+        spy.hold();
+        for (const p of paths) await fs.appendFile(p, "\n");
+        await until(() => paths.every(spy.held), "chokidar to stat both changed files");
+
+        await f.svc[how]();
+        assert.deepEqual(spy.watched(), [], "a watch was open as soon as it had stopped");
+        await fs.rm(f.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+        spy.release();
+        await sleep(1000);
+        assert.deepEqual(spy.watched(), [], "the watcher started again after it had stopped");
+      } finally {
+        await finish(f);
+      }
+    } finally {
+      spy.restore();
+    }
+  });
+}

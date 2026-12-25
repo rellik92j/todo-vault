@@ -450,6 +450,10 @@ const markdown = serializeDescription(blocksFromDoc(editor.getJSON()));
   bold, italic, inline code and links, under tiptap's own names for them. In
   tiptap's StarterKit, turn off `strike`, `underline`, `horizontalRule` and
   `trailingNode`. A mark with no place in the grammar is dropped from its text.
+  The desktop also swaps its list item and quote for ones that hold only
+  paragraphs, so what is on screen is what will be saved. Several of tiptap's
+  list commands need replacing with them:
+  `apps/desktop/src/renderer/src/flat-blocks.ts` has the set.
 - **`blocksFromDoc` flattens what is left and never drops a text node.** An
   editor can still nest (Tab in a list item is enough). A nested list's items
   follow the item that held them, several blocks in one list item join into

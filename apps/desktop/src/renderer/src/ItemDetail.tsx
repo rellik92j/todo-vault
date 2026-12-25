@@ -123,6 +123,8 @@ export function ItemDetail({
   const [showHistory, setShowHistory] = useState(false);
   /** null until the first page arrives — distinct from an item with no history. */
   const [history, setHistory] = useState<HistoryEntry[] | null>(null);
+  /** Why the last read failed. The list from the read before it can still be there. */
+  const [historyError, setHistoryError] = useState<string | null>(null);
   // Kept by item outside this panel, so it is never on screen for another one,
   // and is still there after a switch of vault and back. See drafts.ts.
   const [comment, setComment] = useDraft("comment", item.id, item.key);
@@ -199,6 +201,7 @@ export function ItemDetail({
   // another item, and the panel stays open on it.
   useEffect(() => {
     setHistory(null);
+    setHistoryError(null);
   }, [item.id, item.key, showHistory]);
 
   /*
@@ -216,12 +219,19 @@ export function ItemDetail({
     The list on screen stays while the same item is read again. Blanking it
     makes the panel shorter for a moment, which scrolls the comment box out
     from under someone typing in it, now even when they moved nothing.
+    It stays when that read fails too, with the reason above it.
   */
   useEffect(() => {
     if (!showHistory) return;
     let live = true;
     void calls.getHistory({ key: item.key, limit: 10 }).then((result) => {
-      if (live && result.ok) setHistory(result.value.entries);
+      if (!live) return;
+      if (!result.ok) {
+        setHistoryError(result.message);
+        return;
+      }
+      setHistoryError(null);
+      setHistory(result.value.entries);
     });
     return () => {
       live = false;
@@ -933,7 +943,13 @@ export function ItemDetail({
             getRelated on open and `git log` is the most expensive call in the
             app, so opening a detail panel has to stay instant.
           */}
-          {!showHistory ? null : history === null ? (
+          {showHistory && historyError !== null && (
+            <div className="history-error" role="status">
+              {historyError}
+            </div>
+          )}
+          {/* After a failed read, "nothing recorded" would be a guess. */}
+          {!showHistory || (historyError !== null && !history?.length) ? null : history === null ? (
             <div className="field-note">Reading the git log…</div>
           ) : history.length === 0 ? (
             <div className="field-note">

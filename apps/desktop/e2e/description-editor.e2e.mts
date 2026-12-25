@@ -4,8 +4,12 @@
  * panel), and the comment box.
  *
  * Two promises. Opening text and leaving it changes nothing: text the loaded
- * editor would alter gets the markdown box instead. And Tab in a list, which
- * makes a shape the file cannot hold, loses no words when it is saved.
+ * editor would alter gets the markdown box instead. And a list on screen is as
+ * flat as the file keeps it (TV-135): Tab leaves the editor rather than nesting,
+ * and a nested list that is pasted comes in with one level and every word.
+ *
+ * The pastes are real, so the clipboard's text is read first and put back at the
+ * end, as in scratch-paste.e2e.mts. An image or files on it would be lost.
  *
  * The bodies are written through the core, the way an MCP write would arrive,
  * and everything claimed about a save is read back from disk.
@@ -41,7 +45,8 @@ const NOTE = /Editing as markdown/;
 describe("the description editor, driven end to end", { concurrency: 1 }, () => {
   let harness: Harness;
   let page: Page;
-  const keys = { ordinary: "", altered: "", list: "", carriageReturn: "", separator: "" };
+  const keys = { ordinary: "", altered: "", list: "", paste: "", carriageReturn: "", separator: "" };
+  let savedClipboard = "";
 
   const section = (): Locator =>
     page.locator(".detail-section").filter({ has: page.locator("h3", { hasText: "Description" }) });
@@ -75,26 +80,50 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
       )
     )[0];
 
+  const hasFocus = (within: Locator): Promise<boolean> => within.evaluate((el) => el.contains(document.activeElement));
+
   /**
-   * Types a three-item list and nests the second with Tab, checking on screen
-   * that it nested: without that, the words would survive having proved nothing.
+   * ProseMirror hears of a moved caret from the browser a moment late, and a key
+   * pressed before that acts where the caret was. Nothing on the page shows it,
+   * so this is a wait, far longer than it takes and far shorter than a person.
    */
-  const typeNestedList = async (editor: Locator, toolbar: Locator): Promise<void> => {
+  const caretSettles = (): Promise<void> => page.waitForTimeout(150);
+
+  /**
+   * Types a three-item list, pressing Tab in the second item and coming back
+   * with Shift+Tab. The third item goes where the caret was left.
+   */
+  const typeListWithTab = async (editor: Locator, toolbar: Locator): Promise<void> => {
     await editor.click();
     await toolbar.locator('button[title="Bullet list"]').click();
     await editor.pressSequentially("alpha");
     await page.keyboard.press("Enter");
-    await page.keyboard.press("Tab");
     await editor.pressSequentially("beta");
+    await page.keyboard.press("Tab");
+    assert.equal(await hasFocus(editor), false, "Tab leaves the editor");
+    assert.equal(await page.evaluate(() => document.activeElement !== document.body), true, "for something else");
+    assert.deepEqual(await editor.locator("li").allInnerTexts(), ["alpha", "beta"]);
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await hasFocus(editor), true, "Shift+Tab comes back to it");
     await page.keyboard.press("Enter");
-    await editor.pressSequentially("gamma");
-    assert.deepEqual(await editor.locator("ul ul > li").allInnerTexts(), ["beta", "gamma"]);
+    await page.keyboard.type("gamma");
+    assert.deepEqual(await editor.locator(":scope > ul > li").allInnerTexts(), ["alpha", "beta", "gamma"]);
   };
-  const FLATTENED = "- alpha\n- beta\n- gamma";
+  const TYPED = "- alpha\n- beta\n- gamma";
+
+  /** Pastes at the end of a list item: HTML as copied from a page, or plain text. */
+  const pasteInto = async (item: Locator, data: { html: string } | { text: string }): Promise<void> => {
+    await item.click();
+    await page.keyboard.press("End");
+    await caretSettles();
+    await harness.app.evaluate(({ clipboard }, value) => clipboard.write(value), data);
+    await page.keyboard.press("Control+V");
+  };
 
   before(async () => {
     harness = await launchHarness();
     page = harness.page;
+    savedClipboard = await harness.app.evaluate(({ clipboard }) => clipboard.readText());
 
     const vault = await Vault.open(harness.vaultRoot);
     const add = async (summary: string, description: string): Promise<string> =>
@@ -102,6 +131,7 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
     keys.ordinary = await add("An ordinary description", ORDINARY);
     keys.altered = await add("A description the editor would alter", ALTERED);
     keys.list = await add("A description with a list", LIST);
+    keys.paste = await add("A description to paste into", LIST);
     keys.carriageReturn = await add("A list item with a carriage return", "- a\rb");
     keys.separator = await add("A list item starting with a line separator", "- \u2028a");
     for (const note of (await vault.listScratch()).notes) await vault.removeScratch(note.id);
@@ -116,6 +146,7 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
   });
 
   after(async () => {
+    await harness.app.evaluate(({ clipboard }, text) => clipboard.writeText(text), savedClipboard).catch(() => undefined);
     await harness.close();
   });
 
@@ -179,41 +210,112 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
     }
   });
 
-  test("Tab in a list item, then a save, keeps every item's words", async () => {
+  test("Tab in a list item leaves the field and saves it, flat", async () => {
     await openItem(page, keys.list);
     await edit();
     const editor = surface(section());
     await editor.locator("li", { hasText: "second" }).click();
     await page.keyboard.press("End");
-    // An edit as well, so there is a write to wait for: the nesting alone is
-    // flattened back to the text the file already has. Typed before Tab, because
-    // ProseMirror learns of a moved caret a moment late, and a Tab straight
-    // after the click would act on the first item, which cannot nest.
     await page.keyboard.type(" edited");
     await eventually(
       "the edit in the second item",
       () => editor.locator("li").allInnerTexts(),
       (items) => items[1] === "second edited",
     );
-    await page.keyboard.press("Tab");
-    assert.deepEqual(await editor.locator("ul ul > li").allInnerTexts(), ["second edited"], "Tab nested the item");
 
-    await page.keyboard.press("Control+Enter");
+    // Back to the toolbar first, which is still inside the field.
+    await page.keyboard.press("Shift+Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("title")), "Link  (Ctrl+K)");
+    assert.deepEqual(await editor.locator(":scope > ul > li").allInnerTexts(), ["first", "second edited", "third"]);
+    await page.keyboard.press("Tab");
+    assert.equal(await hasFocus(editor), true);
+
+    await page.keyboard.press("Tab");
+    await editor.waitFor({ state: "detached" });
+    assert.equal(await page.evaluate(() => document.activeElement !== document.body), true, "the focus is on something");
     await eventually(
-      "the list on disk after Ctrl+Enter",
+      "the list on disk after Tab",
       async () => (await onDisk(keys.list)).description,
       (text) => text === "- first\n- second edited\n- third",
     );
+    // The next test edits this item again, so the panel has to have it too.
     await eventually(
-      "the panel to show the saved list, now with one level",
+      "the panel to show the saved list",
       () => section().locator(".description > ul > li").allInnerTexts(),
       (items) => items.join("|") === "first|second edited|third",
     );
   });
 
-  test("the comment box keeps the words of a nested list, across a change of item and a post", async () => {
+  test("Backspace after a list joins the text to its last item, and the caret stays between them", async () => {
     await openItem(page, keys.list);
-    await typeNestedList(commentEditorSurface(page), commentForm(page));
+    await edit();
+    const editor = surface(section());
+    await editor.locator("li", { hasText: "third" }).click();
+    await page.keyboard.press("End");
+    await caretSettles();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("after");
+    await eventually(
+      "the paragraph after the list",
+      () => editor.locator(":scope > p").allInnerTexts(),
+      (texts) => texts.join("|") === "after",
+    );
+    await page.keyboard.press("Home");
+    await caretSettles();
+    await page.keyboard.press("Backspace");
+    await page.keyboard.type(", ");
+    await page.keyboard.press("Control+Enter");
+    await eventually(
+      "the joined line on disk",
+      async () => (await onDisk(keys.list)).description,
+      (text) => text === "- first\n- second edited\n- third, after",
+    );
+  });
+
+  test("what is pasted into a list item is as flat on screen as it is on disk", async () => {
+    await openItem(page, keys.paste);
+    await edit();
+    const editor = surface(section());
+    const items = (): Promise<string[]> => editor.locator("li").allInnerTexts();
+
+    await pasteInto(editor.locator("li", { hasText: "second" }), {
+      html: "<ul><li>: one<ol><li>two<ul><li>three</li></ul></li></ol></li><li>four</li></ul>",
+    });
+    await eventually(
+      "the nested list's items",
+      items,
+      (texts) => texts.join("|") === "first|second: one|two|three|four|third",
+    );
+    assert.equal(await editor.locator("li ul, li ol").count(), 0);
+    assert.equal(await editor.locator(":scope > ul").count(), 1, "in the one list");
+
+    await pasteInto(editor.locator("li", { hasText: "first" }), { text: ": five\nsix\n\nseven" });
+    await eventually(
+      "an item for each pasted line",
+      items,
+      (texts) => texts.join("|") === "first: five|six|seven|second: one|two|three|four|third",
+    );
+
+    await pasteInto(editor.locator("li", { hasText: "third" }), {
+      html: "<ol><li><p>: run</p><pre>npm i\nnpm test</pre><p>wait</p></li><li>done</li></ol>",
+    });
+    await eventually("the pasted code", () => editor.locator("pre").count(), (count) => count === 1);
+
+    await page.keyboard.press("Control+Enter");
+    await eventually(
+      "the pasted text on disk",
+      async () => (await onDisk(keys.paste)).description,
+      (text) =>
+        text ===
+        "- first: five\n- six\n- seven\n- second: one\n- two\n- three\n- four\n- third: run\n\n" +
+          "```\nnpm i\nnpm test\n```\n\n1. wait\n2. done",
+    );
+  });
+
+  test("the comment box keeps a list typed around a Tab, across a change of item and a post", async () => {
+    await openItem(page, keys.list);
+    await typeListWithTab(commentEditorSurface(page), commentForm(page));
 
     await follow(keys.ordinary);
     assert.equal((await commentEditorSurface(page).innerText()).trim(), "");
@@ -226,18 +328,18 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
       () => readComments(harness.vaultRoot, keys.list),
       (list) => list.length === 1,
     );
-    assert.equal(comments[0].body, FLATTENED);
+    assert.equal(comments[0].body, TYPED);
   });
 
-  test("the New item dialog keeps the words of a nested list", async () => {
+  test("the New item dialog keeps a list typed around a Tab", async () => {
     await leave();
     await page.keyboard.press("n");
     const dialog = page.locator("form.modal");
     await dialog.waitFor({ state: "visible" });
-    await dialog.locator('label:has(> span:text-is("Summary")) input').fill("Made with a nested list");
-    await typeNestedList(surface(dialog), dialog);
+    await dialog.locator('label:has(> span:text-is("Summary")) input').fill("Made with a list");
+    await typeListWithTab(surface(dialog), dialog);
     await dialog.getByRole("button", { name: "Create", exact: true }).click();
-    assert.equal((await createdNamed("Made with a nested list")).description, FLATTENED);
+    assert.equal((await createdNamed("Made with a list")).description, TYPED);
     await dialog.waitFor({ state: "detached" });
   });
 

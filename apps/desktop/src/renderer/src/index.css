@@ -1514,6 +1514,23 @@ button:focus-visible {
   max-width: 980px;
 }
 
+.history-load .btn[aria-disabled="true"],
+.empty .btn[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Tinted like .modal-error. The reason is git's own words and can hold a path. */
+.history-error {
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  background: color-mix(in srgb, var(--overdue) 16%, var(--bg-inset));
+  color: var(--text);
+}
+
 /* ---------------------------------------------------------------- detail */
 .detail {
   position: fixed;
