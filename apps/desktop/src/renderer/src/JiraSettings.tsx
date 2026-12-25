@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { JiraAuthKind, JiraCredentialInput, JiraStatus, Result } from "@shared/api";
 
 import { JiraMapping } from "./JiraMapping";
+import { useVaultCalls } from "./vault-calls";
 
 const TOKEN_PAGE = "https://id.atlassian.com/manage-profile/security/api-tokens";
 
@@ -30,6 +31,7 @@ export function JiraSettings({
   /** The vault's assignees, one spelling each, for Mapping's People section. */
   vaultPeople: string[];
 }): React.JSX.Element {
+  const calls = useVaultCalls();
   const [status, setStatus] = useState<JiraStatus | null>(null);
   const [entering, setEntering] = useState(false);
   const [draft, setDraft] = useState<JiraCredentialInput>({
@@ -254,7 +256,7 @@ export function JiraSettings({
                         type="button"
                         className="link-button"
                         onClick={() =>
-                          void window.vault.openTarget({ kind: "external", value: TOKEN_PAGE })
+                          void calls.openTarget({ kind: "external", value: TOKEN_PAGE })
                         }
                       >
                         id.atlassian.com

@@ -10,6 +10,7 @@ import type {
 import { pushButtonLabel, updateFieldChoices } from "@shared/jira-push-label";
 
 import { JiraValueField } from "./JiraValueField";
+import { useVaultCalls } from "./vault-calls";
 
 /** Progress about one item; the push's own "slowed down" has no item. */
 type ItemProgress = Extract<JiraPushProgress, { localKey: string }>;
@@ -37,6 +38,7 @@ export function JiraPush({
   keys: string[];
   onClose: () => void;
 }): React.JSX.Element {
+  const calls = useVaultCalls();
   const [preview, setPreview] = useState<JiraPushPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [askValues, setAskValues] = useState<Record<string, unknown>>({});
@@ -61,7 +63,7 @@ export function JiraPush({
     async (values: Record<string, unknown>) => {
       const id = ++requestId.current;
       setLoading(true);
-      const result = await window.vault.jiraPreviewPush(keys, values);
+      const result = await calls.jiraPreviewPush(keys, values);
       // A slower, older preview must not overwrite a newer one.
       if (id !== requestId.current) return;
       setLoading(false);
@@ -95,7 +97,7 @@ export function JiraPush({
       setProgress((cur) => ({ ...cur, [p.localKey]: p }));
     });
     try {
-      const result = await window.vault.jiraPush(keys, askValues, updateChoices);
+      const result = await calls.jiraPush(keys, askValues, updateChoices);
       if (result.ok) setOutcome(result.value);
       else setError(result.message);
     } finally {
@@ -142,7 +144,7 @@ export function JiraPush({
     });
 
   const markInSync = async (localKey: string): Promise<void> => {
-    const result = await window.vault.jiraMarkInSync(localKey);
+    const result = await calls.jiraMarkInSync(localKey);
     if (result.ok) {
       setError(null);
       void load(askValues);
@@ -380,6 +382,7 @@ function UpdateRow({
   onTick: (fieldId: string, on: boolean) => void;
   onMarkInSync: () => void;
 }): React.JSX.Element {
+  const calls = useVaultCalls();
   return (
     <li className="jira-draft" data-local-key={update.localKey}>
       <div className="jira-draft-head">
@@ -390,7 +393,7 @@ function UpdateRow({
           className="pill"
           onClick={(e) => {
             e.preventDefault();
-            void window.vault.openTarget({ kind: "external", value: update.url });
+            void calls.openTarget({ kind: "external", value: update.url });
           }}
         >
           {update.jiraKey}
@@ -467,11 +470,12 @@ function progressLabel(p: ItemProgress): string {
 
 /** Attempts that may or may not have reached Jira, each needing a person to say which. */
 function Uncertain({ preview, onResolved }: { preview: JiraPushPreview; onResolved: () => void }): React.JSX.Element {
+  const calls = useVaultCalls();
   const [keys, setKeys] = useState<Record<string, string>>({});
   const [message, setMessage] = useState<string | null>(null);
 
   const resolve = async (localKey: string, jiraKey: string | null): Promise<void> => {
-    const result = await window.vault.jiraResolveUncertain(localKey, jiraKey);
+    const result = await calls.jiraResolveUncertain(localKey, jiraKey);
     if (result.ok) {
       setMessage(null);
       onResolved();
@@ -496,7 +500,7 @@ function Uncertain({ preview, onResolved }: { preview: JiraPushPreview; onResolv
               <button
                 type="button"
                 className="btn"
-                onClick={() => void window.vault.openTarget({ kind: "external", value: a.searchUrl })}
+                onClick={() => void calls.openTarget({ kind: "external", value: a.searchUrl })}
               >
                 Check in Jira
               </button>
@@ -529,6 +533,7 @@ function Uncertain({ preview, onResolved }: { preview: JiraPushPreview; onResolv
 }
 
 function Outcome({ outcome }: { outcome: JiraPushOutcome }): React.JSX.Element {
+  const calls = useVaultCalls();
   return (
     <>
       {outcome.created.length > 0 && (
@@ -542,7 +547,7 @@ function Outcome({ outcome }: { outcome: JiraPushOutcome }): React.JSX.Element {
                   href={c.url}
                   onClick={(e) => {
                     e.preventDefault();
-                    void window.vault.openTarget({ kind: "external", value: c.url });
+                    void calls.openTarget({ kind: "external", value: c.url });
                   }}
                 >
                   {c.jiraKey}
@@ -563,7 +568,7 @@ function Outcome({ outcome }: { outcome: JiraPushOutcome }): React.JSX.Element {
                   href={u.url}
                   onClick={(e) => {
                     e.preventDefault();
-                    void window.vault.openTarget({ kind: "external", value: u.url });
+                    void calls.openTarget({ kind: "external", value: u.url });
                   }}
                 >
                   {u.jiraKey}

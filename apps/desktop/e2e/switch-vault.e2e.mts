@@ -1,0 +1,406 @@
+/**
+ * After a switch of vault, the window shows the vault that is open, and what
+ * was begun in the first one never lands in the second (TV-128). Text that was
+ * typed and not sent stays with the item and the vault it was typed in (TV-129).
+ *
+ * Every vault here has the same project and the same keys, since that is what
+ * lets a write go astray without an error.
+ *
+ * The folder dialog is replaced by one that waits for `answerDialog`, and a
+ * handler in main can be held, so each order of events is made rather than
+ * hoped for. One app, with two new vaults for each scenario.
+ */
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { after, before, beforeEach, describe, test } from "node:test";
+import { promisify } from "node:util";
+
+import type { Page } from "playwright-core";
+import { Vault } from "todo-vault";
+
+import type { VaultApi } from "../src/shared/api.js";
+import { launchHarness, type Harness } from "./harness.mjs";
+import { commentEditorSurface, commentForm, eventually, itemRow, openItem, readComments } from "./drive.mjs";
+
+const execFileAsync = promisify(execFile);
+
+/** What the mocks in the main process hang on to between calls. */
+interface MainSide {
+  answerDialog?: (root: string | null) => void;
+  release?: () => void;
+}
+
+interface Bridge {
+  vault: VaultApi;
+}
+
+const panel = (page: Page) => page.locator("aside.detail");
+const switchButton = (page: Page) => page.getByRole("button", { name: "Switch", exact: true });
+const toast = (page: Page) => page.locator(".toast");
+const banner = (page: Page) => page.locator(".main > .banner-warn");
+const shownRoot = (page: Page) => page.locator(".sidebar-foot .status-line").first().getAttribute("title");
+
+const untilShown = (page: Page, root: string): Promise<unknown> =>
+  eventually("the vault on screen", () => shownRoot(page), (seen) => seen === root);
+
+const descriptionSection = (page: Page) =>
+  panel(page).locator(".detail-section", { has: page.locator("h3", { hasText: "Description" }) });
+
+const descriptionOf = async (root: string, key: string): Promise<string> =>
+  (await Vault.open(root)).getItem(key).description.trim();
+
+describe("a vault switch", { concurrency: 1 }, () => {
+  let harness: Harness;
+  /** The vault the scenario starts in, and the one it goes to. */
+  let a: string;
+  let b: string;
+  let made = 0;
+
+  async function makeVault(root: string, name: string): Promise<void> {
+    await Vault.init(root);
+    const git = (...args: string[]) => execFileAsync("git", args, { cwd: root });
+    await git("init", "-q");
+    await git("config", "user.email", "e2e@example.invalid");
+    await git("config", "user.name", "e2e");
+    const vault = await Vault.open(root, { git: true });
+    await vault.createProject({ key: "SW", name });
+    for (const which of ["first", "second", "third"]) {
+      await vault.createItem({ project: "SW", summary: `The ${which} of ${name}` });
+    }
+  }
+
+  const answer = (root: string | null): Promise<void> =>
+    harness.app.evaluate((_electron, picked) => {
+      (globalThis as MainSide).answerDialog!(picked);
+    }, root);
+
+  /** Press Switch, which leaves the dialog up. */
+  async function pressSwitch(): Promise<void> {
+    await harness.app.evaluate(() => {
+      delete (globalThis as MainSide).answerDialog;
+    });
+    await switchButton(harness.page).click();
+    await eventually(
+      "the folder dialog",
+      () => harness.app.evaluate(() => (globalThis as MainSide).answerDialog !== undefined),
+      Boolean,
+    );
+  }
+
+  async function switchTo(root: string): Promise<void> {
+    await pressSwitch();
+    await answer(root);
+    await untilShown(harness.page, root);
+  }
+
+  /**
+   * Hold the next call to a channel until `release`: before it is handled, or
+   * after, with only its reply held. Electron has no public way to wrap a
+   * handler.
+   */
+  const hold = (channel: string, when: "before" | "after"): Promise<void> =>
+    harness.app.evaluate(
+      ({ ipcMain }, { channel, when }) => {
+        type Handler = (...args: unknown[]) => unknown;
+        const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })._invokeHandlers;
+        const real = handlers.get(channel)!;
+        const gate = new Promise<void>((resolve) => {
+          (globalThis as MainSide).release = resolve;
+        });
+        handlers.set(channel, async (...args) => {
+          handlers.set(channel, real);
+          if (when === "before") await gate;
+          const reply = await real(...args);
+          if (when === "after") await gate;
+          return reply;
+        });
+      },
+      { channel, when },
+    );
+
+  const release = (): Promise<void> => harness.app.evaluate(() => (globalThis as MainSide).release!());
+
+  /** Type a description and leave its editor open. */
+  async function typeDescription(key: string, text: string): Promise<void> {
+    const { page } = harness;
+    await openItem(page, key);
+    await descriptionSection(page).locator("button.inline-empty").click();
+    const surface = descriptionSection(page).locator(".rich-surface[contenteditable]");
+    await surface.click();
+    await surface.pressSequentially(text);
+  }
+
+  async function typeComment(text: string): Promise<void> {
+    await commentEditorSurface(harness.page).click();
+    await commentEditorSurface(harness.page).pressSequentially(text);
+  }
+
+  const commentText = async (): Promise<string> => (await commentEditorSurface(harness.page).innerText()).trim();
+
+  const sendComment = (): Promise<void> =>
+    commentForm(harness.page).getByRole("button", { name: "Comment", exact: true }).click();
+
+  /** The next write goes to the vault on screen, and only there. */
+  async function commentLandsIn(root: string, other: string): Promise<void> {
+    const before = (await readComments(other, "SW-1")).length;
+    await openItem(harness.page, "SW-1");
+    await typeComment("Meant for the vault on screen");
+    await sendComment();
+    await eventually(
+      "the comment on disk",
+      async () => (await readComments(root, "SW-1")).map((c) => c.body.trim()),
+      (bodies) => bodies.includes("Meant for the vault on screen"),
+    );
+    assert.equal((await readComments(other, "SW-1")).length, before, "nothing in the other vault");
+  }
+
+  before(async () => {
+    harness = await launchHarness();
+    await harness.app.evaluate(({ BrowserWindow, dialog }) => {
+      const win = BrowserWindow.getAllWindows()[0];
+      win.unmaximize();
+      win.setSize(1600, 1000);
+      dialog.showOpenDialog = (() =>
+        new Promise((resolve) => {
+          (globalThis as MainSide).answerDialog = (root) =>
+            resolve(root === null ? { canceled: true, filePaths: [] } : { canceled: false, filePaths: [root] });
+        })) as typeof dialog.showOpenDialog;
+    });
+  });
+
+  beforeEach(async () => {
+    made += 1;
+    a = path.join(harness.stem, `home-${made}`);
+    b = path.join(harness.stem, `work-${made}`);
+    await makeVault(a, "Home");
+    await makeVault(b, "Work");
+    await harness.page.reload();
+    await switchButton(harness.page).waitFor();
+    await switchTo(a);
+    await itemRow(harness.page, "SW-1").waitFor();
+  });
+
+  after(async () => {
+    await harness.close();
+  });
+
+  test("a description saved by the click on Switch stays in its vault, and the window moves", async () => {
+    await typeDescription("SW-1", "Written at home");
+    await pressSwitch();
+    await eventually("the save", () => descriptionOf(a, "SW-1"), (text) => text === "Written at home");
+    // On screen too, so the reply is in before the dialog closes.
+    await descriptionSection(harness.page).locator(".description", { hasText: "Written at home" }).waitFor();
+    await answer(b);
+
+    await untilShown(harness.page, b);
+    assert.equal(await panel(harness.page).count(), 0, "the open item closes with its vault");
+    assert.equal(await descriptionOf(b, "SW-1"), "");
+    await commentLandsIn(b, a);
+  });
+
+  test("the same, with the reply to the save held until the other vault is up", async () => {
+    await hold("vault:update-item", "after");
+    await typeDescription("SW-1", "Written at home");
+    await pressSwitch();
+    await eventually("the save", () => descriptionOf(a, "SW-1"), (text) => text === "Written at home");
+    await answer(b);
+    await untilShown(harness.page, b);
+    await release();
+
+    await commentLandsIn(b, a);
+    assert.equal(await shownRoot(harness.page), b);
+    assert.equal(await descriptionOf(b, "SW-1"), "");
+  });
+
+  test("a change on disk while the dialog is up does not keep the window on the old vault", async () => {
+    await pressSwitch();
+    await (await Vault.open(a, { git: true })).createItem({ project: "SW", summary: "From elsewhere" });
+    await itemRow(harness.page, "SW-4").waitFor();
+    await answer(b);
+
+    await untilShown(harness.page, b);
+    await commentLandsIn(b, a);
+  });
+
+  test("a late change of the old vault never brings it back on screen", async () => {
+    const { page, app } = harness;
+    const stale = await page.evaluate(async () => {
+      const result = await (window as unknown as Bridge).vault.getSnapshot();
+      return result.ok ? result.value : null;
+    });
+    assert.equal(stale?.root, a);
+    await switchTo(b);
+
+    // Every vault the window shows from here on, however briefly.
+    await page.evaluate(() => {
+      const seen: string[] = ((window as unknown as { seenRoots: string[] }).seenRoots = []);
+      new MutationObserver(() => {
+        seen.push(document.querySelector(".sidebar-foot .status-line")?.getAttribute("title") ?? "");
+      }).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+    });
+    await app.evaluate(({ BrowserWindow }, snapshot) => {
+      BrowserWindow.getAllWindows()[0].webContents.send("vault:changed", snapshot);
+    }, stale);
+    // Sent after it on the same channel, so once this shows, that was handled.
+    await (await Vault.open(b, { git: true })).createItem({ project: "SW", summary: "From elsewhere" });
+    await itemRow(page, "SW-4").waitFor();
+
+    const seen = await page.evaluate(() => (window as unknown as { seenRoots: string[] }).seenRoots);
+    assert.ok(seen.length > 0, "the recorder saw the later change");
+    assert.deepEqual([...new Set(seen)], [b]);
+  });
+
+  test("a call made for the old vault is refused, and changes neither", async () => {
+    const { page } = harness;
+    await switchTo(b);
+    const send = (root: string) =>
+      page.evaluate(async (meant) => {
+        const result = await (window as unknown as Bridge).vault.forVault!(meant).addComment("SW-1", "By hand");
+        return { ok: result.ok, code: result.ok ? undefined : result.code };
+      }, root);
+
+    assert.deepEqual(await send(a), { ok: false, code: "other-vault" });
+    assert.equal((await readComments(a, "SW-1")).length, 0);
+    assert.equal((await readComments(b, "SW-1")).length, 0);
+    assert.deepEqual(await send(b), { ok: true, code: undefined });
+    assert.equal((await readComments(b, "SW-1")).length, 1);
+  });
+
+  test("a vault made from the dialog is shown, whatever the old one did meanwhile", async () => {
+    const { page, app } = harness;
+    await app.evaluate(({ dialog }) => {
+      dialog.showMessageBox = (async () => ({
+        response: 0,
+        checkboxChecked: false,
+      })) as unknown as typeof dialog.showMessageBox;
+    });
+    const fresh = path.join(harness.stem, `fresh-${made}`);
+    await fs.mkdir(fresh);
+
+    await pressSwitch();
+    await (await Vault.open(a, { git: true })).createItem({ project: "SW", summary: "From elsewhere" });
+    await itemRow(page, "SW-4").waitFor();
+    await answer(fresh);
+
+    await untilShown(page, fresh);
+    assert.equal(await page.locator("table.table tbody tr td.cell-key").count(), 0);
+  });
+
+  test("a vault that cannot be read leaves the old one open and on screen", async () => {
+    const { page } = harness;
+    await fs.rm(path.join(b, "scratch"), { recursive: true, force: true });
+    await fs.writeFile(path.join(b, "scratch"), "not a folder");
+
+    await pressSwitch();
+    await answer(b);
+    await banner(page).filter({ hasText: `${path.basename(a)} is still open.` }).waitFor();
+    assert.match(await banner(page).innerText(), new RegExp(`${path.basename(b)} could not be opened`));
+
+    assert.equal(await shownRoot(page), a);
+    await openItem(page, "SW-1");
+    await typeComment("Still at home");
+    await sendComment();
+    await eventually("the comment on disk", async () => (await readComments(a, "SW-1")).length, (n) => n === 1);
+    const other = await fs.readdir(path.join(b, "items"), { recursive: true });
+    const twin = other.find((file) => file.includes("SW-1"));
+    assert.ok(twin, "the case under test: the other vault has the same key");
+    assert.doesNotMatch(await fs.readFile(path.join(b, "items", twin), "utf8"), /Still at home/);
+  });
+
+  test("ticked rows, filters and an Undo stay behind, and the tab does not", async () => {
+    const { page } = harness;
+    await itemRow(page, "SW-3").click();
+    await panel(page).getByRole("button", { name: "Delete", exact: true }).click();
+    await toast(page).getByRole("button", { name: "Undo" }).waitFor();
+    await itemRow(page, "SW-1").locator("input[type=checkbox]").check();
+    await page.locator(".bulk-bar").waitFor();
+    await switchTo(b);
+
+    await itemRow(page, "SW-3").waitFor();
+    assert.equal(await page.locator(".bulk-bar").count(), 0);
+    assert.equal(await itemRow(page, "SW-1").locator("input[type=checkbox]").isChecked(), false);
+    assert.equal(await toast(page).count(), 0);
+
+    await page.getByRole("tab", { name: "Board" }).click();
+    await page.getByRole("checkbox", { name: "Hide closed" }).uncheck();
+    await page.getByPlaceholder("Filter this view… (/)").fill("nothing like this");
+    await switchTo(a);
+    assert.equal(await page.getByRole("tab", { name: "Board" }).getAttribute("aria-selected"), "true");
+    assert.equal(await page.getByRole("checkbox", { name: "Hide closed" }).isChecked(), true);
+    assert.equal(await page.getByPlaceholder("Filter this view… (/)").inputValue(), "");
+    await page.getByRole("tab", { name: "Backlog" }).click();
+  });
+
+  test("an unsent comment waits in its own vault, and the window says so", async () => {
+    const { page } = harness;
+    await openItem(page, "SW-1");
+    await typeComment("Half a thought");
+    await switchTo(b);
+
+    await toast(page)
+      .getByText(`Your unsent comment on SW-1 is kept with ${path.basename(a)} until you close the app.`)
+      .waitFor();
+    await openItem(page, "SW-1");
+    assert.equal(await commentText(), "");
+    await typeComment("A thought for work");
+    await sendComment();
+    await eventually("the comment on disk", async () => (await readComments(b, "SW-1")).length, (n) => n === 1);
+
+    await switchTo(a);
+    // The comment sent above counts as unsent until its reply is in.
+    await eventually("no notice in the vault that has the text", () => toast(page).count(), (n) => n === 0);
+    await openItem(page, "SW-1");
+    assert.equal(await commentText(), "Half a thought");
+    await sendComment();
+    await eventually(
+      "the comment on disk",
+      async () => (await readComments(a, "SW-1")).map((c) => c.body.trim()),
+      (bodies) => bodies.join() === "Half a thought",
+    );
+    assert.deepEqual((await readComments(b, "SW-1")).map((c) => c.body.trim()), ["A thought for work"]);
+  });
+
+  test("an unsent comment does not follow the panel to the next item, and closing drops it", async () => {
+    const { page } = harness;
+    const shows = (key: string) =>
+      panel(page).locator(`.detail-head .cell-key:text-is(${JSON.stringify(key)})`).waitFor();
+    await openItem(page, "SW-1");
+    await typeComment("Half a thought");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("j");
+    await shows("SW-2");
+    assert.equal(await commentText(), "");
+    await page.keyboard.press("k");
+    await shows("SW-1");
+    assert.equal(await commentText(), "Half a thought");
+
+    await panel(page).getByRole("button", { name: "Close", exact: true }).click();
+    await openItem(page, "SW-1");
+    assert.equal(await commentText(), "");
+  });
+
+  test("a description that comes too late is refused, and its text is kept to save again", async () => {
+    const { page } = harness;
+    await hold("vault:update-item", "before");
+    await typeDescription("SW-1", "Written at home");
+    await pressSwitch();
+    await answer(b);
+    await untilShown(page, b);
+    await release();
+
+    await banner(page).filter({ hasText: "Nothing was changed." }).waitFor();
+    await toast(page).getByText("Your unsaved description of SW-1 is kept with").waitFor();
+    assert.equal(await descriptionOf(a, "SW-1"), "");
+    assert.equal(await descriptionOf(b, "SW-1"), "");
+
+    await switchTo(a);
+    await openItem(page, "SW-1");
+    const kept = panel(page).locator(".description-refused");
+    assert.equal(await kept.locator("pre").innerText(), "Written at home");
+    await kept.getByRole("button", { name: "Save it now" }).click();
+    await eventually("the save", () => descriptionOf(a, "SW-1"), (text) => text === "Written at home");
+    await kept.waitFor({ state: "detached" });
+  });
+});

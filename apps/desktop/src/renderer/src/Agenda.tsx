@@ -4,6 +4,7 @@ import { isTickedFor, todayIso } from "todo-vault/recurrence";
 import type { AgendaScope, AgendaView } from "@shared/api";
 import { groupIntoBands } from "todo-vault/ordering";
 import { AgendaDueDate, Cadence, PriorityMark, StatusPill, TickButton } from "./pieces";
+import { useVaultCalls } from "./vault-calls";
 
 /** The phrase each scope reads naturally with, e.g. "Due ${phrase}". */
 const SCOPE_PHRASE: Record<AgendaScope, string> = {
@@ -52,6 +53,7 @@ export function Agenda({
   /** Log a recurring item as done for this period, or undo that. */
   onTick?: (key: string, undo: boolean) => void;
 }): React.JSX.Element {
+  const calls = useVaultCalls();
   const [sections, setSections] = useState<AgendaView[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -59,7 +61,7 @@ export function Agenda({
   // today's date, so it belongs in the core rather than being derived here.
   useEffect(() => {
     let live = true;
-    void window.vault.getAgenda(scope).then((result) => {
+    void calls.getAgenda(scope).then((result) => {
       if (!live) return;
       if (result.ok) {
         setSections(result.value);

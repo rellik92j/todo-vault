@@ -35,6 +35,8 @@ import {
   legalParents,
   legalTransitions,
 } from "./pieces";
+import { EMPTY_DRAFTS, useDraft } from "./drafts";
+import { useVaultCalls } from "./vault-calls";
 
 /**
  * Everything the vault knows about one item, editable in place.
@@ -97,6 +99,7 @@ export function ItemDetail({
   /** What only this panel knows: whether a click away would lose typed text. */
   onOutstandingChange?: (state: { unsentComment: boolean }) => void;
 }): React.JSX.Element {
+  const calls = useVaultCalls();
   const [related, setRelated] = useState<{
     children: Item[];
     backlinks: Item[];
@@ -120,11 +123,16 @@ export function ItemDetail({
   const [showHistory, setShowHistory] = useState(false);
   /** null until the first page arrives — distinct from an item with no history. */
   const [history, setHistory] = useState<HistoryEntry[] | null>(null);
-  const [comment, setComment] = useState("");
+  // Kept by item outside this panel, so it is never on screen for another one,
+  // and is still there after a switch of vault and back. See drafts.ts.
+  const [comment, setComment] = useDraft("comment", item.id, item.key);
   // Bumped after a successful post, to remount the editor — RichEditor takes
   // its content once, at mount, so setComment("") alone would clear the state
   // and leave the typed text on screen. CreateDialog:63 has the same trick.
+  // The item's id is in the key beside it, for the same reason.
   const [commentGeneration, setCommentGeneration] = useState(0);
+  const itemId = useRef(item.id);
+  itemId.current = item.id;
   const unsentComment = comment.trim() !== "";
   const commentFormRef = useRef<HTMLFormElement | null>(null);
   const [showUnsentNotice, setShowUnsentNotice] = useState(false);
@@ -132,7 +140,7 @@ export function ItemDetail({
   useEffect(() => {
     onOutstandingChange?.({ unsentComment });
   }, [unsentComment, onOutstandingChange]);
-  // Closing unmounts the panel with nothing unsent left behind it.
+  // A panel that is not there has nothing to protect from a click.
   useEffect(() => () => onOutstandingChange?.({ unsentComment: false }), [onOutstandingChange]);
 
   useEffect(() => {
@@ -144,8 +152,10 @@ export function ItemDetail({
   useEffect(() => {
     if (!unsentComment) setShowUnsentNotice(false);
   }, [unsentComment]);
-  const [linkDraft, setLinkDraft] = useState({ type: "url", target: "", label: "" });
-  const [showLinkForm, setShowLinkForm] = useState(false);
+  const [linkDraft, setLinkDraft] = useDraft("link", item.id, item.key);
+  const showLinkForm = linkDraft.open;
+  /** A description the vault refused, so that the text is not lost with the editor. */
+  const [refusedDescription, setRefusedDescription] = useDraft("description", item.id, item.key);
   /**
    * The index of the link row whose label is open for editing. An index is
    * enough because a relabel keeps the row where it stands; it is cleared when
@@ -176,7 +186,7 @@ export function ItemDetail({
 
   useEffect(() => {
     let live = true;
-    void window.vault.getRelated(item.key).then((result) => {
+    void calls.getRelated(item.key).then((result) => {
       if (live && result.ok) setRelated(result.value);
     });
     return () => {
@@ -210,7 +220,7 @@ export function ItemDetail({
   useEffect(() => {
     if (!showHistory) return;
     let live = true;
-    void window.vault.getHistory({ key: item.key, limit: 10 }).then((result) => {
+    void calls.getHistory({ key: item.key, limit: 10 }).then((result) => {
       if (live && result.ok) setHistory(result.value.entries);
     });
     return () => {
@@ -231,11 +241,17 @@ export function ItemDetail({
   }, [item.key]);
 
   const patch = (fields: Record<string, unknown>): void => {
-    void mutate(() => window.vault.updateItem(item.key, fields));
+    void mutate(() => calls.updateItem(item.key, fields));
+  };
+
+  const saveDescription = (description: string): void => {
+    void mutate(() => calls.updateItem(item.key, { description })).then((err) => {
+      setRefusedDescription((kept) => (err ? description : kept === description ? "" : kept));
+    });
   };
 
   const reveal = (kind: "item" | "attachment", value: string): void => {
-    void window.vault.revealPath({ kind, value });
+    void calls.revealPath({ kind, value });
   };
 
   // Routed through `mutate` even though nothing here touches the snapshot,
@@ -245,7 +261,7 @@ export function ItemDetail({
     kind: "attachment" | "file" | "folder" | "external",
     value: string,
   ): void => {
-    void mutate(() => window.vault.openTarget({ kind, value }));
+    void mutate(() => calls.openTarget({ kind, value }));
   };
 
   // Only legal destinations, plus the current one, so a rejected write is
@@ -330,7 +346,7 @@ export function ItemDetail({
         // Stored as `type: url`, whatever the host: a separate link type would
         // be an enum value older builds cannot parse. See SCHEMA.md.
         const error = await mutate(() =>
-          window.vault.addLink(item.key, { type: "url", target: url }),
+          calls.addLink(item.key, { type: "url", target: url }),
         );
         if (error) return;
       }
@@ -390,7 +406,7 @@ export function ItemDetail({
               value={item.status}
               options={statusOptions}
               labels={STATUS_LABELS}
-              onCommit={(status) => void mutate(() => window.vault.transitionItem(item.key, status))}
+              onCommit={(status) => void mutate(() => calls.transitionItem(item.key, status))}
             />
             {legalTransitions(item.status).length === 0 && (
               <span className="field-note">no moves from here</span>
@@ -477,7 +493,7 @@ export function ItemDetail({
                   className={`tick-wide${ticked ? " tick-done" : ""}`}
                   aria-pressed={ticked}
                   onClick={() =>
-                    void mutate(() => window.vault.tickItem(item.key, undefined, ticked))
+                    void mutate(() => calls.tickItem(item.key, undefined, ticked))
                   }
                 >
                   {ticked ? "✓ done this period — undo" : `✓ log as done`}
@@ -588,9 +604,21 @@ export function ItemDetail({
             editing={editingDescription}
             setEditing={setEditingDescription}
             source={sourceDescription}
-            onCommit={(description) => patch({ description })}
+            onCommit={saveDescription}
             onOpenLink={(href) => openTarget("external", href)}
           />
+          {refusedDescription && !editingDescription && (
+            <div className="description-refused" role="status">
+              <div className="field-note">This text was not saved.</div>
+              <pre>{refusedDescription}</pre>
+              <button className="btn" onClick={() => saveDescription(refusedDescription)}>
+                Save it now
+              </button>{" "}
+              <button className="btn" onClick={() => setRefusedDescription("")}>
+                Discard
+              </button>
+            </div>
+          )}
         </div>
 
         {/*
@@ -623,7 +651,7 @@ export function ItemDetail({
         <div className="detail-section">
           <h3>
             Links
-            <button className="add-btn" onClick={() => setShowLinkForm((v) => !v)}>
+            <button className="add-btn" onClick={() => setLinkDraft({ ...linkDraft, open: !showLinkForm })}>
               {showLinkForm ? "cancel" : "+ add"}
             </button>
           </h3>
@@ -635,7 +663,7 @@ export function ItemDetail({
                 e.preventDefault();
                 if (!linkDraft.target.trim()) return;
                 void mutate(() =>
-                  window.vault.addLink(item.key, {
+                  calls.addLink(item.key, {
                     // "onedrive" is a mode of this form, not a link type. It
                     // stores `url`, because `LinkSchema.type` is a zod enum and
                     // an older build reading a value it does not know fails to
@@ -646,10 +674,7 @@ export function ItemDetail({
                     label: linkDraft.label.trim() || undefined,
                   }),
                 ).then((err) => {
-                  if (!err) {
-                    setLinkDraft({ type: "url", target: "", label: "" });
-                    setShowLinkForm(false);
-                  }
+                  if (!err) setLinkDraft(EMPTY_DRAFTS.link);
                 });
               }}
             >
@@ -695,7 +720,7 @@ export function ItemDetail({
                     link={link}
                     onDone={() => setEditingLink(null)}
                     onCommit={(next) =>
-                      void mutate(() => window.vault.relabelLink(item.key, link, next))
+                      void mutate(() => calls.relabelLink(item.key, link, next))
                     }
                   />
                 ) : link.type === "item" ? (
@@ -761,7 +786,7 @@ export function ItemDetail({
                   // Removing a row shifts the ones below it, so an open editor
                   // would now point at a different link.
                   setEditingLink(null);
-                  void mutate(() => window.vault.removeLink(item.key, link));
+                  void mutate(() => calls.removeLink(item.key, link));
                 }}
               >
                 ✕
@@ -776,10 +801,10 @@ export function ItemDetail({
         <div className="detail-section">
           <h3>
             Attachments
-            <button className="add-btn" onClick={() => void mutate(() => window.vault.attachViaDialog(item.key, true))}>
+            <button className="add-btn" onClick={() => void mutate(() => calls.attachViaDialog(item.key, true))}>
               + copy in
             </button>
-            <button className="add-btn" onClick={() => void mutate(() => window.vault.attachViaDialog(item.key, false))}>
+            <button className="add-btn" onClick={() => void mutate(() => calls.attachViaDialog(item.key, false))}>
               + link in place
             </button>
           </h3>
@@ -856,15 +881,16 @@ export function ItemDetail({
             onSubmit={(e) => {
               e.preventDefault();
               if (!comment.trim()) return;
-              void mutate(() => window.vault.addComment(item.key, comment)).then((err) => {
-                if (!err) {
-                  setComment("");
-                  setCommentGeneration((n) => n + 1);
-                }
+              void mutate(() => calls.addComment(item.key, comment)).then((err) => {
+                if (err) return;
+                setComment("");
+                // Not if the panel has moved on: that editor holds another
+                // item's comment, and a remount would take the caret from it.
+                if (itemId.current === item.id) setCommentGeneration((n) => n + 1);
               });
             }}
           >
-            <RichEditor key={commentGeneration} value={comment} onChange={setComment} />
+            <RichEditor key={`${item.id}:${commentGeneration}`} value={comment} onChange={setComment} />
             <button className="btn" type="submit" disabled={!comment.trim()}>
               Comment
             </button>

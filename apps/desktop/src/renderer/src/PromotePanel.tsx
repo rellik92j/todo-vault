@@ -6,6 +6,7 @@ import { ItemFormFields } from "./ItemFormFields";
 import { prefill } from "./promote";
 import { shortAge } from "./scratch";
 import { useItemForm } from "./useItemForm";
+import { useVaultCalls } from "./vault-calls";
 
 /**
  * What carries from one promote to the next. See STICKY_FIELDS in core's
@@ -63,6 +64,7 @@ export function PromotePanel({
     keep: boolean,
   ) => Promise<{ error: string | null; createdKey: string | null }>;
 }): React.JSX.Element {
+  const calls = useVaultCalls();
   const first = useMemo(() => prefill(note.text), []); // eslint-disable-line react-hooks/exhaustive-deps
   const form = useItemForm({
     projects,
@@ -161,7 +163,7 @@ export function PromotePanel({
     setDrafting(true);
     setError(null);
 
-    const result = await window.vault.draftItem(note.text, form.values.project || null);
+    const result = await calls.draftItem(note.text, form.values.project || null);
     if (draftFor.current !== asked) return;
     setDrafting(false);
     draftFor.current = null;

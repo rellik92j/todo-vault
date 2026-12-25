@@ -2226,6 +2226,17 @@ input[type="date"]::-webkit-calendar-picker-indicator:hover {
   color: var(--text);
 }
 
+.description-refused {
+  margin-top: 8px;
+}
+.description-refused pre {
+  max-height: 160px;
+  margin: 4px 0 6px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .btn-danger {
   border-color: var(--border-strong);
   color: var(--text-dim);

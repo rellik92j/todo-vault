@@ -3,6 +3,7 @@ import type { ScratchNote } from "todo-vault";
 
 import { Markdown } from "./Markdown";
 import { PastePrompt } from "./PastePrompt";
+import { useDraft, type NoteEdit } from "./drafts";
 import { shortAge } from "./scratch";
 import { usePasteSplit } from "./usePasteSplit";
 
@@ -48,7 +49,8 @@ export function ScratchPage({
   onRemove: (id: string) => void;
   onOpenLink: (href: string) => void;
 }): React.JSX.Element {
-  const [draft, setDraft] = useState("");
+  // These two outlive the page: see drafts.ts.
+  const [draft, setDraft] = useDraft("pageNote");
   const [error, setError] = useState<string | null>(null);
   const boxRef = useRef<HTMLTextAreaElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -64,7 +66,7 @@ export function ScratchPage({
       ?.scrollIntoView({ block: "nearest" });
   }, [selectedId]);
 
-  const [editing, setEditing] = useState<Edit | null>(null);
+  const [editing, setEditing] = useDraft("noteEdit");
   // A save in flight, so the blur that follows a Ctrl+Enter cannot send it again.
   const saving = useRef(false);
 
@@ -251,14 +253,6 @@ export function ScratchPage({
   );
 }
 
-interface Edit {
-  id: string;
-  draft: string;
-  error: string | null;
-  /** The save was refused with "No scratch note": the file is gone. */
-  missing: boolean;
-}
-
 /**
  * A note's text in a box, in place of its Markdown. Ctrl+Enter or leaving the box
  * saves, Escape puts the note back as it was. Once the note has gone, neither
@@ -273,7 +267,7 @@ function NoteEditor({
   onSaveAsNew,
   onCancel,
 }: {
-  edit: Edit;
+  edit: NoteEdit;
   gone: boolean;
   onChange: (next: string) => void;
   onSave: () => void;

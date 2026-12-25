@@ -4498,7 +4498,8 @@ Another item's card or row switches the panel, as it always has. The one change
 is that with a comment unsent it does not switch either, because switching
 loses the text as surely as closing. `ItemDetail` is mounted without a `key`,
 so the text would in fact have followed the person onto the next item, where
-posting it would comment on the wrong one.
+posting it would comment on the wrong one. (Since TV-129 the text stays with its
+own item, by whatever route the panel moves on.)
 
 **The rules are one pure function, and App only wires it.**
 `outside-click.ts` decides `close`, `leave-field`, `stay` or `ignore` from
@@ -6171,3 +6172,36 @@ whole project, so one broken file would have stopped all ordering in it.
 **One that never loaded** is still refused as a target, neighbour or parent. Its
 name is all there is to say it is an item. The error names the file rather than
 calling the key unknown.
+
+## The window shows the vault that is open, and writes go to the one shown ✅ built and driven
+
+TV-128 and TV-129. The window kept one reply out of several by order of arrival,
+so a save finishing during a switch could make it drop the new vault's snapshot.
+It went on showing the old vault while main had the new one open, and since two
+vaults often share keys, the next comment went to the other vault's item. An
+unsent comment also stayed in its box when the panel moved to another item or
+another vault.
+
+**Main decides, not the window.** Each call that touches a vault carries the root
+of the vault on screen (`VaultApi.forVault`), and main refuses it, with the code
+`other-vault`, if another one is open. The check runs in the same tick as the
+call to the service, which ties a write to the vault open at that moment. Getting
+the window to agree with main faster would only have made the gap smaller. In the
+renderer `window.vault` has no such call in its type, so an unbound one does not
+typecheck. `forVault` is optional and the old calls still work, because
+SessionsAI has the same contract.
+
+**The higher `opening` wins** (`adopt-snapshot.ts`), not the last to arrive and
+not the path, since a vault can be left and come back to.
+
+**A switch starts the window afresh.** `Workspace` is keyed by the vault's root,
+so what is in it cannot be carried over by forgetting to reset it. The user chose
+to keep only the tab. A switch and a Jira push refuse to overlap.
+
+**A vault that cannot be read gives way to the old one** (`vault-switch.ts`). If
+that cannot be read either, the window has nothing open and says so.
+
+**Unsaved text lives outside the panel** (`drafts.ts`), by vault, item and kind,
+until the app closes. ✕ and Escape still discard it. The rule that a click on
+another card is refused while a comment is unsent stayed, since the user chose it,
+though the text would no longer be lost.

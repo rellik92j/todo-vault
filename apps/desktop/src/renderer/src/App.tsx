@@ -3,9 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 // pieces.tsx: the root pulls vault.js, and node:fs with it, into the bundle.
 import { ITEM_TYPES, type ItemType } from "todo-vault/constants";
 import type { CreateItemInput, Item, ScratchNote, Status } from "todo-vault";
-import type { AgendaScope, ProjectSummary, ThemePreference } from "@shared/api";
+import type { AgendaScope, ProjectSummary, ThemePreference, VaultSnapshot } from "@shared/api";
 
-import { useVault } from "./useVault";
+import { drafts, useKeptElsewhere } from "./drafts";
+import { useVault, type VaultState } from "./useVault";
+import { ShownVaultContext, type ShownVault } from "./vault-calls";
 import { BacklogTable } from "./BacklogTable";
 import { Board } from "./Board";
 import { Agenda } from "./Agenda";
@@ -49,9 +51,72 @@ type View = "backlog" | "board" | "agenda" | "calendar" | "history" | "scratch";
 /** What a new-item form should open pointed at. Empty from the toolbar. */
 type NewItemDefaults = { project?: string; type?: ItemType; parent?: string };
 
+/**
+ * What outlives a switch of vault: the data layer, which tab is up, and the
+ * notice about text left behind. The rest is `Workspace`.
+ */
 export function App(): React.JSX.Element {
   const vault = useVault();
   const [view, setView] = useState<View>("backlog");
+  const { snapshot, calls } = vault;
+  const root = snapshot?.root ?? null;
+
+  const shown = useMemo<ShownVault | null>(() => (root === null ? null : { root, calls }), [root, calls]);
+
+  // Up until it is dismissed or the text is dealt with, and said afresh after
+  // the next switch.
+  const kept = useKeptElsewhere(root);
+  const [dismissedIn, setDismissedIn] = useState<string | null>(null);
+  useEffect(() => setDismissedIn(null), [root]);
+
+  if (!snapshot || !shown) {
+    return (
+      <Welcome
+        loading={vault.loading || vault.switching}
+        error={vault.error}
+        onChoose={vault.chooseVault}
+        onOpen={vault.openVault}
+      />
+    );
+  }
+
+  return (
+    <ShownVaultContext.Provider value={shown}>
+      <Workspace
+        key={shown.root}
+        vault={vault}
+        snapshot={snapshot}
+        view={view}
+        setView={setView}
+        keptNotice={dismissedIn === root ? null : kept}
+        onDismissKept={() => setDismissedIn(root)}
+      />
+    </ShownVaultContext.Provider>
+  );
+}
+
+/**
+ * The window over one vault. Keyed by its folder, so that a switch starts it
+ * afresh: a filter, a ticked row or an open item means something else, or
+ * nothing, in the next vault, where the same key can be another item (TV-128).
+ */
+function Workspace({
+  vault,
+  snapshot,
+  view,
+  setView,
+  keptNotice,
+  onDismissKept,
+}: {
+  vault: VaultState;
+  snapshot: VaultSnapshot;
+  view: View;
+  setView: React.Dispatch<React.SetStateAction<View>>;
+  /** What was typed in another vault and not saved, or null. */
+  keptNotice: string | null;
+  onDismissKept: () => void;
+}): React.JSX.Element {
+  const { calls, switching } = vault;
   const [project, setProject] = useState<string | null>(null);
   const [status, setStatus] = useState<Status | "all">("all");
   const [cadence, setCadence] = useState<string>("all");
@@ -219,7 +284,13 @@ export function App(): React.JSX.Element {
 
   const searchRef = useRef<HTMLInputElement | null>(null);
 
-  const snapshot = vault.snapshot;
+  // `inert` takes focus off the Switch button. A cancelled dialog gives it back.
+  const switchRef = useRef<HTMLButtonElement | null>(null);
+  const wasSwitching = useRef(false);
+  useEffect(() => {
+    if (!switching && wasSwitching.current) switchRef.current?.focus({ preventScroll: true });
+    wasSwitching.current = switching;
+  }, [switching]);
 
   /** Any overlay that owns the keyboard while it is up. */
   const overlaid =
@@ -243,7 +314,7 @@ export function App(): React.JSX.Element {
     });
   }, []);
 
-  const scratch = useMemo<ScratchNote[]>(() => snapshot?.scratch ?? [], [snapshot]);
+  const scratch = useMemo<ScratchNote[]>(() => snapshot.scratch ?? [], [snapshot]);
 
   useEffect(() => {
     if (!notice) return;
@@ -274,11 +345,11 @@ export function App(): React.JSX.Element {
    * while leaving its cards on the board would be worse than not hiding it.
    */
   const visibleProjects = useMemo<ProjectSummary[]>(
-    () => snapshot?.projects.filter((p) => !p.hidden) ?? [],
+    () => snapshot.projects.filter((p) => !p.hidden),
     [snapshot],
   );
   const hiddenProjects = useMemo<ProjectSummary[]>(
-    () => snapshot?.projects.filter((p) => p.hidden) ?? [],
+    () => snapshot.projects.filter((p) => p.hidden),
     [snapshot],
   );
   const hiddenKeys = useMemo(
@@ -288,7 +359,7 @@ export function App(): React.JSX.Element {
 
   /** Every item this window will admit exists. The agenda works from this too. */
   const visibleItems = useMemo<Item[]>(
-    () => snapshot?.items.filter((i) => !hiddenKeys.has(i.project)) ?? [],
+    () => snapshot.items.filter((i) => !hiddenKeys.has(i.project)),
     [snapshot, hiddenKeys],
   );
 
@@ -306,7 +377,7 @@ export function App(): React.JSX.Element {
    * return an empty view, which is the exact failure the dangling-filter recovery
    * below exists to prevent.
    */
-  const allReporters = useMemo(() => knownReporters(snapshot?.items ?? []), [snapshot]);
+  const allReporters = useMemo(() => knownReporters(snapshot.items), [snapshot]);
   const reporters = useMemo(() => knownReporters(visibleItems), [visibleItems]);
 
   /**
@@ -315,7 +386,7 @@ export function App(): React.JSX.Element {
    * is no `assignees` (visible-only) twin because nothing filters on assignee
    * yet; see the toolbar non-goal.
    */
-  const allAssignees = useMemo(() => knownPeople(snapshot?.items ?? [], "assignee"), [snapshot]);
+  const allAssignees = useMemo(() => knownPeople(snapshot.items, "assignee"), [snapshot]);
 
   /**
    * Open items per project, for the Hide button's tooltip. The count alone is
@@ -324,7 +395,7 @@ export function App(): React.JSX.Element {
    */
   const openByProject = useMemo(() => {
     const map = new Map<string, string[]>();
-    for (const item of snapshot?.items ?? []) {
+    for (const item of snapshot.items) {
       if (isClosed(item.status)) continue;
       const list = map.get(item.project);
       if (list) list.push(item.key);
@@ -364,7 +435,6 @@ export function App(): React.JSX.Element {
   // A selection that no longer exists — deleted, or re-keyed by a project
   // rename — must not leave a stale panel open.
   useEffect(() => {
-    if (!snapshot) return;
     // Against the visible set, not the whole snapshot: an item can also leave
     // the window by having its project hidden, and a detail panel left open on
     // one is a card from a project the sidebar says is not there.
@@ -397,7 +467,6 @@ export function App(): React.JSX.Element {
   }, [snapshot, visibleItems, selected, detailKey, project, reporter, reporters]);
 
   const filtered = useMemo<Item[]>(() => {
-    if (!snapshot) return [];
     const needle = text.trim().toLowerCase();
     const today = todayIso();
     const dropLater = hideLater && (view === "backlog" || view === "board");
@@ -426,7 +495,7 @@ export function App(): React.JSX.Element {
    * rows look like they point at nothing.
    */
   const liveKeys = useMemo(
-    () => new Set((snapshot?.items ?? []).map((i) => i.key)),
+    () => new Set(snapshot.items.map((i) => i.key)),
     [snapshot],
   );
 
@@ -508,6 +577,16 @@ export function App(): React.JSX.Element {
     const shown = new Set(filtered.map((i) => i.key));
     return checkedItems.filter((i) => !shown.has(i.key)).length;
   }, [checked, checkedItems, filtered]);
+
+  /**
+   * Close the panel on purpose, which throws away what was half typed in it.
+   * Moving it to another item does not: that text waits for its own item.
+   */
+  const detailId = detailItem?.id;
+  const closeDetail = useCallback(() => {
+    if (detailId !== undefined) drafts.discardItem(snapshot.root, detailId);
+    setDetailKey(null);
+  }, [detailId, snapshot.root]);
 
   /** Open an item in the detail panel, and put the cursor on it. */
   const open = useCallback((key: string) => {
@@ -835,6 +914,7 @@ export function App(): React.JSX.Element {
    */
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
+      if (switching) return;
       const typing = isTypingTarget(event.target);
       const plain = !event.ctrlKey && !event.metaKey && !event.altKey;
 
@@ -879,7 +959,7 @@ export function App(): React.JSX.Element {
           clearChecked();
           return;
         }
-        if (detailKey) setDetailKey(null);
+        if (detailKey) closeDetail();
         else setSelected(null);
         return;
       }
@@ -1067,6 +1147,8 @@ export function App(): React.JSX.Element {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [
+    switching,
+    closeDetail,
     overlaid,
     view,
     detailKey,
@@ -1095,7 +1177,7 @@ export function App(): React.JSX.Element {
 
     Capture phase, on document, so it runs before React's own handlers on the
     root. That is what lets "stay" swallow a click on another card before the
-    card's onClick switches the panel and takes the unsent comment with it.
+    card's onClick switches the panel away from the unsent comment.
 
     What changes while a click is in progress is read through a ref rather than
     listed as a dependency. A blur that commits a field makes `busy` flip
@@ -1110,6 +1192,8 @@ export function App(): React.JSX.Element {
   const [refusedClicks, setRefusedClicks] = useState(0);
   const clickContext = useRef({ overlaid, busy: vault.busy });
   clickContext.current = { overlaid, busy: vault.busy };
+  const closeRef = useRef(closeDetail);
+  closeRef.current = closeDetail;
 
   useEffect(() => {
     if (!detailOpen) {
@@ -1158,7 +1242,7 @@ export function App(): React.JSX.Element {
         busy: clickContext.current.busy,
       });
       if (action === "close") {
-        setDetailKey(null);
+        closeRef.current();
       } else if (action === "leave-field") {
         const active = document.activeElement;
         if (active instanceof HTMLElement && inPanel(active)) active.blur();
@@ -1186,7 +1270,7 @@ export function App(): React.JSX.Element {
     setDragProject(null);
     if (from === -1 || to === -1) return;
     void vault.mutate(() =>
-      window.vault.moveProject(
+      calls.moveProject(
         dragProject,
         from < to ? { after: target.key } : { before: target.key },
       ),
@@ -1202,14 +1286,14 @@ export function App(): React.JSX.Element {
    */
   const handleHideProject = useCallback(
     (key: string) => {
-      void vault.mutate(() => window.vault.hideProject(key));
+      void vault.mutate(() => calls.hideProject(key));
     },
     [vault],
   );
 
   const handleUnhideProject = useCallback(
     (key: string) => {
-      void vault.mutate(() => window.vault.unhideProject(key));
+      void vault.mutate(() => calls.unhideProject(key));
     },
     [vault],
   );
@@ -1227,19 +1311,10 @@ export function App(): React.JSX.Element {
     return message;
   };
 
-  if (!snapshot) {
-    return (
-      <Welcome
-        loading={vault.loading}
-        error={vault.error}
-        onChoose={vault.chooseVault}
-        onOpen={vault.openVault}
-      />
-    );
-  }
-
   return (
-    <div className="app">
+    // Nothing typed or clicked here once a switch has begun: it would land in a
+    // view that is about to go.
+    <div className="app" inert={switching}>
       <nav className="sidebar">
         <div className="app-title">
           <span className="app-name">{APP_NAME}</span>
@@ -1374,7 +1449,7 @@ export function App(): React.JSX.Element {
             </span>
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button className="btn" onClick={() => void window.vault.revealPath({ kind: "vault" })}>
+            <button className="btn" onClick={() => void calls.revealPath({ kind: "vault" })}>
               Folder
             </button>
             <button className="btn" onClick={() => setShowTrash(true)} title="Trash (t)">
@@ -1392,8 +1467,8 @@ export function App(): React.JSX.Element {
             >
               Hidden{hiddenProjects.length > 0 ? ` (${hiddenProjects.length})` : ""}
             </button>
-            <button className="btn" onClick={vault.chooseVault}>
-              Switch
+            <button className="btn" ref={switchRef} onClick={vault.chooseVault}>
+              {switching ? "Switching…" : "Switch"}
             </button>
             <button
               className="btn"
@@ -1743,10 +1818,10 @@ export function App(): React.JSX.Element {
               selected={selected}
               onSelect={open}
               onTransition={(key, next) =>
-                void vault.mutate(() => window.vault.transitionItem(key, next))
+                void vault.mutate(() => calls.transitionItem(key, next))
               }
               onReorder={(key, position) =>
-                void vault.mutate(() => window.vault.moveItem(key, position))
+                void vault.mutate(() => calls.moveItem(key, position))
               }
             />
           )}
@@ -1765,7 +1840,7 @@ export function App(): React.JSX.Element {
               onSelect={open}
               onOrder={setAgendaOrder}
               onTick={(key, undo) =>
-                void vault.mutate(() => window.vault.tickItem(key, undefined, undo))
+                void vault.mutate(() => calls.tickItem(key, undefined, undo))
               }
             />
           )}
@@ -1778,7 +1853,7 @@ export function App(): React.JSX.Element {
               onSelect={open}
               onJumpToMonth={setMonth}
               onReschedule={(key, dueDate) =>
-                void vault.mutate(() => window.vault.updateItem(key, { dueDate }))
+                void vault.mutate(() => calls.updateItem(key, { dueDate }))
               }
             />
           )}
@@ -1793,7 +1868,7 @@ export function App(): React.JSX.Element {
               onUpdate={updateNote}
               onAddMany={(lines) => addManyNotes(lines, false)}
               onRemove={(id) => void removeNote(id)}
-              onOpenLink={(href) => void window.vault.openTarget({ kind: "external", value: href })}
+              onOpenLink={(href) => void calls.openTarget({ kind: "external", value: href })}
             />
           )}
           {view === "history" && (
@@ -1854,7 +1929,7 @@ export function App(): React.JSX.Element {
           assignees={allAssignees}
           editSummary={editSummaryFor === detailItem.key}
           onEditSummaryConsumed={() => setEditSummaryFor(null)}
-          onClose={() => setDetailKey(null)}
+          onClose={closeDetail}
           onSelect={open}
           onDelete={handleDelete}
           onPushToJira={(key) => setJiraPushKeys([key])}
@@ -1974,6 +2049,16 @@ export function App(): React.JSX.Element {
             </button>
           )}
           <button className="banner-close" onClick={() => setNotice(null)} aria-label="Dismiss">
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* Stays up, so not over the bulk bar's buttons. */}
+      {!vault.undo && !notice && !bulkBarOpen && keptNotice && (
+        <div className="toast" role="status">
+          <span style={{ flex: 1 }}>{keptNotice}</span>
+          <button className="banner-close" onClick={onDismissKept} aria-label="Dismiss">
             ✕
           </button>
         </div>

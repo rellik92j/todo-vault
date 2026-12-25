@@ -5,6 +5,7 @@ import type { ClaudeStatus, ProjectSummary } from "@shared/api";
 
 import { ItemFormFields } from "./ItemFormFields";
 import { useItemForm } from "./useItemForm";
+import { useVaultCalls } from "./vault-calls";
 
 /**
  * New item form, shaped to CreateItemInput so the vault's own validation is the
@@ -38,6 +39,7 @@ export function CreateDialog({
   /** Resolves to an error message, or null once the item exists. */
   onCreate: (input: Record<string, unknown>) => Promise<string | null>;
 }): React.JSX.Element {
+  const calls = useVaultCalls();
   const form = useItemForm({
     projects,
     items,
@@ -81,7 +83,7 @@ export function CreateDialog({
     setDrafting(true);
     setError(null);
 
-    const result = await window.vault.draftItem(prompt.trim(), form.values.project || null);
+    const result = await calls.draftItem(prompt.trim(), form.values.project || null);
     setDrafting(false);
 
     if (!result.ok) {
