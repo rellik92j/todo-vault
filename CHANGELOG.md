@@ -9,6 +9,116 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Until 1.0.0
 the version is pre-1.0 semver: 1.0.0 is reserved for freezing the vault file
 format (`SCHEMA.md`) and the MCP tool names and shapes.
 
+## [0.15.0] - 2026-12-24
+
+Changes stay with the vault they were made for: the desktop app shows the open
+vault after a switch and refuses a change meant for another one, and a queued
+write no longer lands in the next vault. An item whose file cannot be read is
+no longer overwritten. Moving one card no longer rewrites its whole project.
+Nothing in the vault's file format changes. Embedders: see "Snapshots and
+changes" and "Opening another vault" in `EMBED.md`, which calls this version
+"the release after v0.14.0".
+
+### Added
+
+- **Embedders: `opening` on a snapshot says which vault it is of.** It goes up
+  each time the service opens a vault, the same folder again included. Drop a
+  snapshot whose number is lower than the last one you showed: a `changed`
+  event for the last vault can still arrive after the next has taken over. It
+  is optional in the type, and an older `host.cjs` does not send it. (#203)
+- **Hosts of the desktop UI: `forVault` and `code: "other-vault"` on
+  `VaultApi`.** `forVault(root)` returns the calls that touch a vault, each
+  refused with that code while another vault is open. Both are optional, so an
+  existing implementation still compiles and works. Without `forVault`, the
+  UI's calls go to whichever vault is open, so provide it if your host can open
+  another vault while the UI is up. The comments in
+  `apps/desktop/src/shared/api.ts` say how. (#204)
+
+### Changed
+
+- **Moving an item writes only what its new place needs.** One move used to
+  rewrite the whole project whenever any item in it had no rank, which new
+  items never have. In a synthetic project of 526 items, a move between two
+  ranked cards now writes 1 file instead of 525. Some moves write more:
+  - A move below items without a rank ranks those too. The first move to the
+    end of To Do there wrote 42 files, and the first to the end of Done 210.
+  - Where no whole number is left between two ranks, the few ranked items after
+    that place are spread out.
+  - Ranks near 2^53, which only a hand edit makes, are still all renumbered.
+
+  An older build that moves an item still rewrites the project. A closed item
+  without a rank that is reopened goes to its key's place among the others
+  without one. (#200)
+- **The same `updated` no longer means the same item.** Only the item you move
+  gets a new `updated`. Others can be given a `rank` by that move and keep
+  theirs. (#200)
+- **`vault_move_item` refuses neighbours named in the wrong order before
+  anything is written.** An item placed next to one on the other side, open or
+  closed, takes that place once its status changes to match. With one neighbour
+  on each side, the item goes next to the one on its own side. (#200)
+- **Switching vaults in the desktop app keeps only the current tab.** The open
+  item closes, the filters and "Hide closed" reset, and ticked rows and the Undo
+  offer stay behind. Nothing can be typed or clicked while a vault is opening. A
+  switch is refused during a Jira push, and a push during a switch. (#204)
+
+### Fixed
+
+- **After a vault switch, the desktop app shows the vault that is open.** A save
+  or a change on disk during the switch could leave the old vault on screen, and
+  a comment posted there went to the new vault's item with the same key. A
+  change meant for another vault than the open one is now refused with a
+  message. If the chosen vault cannot be read, the app goes back to the old one
+  and says so. If neither can be read, it shows "No vault open" with the reason.
+  (#204)
+- **Unsent text stays with its own item and vault.** An unsent comment used to
+  stay in the box when the panel moved to another item or vault, and could be
+  posted there. It is now back in its box when you return to its item, until the
+  app closes, and a notice says so after a switch. The link form, the Scratch
+  boxes and an open edit of a note work the same way. A description whose save
+  was refused is shown under the field, with "Save it now" and "Discard".
+  Limits:
+  - ✕ and Escape still discard an unsent comment.
+  - "Save it now" replaces the description even if it has changed since.
+  - Changes typed over the prefilled promote form are lost on a switch. The note
+    itself stays.
+  - If a switch lands while a pasted list is being split into notes, the box
+    keeps the whole list, so splitting it again adds some notes twice.
+
+  (#204)
+- **A queued write goes to the vault that was open when it was called.** With
+  `VaultService`, a write still waiting when another vault was opened ran in
+  that one, on the item with the same key. The same now holds for `listTrash`,
+  `listScratch`, `listTrashedScratch` and `prime`. `snapshot()`, `reload()` and
+  `refresh()` are still of the vault open when their turn comes. After reopening
+  the same folder, `read()` has a write once it has resolved. With an older
+  `host.cjs`, wait for writes to finish before `open()`, and start none until it
+  resolves. (#203)
+- **A write to an item whose file cannot be read is refused.** If the file was
+  broken by a hand edit after the last load, say, the write replaced it with the
+  copy in memory and reported success. Now the file stays as it is, and the
+  error names it and the reason. This covers the app, the CLI, the MCP server
+  and embedders. A bulk update skips such an item with the reason and writes the
+  rest, and a comment on several items adds none. Restoring an item from the
+  trash over such a file is refused too. Restoring a project over a project file
+  that cannot be read is not covered yet. (#202)
+- **Moving an item to another project, or deleting a project, no longer leaves
+  an unreadable item behind without a word.** A move is refused while a file
+  that cannot be read could be a child of a moving item. A project delete is
+  refused while the project has such a file. Both, and a project rename, are
+  also refused for a second file for one of their items. The error names the
+  files, at most ten. Files that do not stop it but may still name an old key,
+  or may have been in the deleted project, are named in the result: as
+  `passedOver` in the MCP tools, and as a note in the CLI. Trashing an item and
+  hiding a project do not have this check yet. (#199)
+- **A project move or rename keeps a file edited by hand while it runs.** The
+  edit is kept, the rest is undone, and the error says to try again. An edit
+  made in the moment between reading a file and replacing it can still be lost.
+  (#199)
+- **An open item's history shows a rank it was just given, and no longer blanks
+  while it is read again.** A change from another process, such as an agent, can
+  still be missing if its commit lands after the app reads the history. It shows
+  once the item changes again or is reopened. (#201)
+
 ## [0.14.0] - 2026-12-24
 
 An edit in a large vault shows sooner, because the vault is no longer read from
