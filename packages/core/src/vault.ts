@@ -1388,12 +1388,13 @@ export class Vault {
   }
 
   /**
-   * The refusal for an exclusive create of a project file that found one
-   * already there (TV-87). Under the write lock the index was just re-read, so
-   * a file that parses would normally have been caught before the write. One
-   * that is here anyway failed to parse, and so appears in no view, or
-   * declares another key than its filename, and is indexed under that one
-   * (TV-92), or was written a moment ago by a build that takes no lock.
+   * The refusal for an exclusive create of a project file, or a restore of a
+   * trashed one (TV-130), that found one already there (TV-87). Under the
+   * write lock the index was just re-read, so a file that parses would normally
+   * have been caught before the write. One that is here anyway failed to parse,
+   * and so appears in no view, or declares another key than its filename, and is
+   * indexed under that one (TV-92), or was written a moment ago by a build that
+   * takes no lock.
    * "Project OPS already exists" would send the user looking for a project
    * they cannot find in the first two cases, so those name the file instead.
    */
@@ -3512,7 +3513,21 @@ export class Vault {
         throw new VaultError(`Project ${frontmatter.key} exists again — restoring would overwrite it`);
       }
 
-      await fs.rename(source, this.projectPath(frontmatter.key));
+      // The index has nothing under this key from a file that cannot be read or
+      // that declares another key, and the rename below would replace it
+      // (TV-130). lstat, so that a link to nothing counts as a file, and any
+      // failure but "not there" stops the restore.
+      const target = this.projectPath(frontmatter.key);
+      const inPlace = await fs.lstat(target).catch((err: unknown) => {
+        if (hasErrorCode(err, "ENOENT")) return undefined;
+        throw err;
+      });
+      if (inPlace) {
+        const taken = await this.projectFileTaken(frontmatter.key);
+        throw new VaultError(`${file} was not restored, and nothing was changed. ${taken.message}`);
+      }
+
+      await fs.rename(source, target);
       const project: Project = { ...frontmatter, description: body };
       this.projects.set(project.key, project);
       await this.commit(`Restore project ${project.key} from trash`);
