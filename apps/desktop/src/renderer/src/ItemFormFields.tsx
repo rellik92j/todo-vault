@@ -49,12 +49,19 @@ export function ItemFormFields({
   // it can write back unchanged. A Claude draft is the one thing here that can
   // arrive using formatting outside the grammar's single spelling of it.
   //
-  // `altered` is the generation whose text the loaded editor would have changed
-  // by itself. It stays set while that text is edited as markdown, so the box
-  // is not swapped mid-word, and a refill or the toggle asks again.
-  const [altered, setAltered] = useState<number | null>(null);
-  const rich =
-    !source && altered !== descriptionGeneration && isLosslessDescription(values.description);
+  // Asked when text arrives from outside (the mount, a draft, another note) and
+  // when the toggle is pressed, never of what is being typed: half-typed text is
+  // often not in its final spelling, a trailing line break for one, and swapping
+  // the editor for the box under it takes the caret away.
+  const judge = () => ({
+    generation: descriptionGeneration,
+    fits: isLosslessDescription(values.description),
+  });
+  const [judged, setJudged] = useState(judge);
+  // Set while rendering, not in an effect, so new text is never mounted in an
+  // editor chosen for the old.
+  if (judged.generation !== descriptionGeneration) setJudged(judge());
+  const rich = !source && judged.fits;
 
   return (
     <>
@@ -211,7 +218,7 @@ export function ItemFormFields({
             className="add-btn"
             onClick={() => {
               setSource((v) => !v);
-              setAltered(null);
+              setJudged(judge());
             }}
             title="Edit the raw markdown"
           >
@@ -227,7 +234,7 @@ export function ItemFormFields({
             value={values.description}
             onChange={(v) => set("description", v)}
             onSubmit={onSubmit}
-            onAltered={() => setAltered(descriptionGeneration)}
+            onAltered={() => setJudged({ generation: descriptionGeneration, fits: false })}
           />
         ) : (
           <>

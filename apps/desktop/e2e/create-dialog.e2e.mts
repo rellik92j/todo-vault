@@ -193,6 +193,58 @@ describe("the New item dialog, driven end to end", { concurrency: 1 }, () => {
     assert.equal(item.description.trim(), "- one\n- two");
   });
 
+  test("typing never swaps the formatted editor for the markdown box, or back", async () => {
+    await openDialog(page);
+    await field(page, "Summary").locator("input").fill("Typed with line breaks");
+    const surface = dialog(page).locator("div.description.prose.rich-surface[contenteditable]");
+    const box = dialog(page).locator("textarea");
+    const focused = (el: Element): boolean => el === document.activeElement;
+
+    // A trailing line break is not how the grammar would write it, and it is
+    // what every Shift+Enter leaves until the next key.
+    await surface.click();
+    await page.keyboard.type("one");
+    await page.keyboard.press("Shift+Enter");
+    assert.equal(await box.count(), 0, "the markdown box did not take over");
+    assert.equal(await surface.evaluate(focused), true, "the caret is still in the editor");
+
+    // The next keys land where the caret was. The editor makes these italic.
+    await page.keyboard.type("two _three_");
+    assert.equal(await box.count(), 0);
+    assert.equal(await surface.evaluate(focused), true);
+    assert.equal(await surface.innerText(), "one\ntwo three");
+
+    // And the other way: markdown the editor would rewrite stays in the box
+    // while it is typed into something the editor could hold.
+    await dialog(page).getByRole("button", { name: "source", exact: true }).click();
+    await box.fill("+ one");
+    await dialog(page).getByRole("button", { name: "rich", exact: true }).click();
+    await dialog(page).getByText(/Editing as markdown/).waitFor({ state: "visible" });
+    await box.focus();
+    await page.keyboard.press("Control+Home");
+    await page.keyboard.press("Delete");
+    await page.keyboard.type("-");
+    assert.equal(await box.inputValue(), "- one");
+    assert.equal(await box.evaluate(focused), true, "the caret is still in the box");
+    assert.equal(await surface.count(), 0);
+
+    await createButton(page).click();
+    await dialog(page).waitFor({ state: "detached" });
+    assert.equal((await created(harness.vaultRoot, "Typed with line breaks")).description, "- one");
+  });
+
+  test("a line break typed with Shift+Enter is created as one", async () => {
+    await openDialog(page);
+    await field(page, "Summary").locator("input").fill("Two lines");
+    await dialog(page).locator("div.description.prose.rich-surface[contenteditable]").click();
+    await page.keyboard.type("one");
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.type("two");
+    await createButton(page).click();
+    await dialog(page).waitFor({ state: "detached" });
+    assert.equal((await created(harness.vaultRoot, "Two lines")).description, "one\ntwo");
+  });
+
   test("a child opened from an item arrives typed, parented and in its project", async () => {
     const taskKey = await findItemKey(harness.vaultRoot, "Agree the target reporting schema");
     await openItem(page, taskKey);
