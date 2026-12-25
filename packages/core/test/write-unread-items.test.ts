@@ -267,6 +267,34 @@ test("a restore does not replace a live file that cannot be read", async () => {
   assert.equal((await vault.restoreItem(path.basename(trashedTo))).summary, "One");
 });
 
+test("restoring a project does not replace a file in its place", async () => {
+  const vault = await vaultOf();
+  const { trashedTo } = await vault.deleteProject("OPS", { cascade: true });
+  const trashed = path.basename(trashedTo);
+  const live = path.join(vault.root, "projects", "OPS.md");
+  const cases: Array<[string, RegExp]> = [
+    [
+      "---\nkey: OPS\nname: [half an edit\n---\n\nTyped by hand.\n",
+      /was not restored, and nothing was changed\. projects\/OPS\.md already exists but could not be read/,
+    ],
+    [
+      (await fs.readFile(path.join(vault.root, "projects", "ACME.md"), "utf8")).replace("key: ACME", "key: OTHER"),
+      /was not restored, and nothing was changed\. projects\/OPS\.md already exists but declares key: OTHER/,
+    ],
+  ];
+  for (const [text, says] of cases) {
+    await fs.writeFile(live, text);
+    const before = await filesOf(vault);
+    await assert.rejects(vault.restoreProject(trashed), says);
+    assert.deepEqual(await filesOf(vault), before);
+    assert.throws(() => vault.getProject("OPS"));
+  }
+
+  await fs.rm(live);
+  assert.equal((await vault.restoreProject(trashed)).name, "Ops");
+  assert.equal(vault.getProject("OPS").name, "Ops");
+});
+
 test("a restore under a parent whose file is broken names that file", async () => {
   const vault = await vaultOf();
   await vault.createItem({ project: "ACME", type: "subtask", summary: "Step", parent: "ACME-2" });

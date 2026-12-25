@@ -423,6 +423,11 @@ without everything that was once in it. With `cascade` or without, it also
 refuses for a file it could not trash with the rest, as `renameProject` does
 (see Re-keying).
 
+`restoreProject` refuses, with nothing changed, while anything is at
+`projects/<KEY>.md`. For a file that cannot be read, or that declares another
+key, the error names the file. Builds up to v0.15.0 replaced such a file with
+the trashed one.
+
 ## Scratch notes
 
 The scratch pad holds text that is not an item yet: no key, no project, no
