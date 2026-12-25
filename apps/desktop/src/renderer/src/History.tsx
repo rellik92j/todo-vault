@@ -241,6 +241,8 @@ export function History({
   const [hasMore, setHasMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  /** Bumped to ask again for a page whose read failed. */
+  const [attempt, setAttempt] = useState(0);
 
   /*
     Keyed on the last commit hash, not on the snapshot.
@@ -260,6 +262,7 @@ export function History({
     setPageCount(1);
     setPages([]);
     setHasMore(false);
+    setError(null);
   }, [head, project]);
 
   useEffect(() => {
@@ -292,13 +295,50 @@ export function History({
     return () => {
       live = false;
     };
-  }, [head, project, pageCount]);
-
-  const stopped = notRecording(git);
-  if (stopped) return <div className="empty">{stopped}</div>;
-  if (error) return <div className="empty">{error}</div>;
+  }, [head, project, pageCount, attempt]);
 
   const entries = pages.flat();
+
+  /*
+    One button for the next page and for another try at one that failed, so
+    that it keeps the keyboard focus from one to the other. `aria-disabled`
+    rather than `disabled` while it reads, because a disabled button loses the
+    focus, and the next press of Enter would do nothing.
+  */
+  const loadButton = (
+    <button
+      type="button"
+      className="btn"
+      aria-disabled={loading}
+      onClick={() => {
+        if (loading) return;
+        if (error !== null) setAttempt((n) => n + 1);
+        else setPageCount((n) => n + 1);
+      }}
+    >
+      {loading ? "Loading…" : error !== null ? "Try again" : "Load more"}
+    </button>
+  );
+  const failure = error !== null && (
+    <div className="history-error" role="status">
+      {error}
+    </div>
+  );
+
+  // Ahead of `notRecording`: it goes by the snapshot's git status, which can
+  // call a repository missing or empty when git could not read it.
+  if (failure && !entries.length) {
+    return (
+      <div className="empty">
+        {failure}
+        {loadButton}
+      </div>
+    );
+  }
+
+  const stopped = notRecording(git);
+  if (stopped && !failure) return <div className="empty">{stopped}</div>;
+
   if (!entries.length) {
     return <div className="empty">{loading ? "Reading the git log…" : "Nothing recorded here."}</div>;
   }
@@ -306,16 +346,10 @@ export function History({
   return (
     <>
       <HistoryList entries={entries} liveKeys={liveKeys} onSelect={onSelect} />
-      {hasMore && (
+      {(hasMore || failure) && (
         <div className="history-load">
-          <button
-            type="button"
-            className="btn"
-            disabled={loading}
-            onClick={() => setPageCount((n) => n + 1)}
-          >
-            {loading ? "Loading…" : "Load more"}
-          </button>
+          {failure}
+          {loadButton}
         </div>
       )}
     </>
