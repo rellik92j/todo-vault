@@ -318,7 +318,7 @@ function noHistoryLine(page: HistoryPage, root: string): string {
     case "no-git":
       return "No history. git is not installed, or not on the PATH.";
     case "not-a-repo":
-      return `No history. This vault is not a git repository. To start one, run: git init ${root}`;
+      return `No history. This vault is not a git repository. To start one, run: git init "${root}"`;
     case "no-commits":
       return "No history. Nothing has been committed yet.";
     default:

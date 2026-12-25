@@ -1476,14 +1476,18 @@ no extra git process. `LC_ALL=C` keeps git's messages in English, and anything
 that is not one of the known texts is a failure: if git rewords one, a new vault
 shows an error, and a broken one never shows as empty. Git says exactly "not a git
 repository (or any of the parent directories)" about a `.git` it finds damaged,
-so that text only counts when the vault's own folder has no `.git`.
+so that text only counts when the vault's own folder has no `.git`, not even a
+link whose target is gone. It also says "does not have any commits yet" about a
+branch whose ref is lost, which would tell a vault with a full history that
+nothing was ever committed. So that answer is checked against the branch's reflog,
+a file of its own: a lost ref still has one, and a new branch has none. The
+branch's and not HEAD's, which also exists on a new branch beside an old one.
 
 Three limits. A vault inside a larger repository whose `.git` is damaged that way
 still reads as not being in one. Looking in every parent folder would close that,
 but would call a normal vault broken where git stops at a file system boundary. A
-branch whose ref file is gone, rather than damaged, reads as having no commits,
-because git cannot tell it from a new one. And a git that never answers still
-never returns.
+lost ref reads as having no commits where reflogs are off, or when that reflog is
+gone too. And a git that never answers still never returns.
 
 **`updated` is hidden entirely** — it changes on every write and is implied by
 the commit timestamp — as is `sync.contentHash`, a digest nobody reads. **`id`

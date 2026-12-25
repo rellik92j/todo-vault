@@ -99,6 +99,14 @@ test("a repository without commits says so, in every view, also around a nested 
   }
 });
 
+test("a new branch without commits says so, also where another one has them", async () => {
+  const vault = await gitVault();
+  await git(vault.root, "checkout", "-q", "--orphan", "fresh");
+  for (const query of VIEWS) {
+    assert.deepEqual(await vault.history(query), { ...EMPTY, noHistory: "no-commits" });
+  }
+});
+
 test("a machine without git says so, in every view", async () => {
   const vault = await gitVault();
   await withEnv({ PATH: await tmp() }, async () => {
@@ -141,6 +149,54 @@ test("a damaged branch fails the read, and reading works again once it is mended
   assert.equal((await vault.history({ key: "SA-1" })).entries.length, 1);
 });
 
+test("a branch whose ref is lost is not taken for one without commits", async () => {
+  const vault = await gitVault();
+  const name = (await git(vault.root, "symbolic-ref", "HEAD")).trim();
+  const lost =
+    `there have been commits on the branch ${name.slice("refs/heads/".length)}, ` +
+    "but git can no longer find the newest one";
+  const ref = inGit(vault, name);
+  const good = await fs.readFile(ref);
+
+  await fs.rm(ref);
+  await everyViewFails(vault, lost);
+
+  await fs.writeFile(ref, good);
+  await git(vault.root, "pack-refs", "--all");
+  await assert.rejects(fs.stat(ref), "the ref is in packed-refs only");
+  await fs.writeFile(inGit(vault, "packed-refs"), "");
+  await everyViewFails(vault, lost);
+  await fs.rm(inGit(vault, "packed-refs"));
+  await everyViewFails(vault, lost);
+
+  // The limit: with that log gone as well, nothing git reads tells it from new.
+  await fs.rm(inGit(vault, "logs", name));
+  assert.deepEqual(await vault.history(), { ...EMPTY, noHistory: "no-commits" });
+});
+
+test("a look for the branch's log that fails is a failure, not an empty page", async () => {
+  const vault = await Vault.init(await tmp());
+  const fail = (stderr: string) =>
+    Promise.reject(Object.assign(new Error("Command failed: git"), { stderr: Buffer.from(stderr), code: 128 }));
+  (vault as unknown as { readGit: (args: string[]) => Promise<Buffer> }).readGit = ([command]) => {
+    if (command === "symbolic-ref") return Promise.resolve(Buffer.from("refs/heads/main\n"));
+    if (command === "reflog") return fail("fatal: the log is on fire\n");
+    return fail("fatal: your current branch 'main' does not have any commits yet\n");
+  };
+  await everyViewFails(vault, "fatal: the log is on fire");
+});
+
+test("a .git that links to a folder that is gone is not taken for a missing one", async () => {
+  const vault = await gitVault();
+  const elsewhere = path.join(await tmp(), "repository");
+  await fs.rename(inGit(vault), elsewhere);
+  await fs.symlink(elsewhere, inGit(vault), "junction");
+  assert.equal((await vault.history({ key: "SA-1" })).entries.length, 1);
+
+  await fs.rename(elsewhere, `${elsewhere}-moved`);
+  await everyViewFails(vault, "git does not accept the .git in the vault's folder");
+});
+
 test("a damaged .git in the vault's own folder is not taken for a missing one", async () => {
   const vault = await gitVault();
   const head = await fs.readFile(inGit(vault, "HEAD"));
@@ -161,6 +217,9 @@ test("a damaged .git in the vault's own folder is not taken for a missing one", 
 test("a vault folder that is gone fails the read, and is not taken for a missing git", async () => {
   const vault = await gitVault();
   await fs.rename(vault.root, `${vault.root}-moved`);
+  await everyViewFails(vault, `there is no folder at ${vault.root}`);
+
+  await fs.writeFile(vault.root, "a file by now\n");
   await everyViewFails(vault, `there is no folder at ${vault.root}`);
 });
 

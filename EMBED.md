@@ -329,6 +329,15 @@ that failed can be told from an empty history:
   malformed key. A vault that its repository ignores ends up here too, and
   `git.ignored` in the snapshot tells you about it.
 
+Two kinds of damage still read as a normal case, because git says the same about
+both:
+
+- `"not-a-repo"` can also be a vault without its own `.git`, inside a larger
+  repository whose `.git` is damaged.
+- `"no-commits"` can also be a branch whose ref is lost, in a repository that
+  keeps no reflogs or has lost that one too. With the reflog there, as it is by
+  default, the read rejects.
+
 **Before that release, an empty page can be a failed read.** `getHistory` in
 v0.15.0 and earlier gives `{ entries: [], hasMore: false }` for every one of the
 cases above, failures included, and never sets `noHistory`. An app that pins an

@@ -362,7 +362,10 @@ test("a write command refuses a flag it does not know, and writes nothing", asyn
 test("vault history says which case an empty answer is, and exits 0", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vault-cli-test-"));
   await Vault.init(dir);
-  assert.match(await vault(["history", "--vault", dir]), /^No history\. This vault is not a git repository\./);
+  assert.equal(
+    await vault(["history", "--vault", dir]),
+    `No history. This vault is not a git repository. To start one, run: git init "${dir}"\n`,
+  );
   assert.equal(JSON.parse(await vault(["history", "--json", "--vault", dir])).noHistory, "not-a-repo");
 
   await execFileAsync("git", ["init"], { cwd: dir });

@@ -896,6 +896,8 @@ test("the git runs behind a page grow with its re-keys, not with the vault", asy
   const vault = await gitVault();
   await vault.createItem({ project: "SA", summary: "Well travelled" });
   assert.equal(await gitRuns(() => vault.history({ key: "SA-1" })), 4);
+  assert.equal(await gitRuns(() => vault.history({ project: "SA" })), 1);
+  assert.equal(await gitRuns(() => vault.history()), 1);
 
   const keys = ["SA", "AB", "CD", "EF", "GH", "IJ"];
   for (const [i, to] of keys.slice(1).entries()) await vault.renameProject(keys[i]!, to);
