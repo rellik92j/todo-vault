@@ -21,6 +21,8 @@ const LEAVES = [
   "link-rows",
   "open-target",
   "handoff",
+  "description",
+  "description-editor",
 ];
 
 /** Every import/export-from statement in a source file, with its specifier. */
@@ -44,6 +46,11 @@ function runtimeImports(name: string): string[] {
 
 test("constants.ts imports nothing at all, not even a type", () => {
   const source = readFileSync(new URL("../src/constants.ts", import.meta.url), "utf8");
+  assert.deepEqual(moduleStatements(source), []);
+});
+
+test("description.ts imports nothing at all, not even a type", () => {
+  const source = readFileSync(new URL("../src/description.ts", import.meta.url), "utf8");
   assert.deepEqual(moduleStatements(source), []);
 });
 

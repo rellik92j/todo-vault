@@ -402,6 +402,8 @@ Its exports are these core subpaths, flattened, under the names the
 | `todo-vault/link-rows` | `removeLinkArgs`, `relabelLinkArgs`, `labelChanged` |
 | `todo-vault/open-target` | `ALLOWED_EXTERNAL_SCHEMES`, `EXECUTABLE_EXTENSIONS`, `classifyOpen` |
 | `todo-vault/handoff` | `isHandoff` |
+| `todo-vault/description` | `parseDescription`, `serializeDescription`, `isLosslessDescription` |
+| `todo-vault/description-editor` | `docFromBlocks`, `blocksFromDoc` |
 | `todo-vault/constants` | `isClosed`, `DONE_STATUSES`, `ITEM_TYPES`, `STATUSES`, `PRIORITIES`, `CADENCES`, `LINK_TYPES`, `SYNC_STATES`, `AGENDA_SCOPES`, `UMBRELLA_LABEL`, `TRANSITIONS`, `PROJECT_KEY_RE`, `ITEM_KEY_RE`, `FRONTMATTER_ORDER`, `SCRATCH_DIR`, `SCRATCH_ID_RE`, `SCRATCH_FRONTMATTER_ORDER`, `PROJECT_FRONTMATTER_ORDER` |
 
 `isHandoff(comment)` (TV-77) is the rule `vault_prime` and
@@ -413,8 +415,52 @@ or CRLF (a lone CR does not end one). It takes any `{ body: string }`, so a
 check `typeof rules.isHandoff === "function"` and keep a fallback until your
 oldest supported build has it.
 
-If `host.cjs` and `rules.cjs` are both loaded, the extension host holds two
-copies of this code. It is about 12 KB.
+The two `description` subpaths (TV-109) are for editing an item's description
+as formatted text. `parseDescription` turns the markdown into `Block`s and
+`serializeDescription` writes them back. `docFromBlocks` and `blocksFromDoc`
+map those blocks to and from the document a tiptap editor holds. tiptap is
+neither bundled nor imported: `EditorNode` is this build's own type for a
+document node, and it and tiptap's `JSONContent` accept each other.
+
+```ts
+const editor = new Editor({ extensions, content: docFromBlocks(parseDescription(source)) });
+const markdown = serializeDescription(blocksFromDoc(editor.getJSON()));
+```
+
+- **Open the formatted editor only when it would change nothing by itself.**
+  That takes two checks. Before loading, `isLosslessDescription(source)` must
+  be `true`: it says the grammar can write the body back exactly as it is.
+  Once the editor has loaded the document, and before anyone types,
+  `serializeDescription(blocksFromDoc(editor.getJSON())) === source` must hold
+  too. The first check does not cover the editor's document: `** bold** text`
+  passes it, but the mapping moves the space out of the mark, and an editor
+  merges the two runs of `**a****b**` into one. When either check fails, edit
+  the markdown as plain text instead.
+- **Limit the editor to what the grammar holds:** paragraphs, headings 1 to 6,
+  bullet and ordered lists one level deep, quotes, code blocks, hard breaks,
+  bold, italic, inline code and links, under tiptap's own names for them. In
+  tiptap's StarterKit, turn off `strike`, `underline`, `horizontalRule` and
+  `trailingNode`. A mark with no place in the grammar is dropped from its text.
+- **`blocksFromDoc` flattens what is left and never drops a text node.** An
+  editor can still nest (Tab in a list item is enough). A nested list's items
+  follow the item that held them, several blocks in one list item join into
+  one line, anything inside a quote becomes lines of the quote, and a node of
+  an unknown type is replaced by what it holds. This is a safety net, not a
+  feature: the words are kept, the nesting is not.
+- **Some blank space is not read back as it was written.** A paragraph of its
+  own that starts or ends with a hard break, has two hard breaks in a row, or
+  holds only spaces is written with blank lines, which the next read collapses
+  or takes for the end of the paragraph. No words are lost.
+- **The grammar has no escaping.** Text typed as `# not a heading` or
+  `*not italic*` is read back as markup, and a link address is cut at its
+  first `)`.
+
+A `rules.cjs` from 0.15.0 or earlier has none of these five functions, so
+check `typeof rules.docFromBlocks === "function"` and keep the plain text
+editor until your oldest supported build has them.
+
+`rules.cjs` is about 24 KB, unminified. If it and `host.cjs` are both loaded,
+the extension host holds two copies of the modules host uses as well.
 
 ### `host.d.cts` and `rules.d.cts`
 
@@ -450,7 +496,8 @@ Each file exports exactly what its `.cjs` exports at runtime, plus types:
   `host.cjs`; for `rules.d.cts`, the leaf modules' types (`Status`,
   `Priority`, `ItemType`, `Cadence`, `LinkType`, `SyncState`, `AgendaScope`,
   `BacklogRow`, `BoardLane`, `RowGroup`, `LinkRow`, `RelabelLinkArgs`,
-  `ItemFormValues`, `ItemFormSeed`, `OpenTarget`, `OpenDecision`);
+  `ItemFormValues`, `ItemFormSeed`, `OpenTarget`, `OpenDecision`, `Block`,
+  `Inline`, `EditorNode`);
 - in both files, core's plain data types, by name (TV-66):
 
   | Type | What it is |

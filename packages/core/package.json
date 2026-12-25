@@ -21,6 +21,10 @@
       "types": "./dist/description.d.ts",
       "default": "./dist/description.js"
     },
+    "./description-editor": {
+      "types": "./dist/description-editor.d.ts",
+      "default": "./dist/description-editor.js"
+    },
     "./handoff": {
       "types": "./dist/handoff.d.ts",
       "default": "./dist/handoff.js"
