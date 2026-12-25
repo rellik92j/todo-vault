@@ -33,6 +33,8 @@ const BUG_NOTE = "Login page crashes on an empty password";
 const TASK_FIRST = "Ask Dana about the vendor questionnaire";
 const TASK_REST = "second line of detail";
 const TOAST_NOTE = "Order printer toner";
+/** Bullets the formatted editor would rewrite as `-`. */
+const TOAST_REST = "+ black\n+ cyan";
 const EPIC = "Migrate reporting off the legacy warehouse";
 
 /** A first line well past the 255-character limit, made of numbered words. */
@@ -70,7 +72,7 @@ describe("promoting scratch notes, driven end to end", { concurrency: 1 }, () =>
     const vault = await Vault.open(harness.vaultRoot);
     for (const note of (await vault.listScratch()).notes) await vault.removeScratch(note.id);
     // Oldest first, so the newest — the bug note — heads the list.
-    for (const text of [TOAST_NOTE, LONG_LINE, `${TASK_FIRST}\n${TASK_REST}`, BUG_NOTE]) {
+    for (const text of [`${TOAST_NOTE}\n${TOAST_REST}`, LONG_LINE, `${TASK_FIRST}\n${TASK_REST}`, BUG_NOTE]) {
       await vault.addScratch(text);
     }
 
@@ -150,10 +152,15 @@ describe("promoting scratch notes, driven end to end", { concurrency: 1 }, () =>
     await surface.click();
     await page.keyboard.press("Control+End");
     await page.keyboard.type(" and an addition");
+    // A trailing line break must not swap the editor for the markdown box here either.
+    await page.keyboard.press("Shift+Enter");
+    assert.equal(await panel().locator("textarea").count(), 0);
+    assert.equal(await surface.evaluate((el) => el === document.activeElement), true, "the caret stays in the editor");
+    await page.keyboard.type("on two lines");
     await page.keyboard.press("Control+Enter");
 
     const item = await created(TASK_FIRST);
-    assert.match(item.description, /second line of detail and an addition/);
+    assert.match(item.description, /second line of detail and an addition\non two lines/);
     await eventually("the next note to be selected", () => summary().inputValue(), (v) => v.startsWith("word0 word1"));
   });
 
@@ -224,6 +231,9 @@ describe("promoting scratch notes, driven end to end", { concurrency: 1 }, () =>
 
     const item = await created("Order the toner for the printer");
     await eventually("the next note's form", () => summary().inputValue(), (v) => v === TOAST_NOTE);
+    // The editor is chosen again for the new note, after one that was formatted.
+    assert.equal(await panel().locator("textarea").inputValue(), TOAST_REST);
+    await panel().getByText(/Editing as markdown/).waitFor({ state: "visible" });
 
     await toast().getByRole("button", { name: "Open" }).click();
     await page.locator(".scratch-page").waitFor({ state: "detached" });
