@@ -20,6 +20,7 @@ import { diffArray, diffFrontmatter, keyFromPath, parseGitLog } from "../src/his
 import { diffLines } from "../src/text-diff.js";
 import { FRONTMATTER_ORDER } from "../src/constants.js";
 import { boardColumns, BOARD_ORDER } from "../src/ordering.js";
+import { linkFilter } from "../src/link-filter.js";
 import { classifyLinkTarget } from "../src/link-target.js";
 import { isSyncedPath, syncedRootFor } from "../src/links.js";
 import {
@@ -251,6 +252,68 @@ test("a blank link filter is refused, not read as no filter", async () => {
     const field = Object.keys(filter)[0];
     assert.throws(() => vault.listItems(filter), new RegExp(`${field} is blank`), JSON.stringify(filter));
   }
+});
+
+test("linkTargets matches any of several targets and reports the ones that found nothing", async () => {
+  const vault = await tmpVault();
+  await vault.createProject({ key: "OPS", name: "Operations" });
+  const pr = (n: number) => `https://github.com/acme/app/pull/${n}`;
+  const both = await vault.createItem({ project: "ACME", summary: "In two PRs" });
+  const ops = await vault.createItem({ project: "OPS", summary: "In another project" });
+  await vault.addLink(both.key, { type: "url", target: pr(1), label: "PR #1" });
+  await vault.addLink(both.key, { type: "url", target: pr(1), label: "reviewed-in" });
+  await vault.addLink(both.key, { type: "url", target: pr(2), label: "PR #2" });
+  await vault.addLink(ops.key, { type: "url", target: pr(3), label: "PR #3" });
+
+  const list = (filter: Parameters<Vault["listItems"]>[0]) => {
+    const { total, items, unmatchedLinkTargets } = vault.listItems({ linkMatch: "exact", ...filter });
+    return { total, keys: items.map((i) => i.key).sort(), unmatched: unmatchedLinkTargets };
+  };
+
+  assert.deepEqual(list({ linkTargets: [pr(1), pr(2)] }), { total: 1, keys: [both.key], unmatched: [] });
+  // Each target once, though PR 1 is linked under two labels.
+  const filter = { linkTargets: [pr(1), pr(2), pr(3)], linkMatch: "exact" as const };
+  assert.deepEqual(linkFilter(filter)!.matchedTargets(vault.getItem(both.key)), [pr(1), pr(2)]);
+
+  // Trimmed and in any case, like linkTarget, and reported as first written.
+  assert.deepEqual(list({ linkTargets: [` ${pr(1).toUpperCase()} `, " Nowhere", "nowhere"] }), {
+    total: 1,
+    keys: [both.key],
+    unmatched: [" Nowhere"],
+  });
+  // By substring one entry can find several links, and one link several entries.
+  assert.deepEqual(list({ linkTargets: ["pull/1", "acme/app", "pull/9"], linkMatch: "substring" }), {
+    total: 2,
+    keys: [both.key, ops.key].sort(),
+    unmatched: ["pull/9"],
+  });
+
+  // The label has to be on the link that matched: PR 2 is linked, but not as reviewed-in.
+  assert.deepEqual(list({ linkTargets: [pr(1), pr(2)], linkLabel: "reviewed-in" }), {
+    total: 1,
+    keys: [both.key],
+    unmatched: [pr(2)],
+  });
+  // PR 3 has an item, which the project filter leaves out.
+  assert.deepEqual(list({ linkTargets: [pr(1), pr(3)], project: "ACME" }), {
+    total: 1,
+    keys: [both.key],
+    unmatched: [pr(3)],
+  });
+
+  assert.equal("unmatchedLinkTargets" in vault.listItems({ linkTarget: pr(1) }), false);
+});
+
+test("core refuses a linkTargets list it cannot act on", async () => {
+  const vault = await tmpVault();
+  await vault.createItem({ project: "ACME", summary: "Anything" });
+  const refused = (filter: Parameters<Vault["listItems"]>[0], message: RegExp) =>
+    assert.throws(() => vault.listItems(filter), message);
+  refused({ linkTargets: [] }, /the list is empty/);
+  refused({ linkTargets: ["a", "\t", "b"] }, /entry 2 of 3 is blank/);
+  refused({ linkTargets: Array.from({ length: 501 }, (_, n) => `pull/${n}`) }, /at most 500 entries/);
+  refused({ linkTarget: "a", linkTargets: ["b"] }, /not both/);
+  assert.equal(vault.listItems({ linkTargets: Array.from({ length: 500 }, (_, n) => `pull/${n}`) }).total, 0);
 });
 
 test("filters by assignee, folding case the way the app's menu does", async () => {

@@ -17,6 +17,7 @@ import {
   type HistoryPage,
   type RawChange,
 } from "./history.js";
+import { linkFilter } from "./link-filter.js";
 import { syncedRootFor } from "./links.js";
 import { readFolder, statsAreTrusted, type FolderRead, type Kept } from "./load-cache.js";
 import { parseFrontmatter, serializeFrontmatter } from "./markdown.js";
@@ -1045,7 +1046,19 @@ export class Vault {
     return [...this.items.keys()].find((k) => k.startsWith(prefix));
   }
 
-  listItems(filterInput: Partial<ItemFilter> = {}): { total: number; items: Item[] } {
+  /**
+   * One page of the items a filter matches, and how many match in all.
+   *
+   * `unmatchedLinkTargets` is there only when `linkTargets` was passed: the
+   * entries that found nothing. It is worked out over every match rather than
+   * the page, so an item on page 2 does not make its link look unmatched. An
+   * entry whose item another filter left out is in it too.
+   */
+  listItems(filterInput: Partial<ItemFilter> = {}): {
+    total: number;
+    items: Item[];
+    unmatchedLinkTargets?: string[];
+  } {
     this.assertLoaded();
     const filter = ItemFilter.parse(filterInput);
     const statuses = filter.status
@@ -1061,23 +1074,7 @@ export class Vault {
      */
     const reporter = filter.reporter?.trim().toLowerCase();
     const assignee = filter.assignee?.trim().toLowerCase();
-    /*
-     * Link filters test one link at a time, so linkTarget and linkLabel
-     * together mean "a link with this target and this label", not "some link
-     * with the target and some other link with the label". `some` also keeps an
-     * item that carries several links to one target (one per label) to a single
-     * match, since the filter decides per item.
-     *
-     * linkMatch 'exact' compares the whole value, so "PR #1" stops finding
-     * "PR #12". A missing label compares as "", which ItemFilter's refusal of
-     * a blank linkLabel means an exact label can never equal.
-     */
-    const linkTarget = filter.linkTarget?.trim().toLowerCase();
-    const linkLabel = filter.linkLabel?.trim().toLowerCase();
-    const linkMatches =
-      filter.linkMatch === "exact"
-        ? (value: string, needle: string) => value.trim().toLowerCase() === needle
-        : (value: string, needle: string) => value.toLowerCase().includes(needle);
+    const byLink = linkFilter(filter);
     // Built once for the whole list: the open-children rule would otherwise
     // scan every item once per candidate.
     const readiness = filter.ready ? this.readinessContext() : undefined;
@@ -1099,16 +1096,7 @@ export class Vault {
       if (filter.dueAfter && (!item.dueDate || item.dueDate < filter.dueAfter)) return false;
       if (filter.startBefore && (!item.startDate || item.startDate > filter.startBefore)) return false;
       if (filter.startAfter && (!item.startDate || item.startDate < filter.startAfter)) return false;
-      if (
-        (linkTarget || linkLabel) &&
-        !item.links.some(
-          (link) =>
-            (!linkTarget || linkMatches(link.target, linkTarget)) &&
-            (!linkLabel || linkMatches(link.label ?? "", linkLabel)),
-        )
-      ) {
-        return false;
-      }
+      if (byLink && !byLink.matches(item)) return false;
       if (text) {
         const haystack = [
           item.summary,
@@ -1148,6 +1136,7 @@ export class Vault {
     return {
       total: matched.length,
       items: matched.slice(filter.offset, filter.offset + filter.limit),
+      ...(byLink && filter.linkTargets ? { unmatchedLinkTargets: byLink.unmatched(matched) } : {}),
     };
   }
 

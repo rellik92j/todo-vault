@@ -6241,6 +6241,41 @@ until the app closes. ✕ and Escape still discard it. The rule that a click on
 another card is refused while a comment is unsent stayed, since the user chose it,
 though the text would no longer be lost.
 
+## One call finds the items behind many links ✅ built
+
+TV-96. Shipping SessionsAI 0.5.0 meant finding the items behind 152 PRs.
+`linkTarget` takes one value a call and the rows carry no links, so the
+release-manager searched the item files by hand.
+
+**A new argument, not a wider `linkTarget`.** `linkTargets` takes 1 to 500
+targets and finds the items with a link matching any of them. Had `linkTarget`
+taken a string or a list, a list sent by mistake as one JSON string would have been
+a valid target that finds nothing. As `linkTargets` it is a type error. An empty
+list, a blank entry, too many entries, and both arguments at once are refused in
+core's `ItemFilter`, since hosts pass their filter straight through.
+
+**What found nothing is the point.** Each row names its `matchedTargets`, and the
+reply lists `unmatchedTargets`, because a PR with no item is what a release has to
+find. That is worked out over every match, not the page. It respects the other
+filters, so with `open: true` the PR of a done item is in it. The description says
+so, or an agent would read it as "no item exists" and file a second one. URLs are
+not normalised: `…/pull/12/files` does not exactly match `…/pull/12`.
+
+**One rule for matching** (`link-filter.ts`). `listItems` decides with it and the
+tool names links with it, so a row cannot name a link that did not match.
+
+**Size.** 152 PR URLs from the agent vault gave 151 rows and 43,659 characters of
+JSON with `limit: 500`, under the 50,000 Claude Code shows. The default `limit`
+stayed 100, since `total` and `has_more` show there is more. Rows name the target
+and not its label, which would have added several thousand characters. With
+`linkTargets` the rows come last in the reply, so the cut `ok()` makes at 24,000
+characters of text loses rows rather than `unmatchedTargets`.
+
+**Tests.** `mcp-list-links.test.ts`, over stdio: two PRs and two items, a missing
+one, two pages, a done item left out by `open`, each refusal, the old reply
+unchanged without the argument, and a cut reply. `vault.test.ts`: labels, repeats,
+substrings, the project filter, and the same refusals in core.
+
 ## A renamed project's old keys stay used ✅ built
 
 TV-118. A rename moved the project's mark in `.counters.json` to the new key and
