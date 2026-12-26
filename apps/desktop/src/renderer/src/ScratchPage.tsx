@@ -73,9 +73,9 @@ export function ScratchPage({
 
   const startEdit = (note: ScratchNote): void => {
     onSelect(note.id);
-    // This note is open already, or another is that leaving the box did not
-    // save. Either would lose its text to a fresh edit.
-    if (editing && (editing.id === note.id || gone || (changed && typed))) {
+    // This note is open already, or another is whose text leaving the box is
+    // not saving now. Either would lose its text to a fresh edit.
+    if (editing && (editing.id === note.id || gone || (typed && !saving.current))) {
       const box = pageRef.current?.querySelector<HTMLTextAreaElement>(".scratch-edit textarea");
       box?.focus();
       return;

@@ -601,6 +601,26 @@ describe("a vault switch", { concurrency: 1 }, () => {
     assert.equal(await filter.evaluate((el) => el === document.activeElement), true);
   });
 
+  test("the item opened after a refused comment does not take the focus into its box", async () => {
+    const { page } = harness;
+    const open = () => panel(page).locator(".detail-head .cell-key").innerText();
+    await openItem(page, "SW-1");
+    await typeComment("First");
+    await hold("vault:add-comment", "before", { refuse: "The vault is locked." });
+    await sendComment();
+    await eventually("the box to empty", commentText, (text) => text === "");
+    await typeComment("abc");
+    await release();
+    await eventually("the comment to be back", commentText, (text) => /^First\s+abc$/.test(text));
+
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("j");
+    await eventually("the second item", open, (key) => key === "SW-2");
+    await page.keyboard.press("j");
+    await eventually("the third item", open, (key) => key === "SW-3");
+    assert.equal(await commentText(), "");
+  });
+
   test("a description changed while its editor was open says so when the save is refused", async () => {
     const { page } = harness;
     await (await Vault.open(a, { git: true })).updateItem("SW-1", { description: "D zero", summary: "Before" });

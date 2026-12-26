@@ -148,6 +148,10 @@ export function ItemDetail({
       commentFormRef.current?.querySelector(".rich-editor")?.contains(document.activeElement) ?? false;
     setCommentEditor(({ generation }) => ({ generation: generation + 1, takeFocus }));
   }, [item.id, comment]);
+  // Used once: the next item's editor is a new one too, and must open without it.
+  useEffect(() => {
+    if (commentEditor.takeFocus) setCommentEditor(({ generation }) => ({ generation, takeFocus: false }));
+  }, [commentEditor.takeFocus]);
   const unsentComment = comment.trim() !== "";
   const [showUnsentNotice, setShowUnsentNotice] = useState(false);
 
