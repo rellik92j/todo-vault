@@ -17,6 +17,7 @@ import {
   writeJiraMap,
   type JiraMap,
   type JiraMapEdit,
+  type MoveItemOptions,
   type BulkUpdateResult,
   type CreateItemInput,
   type DeleteResult,
@@ -31,6 +32,7 @@ import {
   type SessionStart,
   type SessionStartOptions,
   type Status,
+  type TransitionOptions,
   type TrashEntry,
   type TurnOnHistoryOptions,
   type TurnOnHistoryResult,
@@ -859,16 +861,25 @@ export class VaultService extends EventEmitter {
     return this.write((v) => v.updateItems(keys, patch));
   }
 
-  transition(key: string, status: Status): Promise<Item> {
-    return this.write((v) => v.transition(key, status));
+  /**
+   * With `expectedStatus`, refused when the item has another status by the time
+   * of the write (TV-115): `code` on the error is `"UNEXPECTED_STATUS"`, `key`
+   * the item and `status` the one it has. Core checks it under the write lock.
+   */
+  transition(key: string, status: Status, opts?: TransitionOptions): Promise<Item> {
+    return this.write((v) => v.transition(key, status, opts));
   }
 
   tick(key: string, on: string | undefined, undo: boolean): Promise<Item> {
     return this.write((v) => (undo ? v.untickItem(key, on) : v.tickItem(key, on)));
   }
 
-  moveItem(key: string, position: { after?: string; before?: string }): Promise<Item> {
-    return this.write((v) => v.moveItem(key, position));
+  /**
+   * `opts` as for `transition`, with one more for each named neighbour. `key` on
+   * the error is the item that did not match: the moved one or a neighbour.
+   */
+  moveItem(key: string, position: { after?: string; before?: string }, opts?: MoveItemOptions): Promise<Item> {
+    return this.write((v) => v.moveItem(key, position, opts));
   }
 
   /**

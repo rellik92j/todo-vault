@@ -304,6 +304,22 @@ export async function sign(svc: VaultService, key: string): Promise<Item[]> {
   return [signed, unsigned];
 }
 
+export async function drop(svc: VaultService, key: string, after: string): Promise<Item[]> {
+  // TV-115: the expected statuses are an optional last argument on both.
+  const from: Status = "todo";
+  const moved: Item = await svc.transition(key, "in_progress", { expectedStatus: from });
+  const ranked: Item = await svc.moveItem(key, { after }, { expectedStatus: "in_progress", expectedAfterStatus: undefined });
+  await svc.transition(key, "todo");
+  await svc.moveItem(key, { before: after });
+  // @ts-expect-error "finished" is not a status
+  await svc.transition(key, "done", { expectedStatus: "finished" });
+  // @ts-expect-error the same for a neighbour's
+  await svc.moveItem(key, { before: after }, { expectedBeforeStatus: "finished" });
+  // @ts-expect-error a neighbour's status is moveItem's option, not transition's
+  await svc.transition(key, "done", { expectedAfterStatus: "todo" });
+  return [moved, ranked];
+}
+
 export function unmet(svc: VaultService, key: string): string[] {
   // TV-78: a row is a resolved dependency or a missing one, told apart by "missing".
   const { dependencies, dependents }: ItemDependencies = svc.getDependencies(key);

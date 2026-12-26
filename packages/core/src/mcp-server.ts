@@ -1018,15 +1018,20 @@ moves to 'in_progress' in one call, and refuses if someone else holds it.
 Args:
   - key (string, required)
   - status (${STATUSES.join("|")}, required)
+  - expectedStatus (same values, optional): the status you last read. If the item has any other by now, the new one included, the move is refused, nothing is written, and the error names the current status. Checked under the vault's write lock.
 
 Returns: { updated: { key, status, assignee, ... } } — assignee is null when unset.
 
 Use when: "mark ACME-12 done", "I've started on the vendor task", "we're not doing ACME-4".`,
-    inputSchema: strictArgs({ key: itemKey, status: z.enum(STATUSES) }),
+    inputSchema: strictArgs({
+      key: itemKey,
+      status: z.enum(STATUSES),
+      expectedStatus: z.enum(STATUSES).optional(),
+    }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
-  guard(async ({ key, status }) => {
-    const item = await withFreshVault(() => vault.transition(key, status));
+  guard(async ({ key, status, expectedStatus }) => {
+    const item = await withFreshVault(() => vault.transition(key, status, { expectedStatus }));
     return ok(
       { updated: { ...summarize(item), assignee: brief(item).assignee } },
       `${item.key} is now ${item.status}.`,
@@ -1768,16 +1773,24 @@ Args:
   - key (string, required)
   - after (string, optional): the item it should follow
   - before (string, optional): the item it should precede
+  - expectedStatus, expectedAfterStatus, expectedBeforeStatus (${STATUSES.join("|")}, optional): the status you last read for the item, for 'after' and for 'before'. If one of them has another by now, the move is refused, nothing is written, and the error names that item and its current status. Checked under the vault's write lock. One for a neighbour you did not name is refused. Leave it out for a neighbour whose status does not matter.
 
 Returns: { key, rank }
 
 Use when: the user asks to prioritise, reorder, or move something up or down a list.
 Don't use when: they mean a different project — that is vault_move_item_to_project.`,
-    inputSchema: strictArgs({ key: itemKey, after: itemKey.optional(), before: itemKey.optional() }),
+    inputSchema: strictArgs({
+      key: itemKey,
+      after: itemKey.optional(),
+      before: itemKey.optional(),
+      expectedStatus: z.enum(STATUSES).optional(),
+      expectedAfterStatus: z.enum(STATUSES).optional(),
+      expectedBeforeStatus: z.enum(STATUSES).optional(),
+    }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
-  guard(async ({ key, after, before }) => {
-    const item = await withFreshVault(() => vault.moveItem(key, { after, before }));
+  guard(async ({ key, after, before, ...expected }) => {
+    const item = await withFreshVault(() => vault.moveItem(key, { after, before }, expected));
     return ok({ key: item.key, rank: item.rank }, `${item.key} repositioned.`);
   }),
 );

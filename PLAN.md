@@ -6438,3 +6438,36 @@ no longer works after it.
 **Tests.** `commit-only-touched.test.ts`. Its "every write leaves a clean vault
 clean" runs every public write method and is what catches one that records
 nothing. A new write method belongs in it.
+
+## A stale status refuses the move ✅ built
+
+TV-115. SessionsAI reads an item, shows its status, and moves it on a click. A
+status an agent set in between was written over, even one set while the write
+waited for the lock. Its own read just before the write narrowed that gap and
+could not close it. `claim` already checked under the lock, but only for `todo`.
+
+**The caller names the status it expects, and core compares under the lock.** A
+revision number or the item's `updated` would have caught every change, and
+refused a move because someone had commented. A status is what the person saw and
+acted on.
+
+**`moveItem` takes one for each named neighbour as well.** Measured on v0.15.0:
+when the card above was closed after the caller's read, and only that card was
+named, the item landed in the wrong place. Its own status was right all along.
+There is one option per neighbour, since the cards above and below in project
+order can be in different columns.
+
+**An option core does not know is refused.** v0.15.0 ignored the third argument
+without an error, so a caller could think it was protected. That cannot be fixed
+in builds already out, but the next option added here will not have the problem.
+
+**The error has a code,** where other refusals have only their message. An
+embedder has to tell this one apart, to offer the choice again from the new
+status, and it cannot use `instanceof`, because `host.cjs` exports no class.
+
+**Not covered:** `updateItem` can set a status and does not check one, and the
+desktop board does not pass one yet (TV-151).
+
+**Tests.** `expected-status.test.ts` in core for the rules, and in host for the
+gap itself: it holds the lock, lets the write reach it, and changes the status
+then. `mcp-expected-status.test.ts` goes over stdio.
