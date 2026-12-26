@@ -6487,10 +6487,22 @@ vault costs one process, and an edit three where it was eight.
 
 **Only a commit is remembered, by its full hash.** Remembering git's version and the
 root while the vault is open was the first idea. It saves no more, and it would
-have missed a repository that was removed or replaced. Everything that can change is
-asked for each time, so `git init`, a new ignore rule, an amend or a reset show at
-the next snapshot. The hash is of `HEAD^{commit}`, because plain `HEAD` gives one
-even when that commit is damaged, and what was remembered would then hide it.
+have missed a repository that was removed or replaced. The root, the ignore rules and
+the newest commit's hash are asked for each time, so `git init`, a new ignore rule, an
+amend or a reset show at the next snapshot. The hash is of `HEAD^{commit}`, because
+plain `HEAD` gives one even when that commit is damaged, and what was remembered would
+then hide it.
+
+**Three rare changes are seen late, and that was accepted.** They leave the hash as it
+is, so they show only after the next commit, or once the vault is opened again.
+`git replace` can give the newest commit another subject or date. The length of a
+short hash can change, by `core.abbrev` or as the repository grows; the old one still
+names the same commit. And the newest commit's parent or tree can go missing after it
+was remembered: `log -1` would fail and report no last commit, but does not run, so
+`HEAD^{commit}` shows only damage to that commit itself. Asking for the replace refs
+and the short hash in the first read would catch the first two, still in one process,
+but would make every snapshot's answer longer and harder to parse for cases a vault
+is unlikely to meet.
 
 **After its own commit it starts both reads at once.** The vault knows that a commit is
 likely, and that only decides when the `log` starts. If what it read is not the hash

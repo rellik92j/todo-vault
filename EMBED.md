@@ -148,6 +148,10 @@ From the release after v0.13.1 (TV-105):
   changed**, going by each file's stat ([SCHEMA.md](SCHEMA.md#concurrency) has
   the rules). `reload()` reads every file, so use it for a refresh the user
   asks for.
+- **`git.lastCommit` is remembered while the newest commit's full hash stays the
+  same**, from the release after v0.16.0 (TV-120), so a `git replace` of that commit,
+  a change in the length of short hashes, or its parent or tree going missing shows
+  only after the next commit or once the vault is opened again.
 
 #### Opening another vault
 

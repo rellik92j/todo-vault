@@ -496,8 +496,12 @@ export class Vault {
   private keptProjects: ReadonlyMap<string, Kept<ParsedFile<Project>>> = new Map();
   private readonly autoCommit: AutoCommit;
   /**
-   * The last commit `gitStatus()` read. A commit never changes, so it still
-   * holds for as long as the newest one has this full hash.
+   * The last commit `gitStatus()` read, reported again for as long as the
+   * newest one has this full hash. The commit itself cannot change under its
+   * hash, but three things around it can, and are not seen until there is a new
+   * commit or the vault is opened again: `git replace` gives it another subject
+   * or date, the length of a short hash changes, or its parent or tree goes
+   * missing, which makes `git log` fail. Accepted, as all are rare (TV-120).
    */
   private lastCommitRead?: { fullHash: string; commit: NonNullable<GitStatus["lastCommit"]> };
   /**
