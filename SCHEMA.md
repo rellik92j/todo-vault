@@ -164,6 +164,17 @@ finds every repo's PR 116 while the URL names one. The filter decides per item, 
 matching links (several labels on one PR, say) comes back once. This reads
 links only and writes nothing, so it changes nothing an older build sees.
 
+`linkTargets` is the same filter for a list of 1 to 500 targets: an item
+matches when any of its links matches any entry. `linkMatch` applies to each
+entry, and `linkLabel` must still hold on the same link as the target. The
+result then has `unmatchedLinkTargets` as well, the entries that matched no
+item on any page, as the caller wrote them. An entry whose item another filter
+left out (`project`, `open`, `linkLabel`) is in it too, so it does not mean
+that no item has the link. In `vault_list_items` the field is
+`unmatchedTargets`, and each row gains `matchedTargets`, the targets of its
+links that matched. An empty list, a blank entry, more than 500 entries, and
+`linkTarget` together with `linkTargets` are refused.
+
 A build from before labels counted towards identity reads these files
 unchanged, but treats a second label on the same type and target as already
 present and will not add one, and its typed removal takes every label at once.

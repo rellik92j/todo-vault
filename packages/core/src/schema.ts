@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { LINK_TARGETS_MAX } from "./link-filter.js";
 import { anyInteger, nonnegativeNumber } from "./zod3-numbers.js";
 
 import {
@@ -587,18 +588,33 @@ export const ItemFilter = z
       .describe(
         "A link's target — a URL, path, item key or note — matched case-insensitively, as a substring unless linkMatch is 'exact'. Finds the items behind a PR URL in one call. A blank value is an error.",
       ),
+    // An empty list is refused for the same reason: "none of my links" is not
+    // "every item".
+    linkTargets: z
+      .array(z.string())
+      .min(1, "the list is empty; leave linkTargets out to list without a link filter")
+      .max(LINK_TARGETS_MAX, `at most ${LINK_TARGETS_MAX} entries in one call; split the list`)
+      .superRefine((entries, ctx) => {
+        const blank = entries.findIndex((entry) => entry.trim() === "");
+        if (blank === -1) return;
+        ctx.addIssue({ code: "custom", message: `entry ${blank + 1} of ${entries.length} is blank` });
+      })
+      .optional()
+      .describe(
+        `Several link targets, 1-${LINK_TARGETS_MAX}: finds items with a link matching any of them, each matched as linkTarget is. Pass this or linkTarget, not both. A blank entry is an error.`,
+      ),
     linkLabel: z
       .string()
       .refine((s) => s.trim() !== "", "linkLabel is blank; leave it out to list without a link filter")
       .optional()
       .describe(
-        "A link's label, such as 'PR #12', matched case-insensitively, as a substring unless linkMatch is 'exact'. With linkTarget too, both must hold on the same link. A blank value is an error.",
+        "A link's label, such as 'PR #12', matched case-insensitively, as a substring unless linkMatch is 'exact'. With linkTarget or linkTargets too, both must hold on the same link. A blank value is an error.",
       ),
     linkMatch: z
       .enum(["substring", "exact"])
       .default("substring")
       .describe(
-        "How linkTarget and linkLabel match. 'substring' (the default) lets 'PR #1' find 'PR #12'; 'exact' compares the whole value, trimmed and case-insensitively. Ignored without a link filter.",
+        "How linkTarget, each entry of linkTargets, and linkLabel match. 'substring' (the default) lets 'PR #1' find 'PR #12'; 'exact' compares the whole value, trimmed and case-insensitively. Ignored without a link filter.",
       ),
     sort: z
       .enum(["work", "rank"])
@@ -609,7 +625,11 @@ export const ItemFilter = z
     limit: z.number().int().min(1).max(500).default(100),
     offset: anyInteger().min(0).default(0),
   })
-  .strict();
+  .strict()
+  .refine(
+    (f) => f.linkTarget === undefined || f.linkTargets === undefined,
+    "Pass linkTarget for one target or linkTargets for several, not both.",
+  );
 
 export type ItemFilter = z.infer<typeof ItemFilter>;
 
