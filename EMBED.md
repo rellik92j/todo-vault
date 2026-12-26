@@ -167,7 +167,10 @@ From the release after v0.13.1 (TV-105):
 - **`turnOnHistory` rejects when there is a fault**, from the same release, with the
   reason and the vault's folder in the message, and changes nothing. Before, it could
   run `git init` over a repository that git could not read and start a second history
-  there. It also refuses some that this mended, such as an empty `.git` folder.
+  there. It also refuses some that this mended, such as an empty `.git` folder. And
+  it refuses a vault with no `.git` of its own inside a larger repository that git
+  refuses or cannot read. Before, that vault got a repository of its own there, but
+  the larger one may hold its history, which a new one would cut it off from.
 - **`git.ignored` is right for a vault opened through a junction**, from the same
   release. It was always `false` there.
 

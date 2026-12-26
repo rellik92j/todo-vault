@@ -445,6 +445,23 @@ interface ItemCommit {
   to?: string;
 }
 
+/** Why a git read gave nothing: a normal state without a history, or a fault. Neither when it did give something. */
+interface Unread {
+  noHistory?: HistoryPage["noHistory"];
+  fault?: string;
+}
+
+/**
+ * Takes out what may be set in the environment to change how git reads paths:
+ * `check-ignore` fails when it finds one of them, whatever it is asked about.
+ */
+const PLAIN_PATHSPECS: NodeJS.ProcessEnv = {
+  GIT_LITERAL_PATHSPECS: undefined,
+  GIT_GLOB_PATHSPECS: undefined,
+  GIT_NOGLOB_PATHSPECS: undefined,
+  GIT_ICASE_PATHSPECS: undefined,
+};
+
 /** Set on every history read, so the user's git config cannot change its output. */
 const HISTORY_CONFIG = [
   ...["-c", "core.quotepath=false"],
@@ -4092,30 +4109,28 @@ export class Vault {
 
     const repo = "failure" in top ? undefined : top;
     const kept = this.lastCommitRead;
-    // Together, and all of them are over before this returns.
-    const [newest, files, ignoring] = await Promise.allSettled([
-      repo?.head && repo.tree && repo.head === kept?.fullHash ? kept.commit : repo && this.readLastCommit(),
+    // Together, and none of them rejects, so all are over before this returns.
+    const [found, newest, files, ignoring] = await Promise.all([
+      "failure" in top ? this.whyUnread(top.failure) : {},
+      repo?.head && repo.tree && repo.head === kept?.fullHash
+        ? { value: kept.commit }
+        : this.tryRead(async () => repo && this.readLastCommit()),
       // `git log` does not look at the commit's files, and the next commit has
       // to. Asked again by itself, so that git says what is wrong with them.
-      repo?.head && !repo.tree ? this.askGit(["ls-tree", "-z", "HEAD"]) : undefined,
+      this.tryRead(async () => repo?.head && !repo.tree && this.askGit(["ls-tree", "-z", "HEAD"])),
       // Being inside a repo is not enough. A vault the repo ignores accepts
       // every write and keeps no history at all — which is how this method
       // reported "healthy" for a vault sitting gitignored inside another repo.
       // Git never ignores the top folder of a repo itself.
-      repo?.prefix ? this.isIgnored(repo.prefix) : false,
+      this.tryRead(async () => (repo?.prefix ? this.isIgnored(repo.prefix) : false)),
     ]);
-    const lastCommit = newest.status === "fulfilled" ? newest.value : undefined;
-    const ignored = ignoring.status === "fulfilled" && ignoring.value;
-
-    // The first one is reported, in this order, so that the same damage reads
-    // the same at every status.
-    let fault: string | undefined;
-    const failures = [newest, files, ignoring].flatMap((r) => (r.status === "rejected" ? [r.reason as unknown] : []));
-    for (const failure of "failure" in top ? [top.failure] : failures) {
-      const why = await this.whyUnread(failure);
-      if (why.noHistory === "no-git") return noGit;
-      fault ??= why.fault;
-    }
+    const reads: Unread[] = [found, newest, files, ignoring];
+    if (reads.some((read) => read.noHistory === "no-git")) return noGit;
+    const lastCommit = newest.value;
+    const ignored = ignoring.value ?? false;
+    // The first one, in this order, so that the same damage reads the same at
+    // every status.
+    const fault = reads.find((read) => read.fault !== undefined)?.fault;
 
     return {
       enabled,
@@ -4175,7 +4190,7 @@ export class Vault {
    */
   private async isIgnored(prefix: string): Promise<boolean> {
     try {
-      await this.askGit(["check-ignore", "-q", `:(top)${prefix.replace(/\/$/, "")}`], [1, 128]);
+      await this.askGit(["check-ignore", "-q", `:(top)${prefix.replace(/\/$/, "")}`], [1, 128], PLAIN_PATHSPECS);
       return true;
     } catch (err) {
       if ((err as { code?: unknown }).code === 1) return false;
@@ -4334,8 +4349,8 @@ export class Vault {
       return { entries: [], hasMore: false };
     }
 
-    try {
-      if (query.key) return await this.itemHistory(query.key, offset, limit);
+    const page = await this.tryRead(async () => {
+      if (query.key) return this.itemHistory(query.key, offset, limit);
 
       // A pathspec is always passed, never omitted. gitStatus() already models
       // repoRoot !== root because a vault can sit inside a larger notes repo;
@@ -4369,29 +4384,45 @@ export class Vault {
       ]);
       const entries = await inSlices(readGitLog(stdout));
       return { entries: entries.slice(0, limit), hasMore: entries.length > limit };
+    });
+    if (page.value) return page.value;
+    if (page.noHistory) return { entries: [], hasMore: false, noHistory: page.noHistory };
+    throw new VaultError(`This vault's history could not be read: ${page.fault}`);
+  }
+
+  /**
+   * What `read` gives, or why it failed. Never rejects. A read that failed
+   * because there were no commits yet is done once more when there is one by
+   * then, as another process can make the first one at any moment.
+   */
+  private async tryRead<T>(read: () => Promise<T>): Promise<Unread & { value?: T }> {
+    try {
+      return { value: await read() };
     } catch (err) {
-      const { noHistory, fault } = await this.whyUnread(err);
-      if (noHistory) return { entries: [], hasMore: false, noHistory };
-      throw new VaultError(`This vault's history could not be read: ${fault}`);
+      const why = await this.whyUnread(err);
+      if (why.noHistory || why.fault !== undefined) return why;
+    }
+    try {
+      return { value: await read() };
+    } catch (err) {
+      return { fault: this.readGitFailure(err) };
     }
   }
 
   /**
    * What a failed read means: that there is no history, or a fault and its
    * reason. `history()` and `gitStatus()` both ask here, so that they cannot
-   * disagree about the same repository.
+   * disagree about the same repository. Neither when the first commit was made
+   * just after the read, which can then be done again.
    */
-  private async whyUnread(
-    err: unknown,
-  ): Promise<{ noHistory: NonNullable<HistoryPage["noHistory"]>; fault?: undefined } | { noHistory?: undefined; fault: string }> {
-    let failure = err;
+  private async whyUnread(err: unknown): Promise<Unread> {
     try {
       const noHistory = await this.whyNoHistory(err);
-      if (noHistory) return { noHistory };
+      if (noHistory === "committed-since") return {};
+      return noHistory ? { noHistory } : { fault: this.readGitFailure(err) };
     } catch (found) {
-      failure = found;
+      return { fault: this.readGitFailure(found) };
     }
-    return { fault: this.readGitFailure(failure) };
   }
 
   /**
@@ -4403,19 +4434,21 @@ export class Vault {
    * exits 128 for these and for a damaged repository alike. Throws when a
    * closer look finds the failure, or fails itself.
    */
-  private async whyNoHistory(err: unknown): Promise<HistoryPage["noHistory"]> {
+  private async whyNoHistory(err: unknown): Promise<HistoryPage["noHistory"] | "committed-since"> {
     // Node reports a folder that is gone in the same way as a git that is.
     if (hasErrorCode(err, "ENOENT")) return (await isFolder(this.root)) ? "no-git" : undefined;
 
     const said = gitStderr(err);
     if (/^fatal: your current branch .* does not have any commits yet$/m.test(said)) {
-      await this.assertBranchIsNew();
-      return "no-commits";
+      return (await this.isBranchNew()) ? "no-commits" : "committed-since";
     }
     // "(or any of the parent directories)" or "(or any parent up to mount point
     // …)". git says the same about a `.git` it finds damaged.
+    // The other one is about a bare repository, which has no folder of files that
+    // the vault could be in, such as `project/.bare` with its worktrees and the
+    // vault beside it. In the vault's own repository it is a wrong setting.
     if (
-      /^fatal: not a git repository \(or any /m.test(said) &&
+      /^fatal: (not a git repository \(or any |this operation must be run in a work tree$)/m.test(said) &&
       (await isAbsent(path.join(this.root, ".git")))
     ) {
       return "not-a-repo";
@@ -4424,23 +4457,30 @@ export class Vault {
   }
 
   /**
-   * Throws when the current branch has had commits. git says "does not have any
-   * commits yet" about a branch whose ref is lost too, but the log it keeps of
-   * a branch's changes is another file, and is still there. A branch that is
-   * new has none, also when others have commits.
+   * Whether the current branch, on which git found no commits, has never had
+   * any. git says "does not have any commits yet" about a branch whose ref is
+   * lost too, but the log it keeps of a branch's changes is another file, and is
+   * still there. A branch that is new has none, also when others have commits.
+   *
+   * False when a commit can be read there by now, and throws when it is lost.
    */
-  private async assertBranchIsNew(): Promise<void> {
+  private async isBranchNew(): Promise<boolean> {
     const ref = (await this.askGit(["symbolic-ref", "HEAD"])).toString("utf8").trimEnd();
     try {
       await this.askGit(["reflog", "exists", ref], [1, 128]);
     } catch (err) {
-      if ((err as { code?: unknown }).code === 1) return; // no such log
+      if ((err as { code?: unknown }).code === 1) return true; // no such log
       throw err;
     }
-    throw new VaultError(
-      `there have been commits on the branch ${ref.replace(/^refs\/heads\//, "")}, ` +
-        "but git can no longer find the newest one",
-    );
+    try {
+      await this.askGit(["rev-parse", "-q", "--verify", "HEAD^{commit}"], [1, 128]);
+      return false;
+    } catch {
+      throw new VaultError(
+        `there have been commits on the branch ${ref.replace(/^refs\/heads\//, "")}, ` +
+          "but git can no longer find the newest one",
+      );
+    }
   }
 
   /** Why a history read failed, in git's words where it gave any. */
@@ -4832,13 +4872,17 @@ export class Vault {
    * killed, or did not start. `answers` are the exit codes that are one, and
    * 128 is git's own for a fatal error.
    */
-  private async askGit(args: string[], answers: readonly number[] = [128]): Promise<Buffer> {
+  private async askGit(
+    args: string[],
+    answers: readonly number[] = [128],
+    env: NodeJS.ProcessEnv = {},
+  ): Promise<Buffer> {
     try {
-      return await this.readGit(args);
+      return await this.readGit(args, { env });
     } catch (err) {
       const { code } = err as { code?: unknown };
       if (typeof code === "number" && answers.includes(code)) throw err;
-      return this.readGit(args);
+      return this.readGit(args, { env });
     }
   }
 
@@ -4849,14 +4893,18 @@ export class Vault {
    */
   private async readGit(
     args: string[],
-    { input, maxBuffer = Number.POSITIVE_INFINITY }: { input?: string; maxBuffer?: number } = {},
+    {
+      input,
+      maxBuffer = Number.POSITIVE_INFINITY,
+      env = {},
+    }: { input?: string; maxBuffer?: number; env?: NodeJS.ProcessEnv } = {},
   ): Promise<Buffer> {
     // execFile takes an argv array, so there is no shell to inject into.
     const running = execFileAsync("git", [...HISTORY_CONFIG, ...args], {
       cwd: this.root,
       // `whyNoHistory` reads git's messages, which are translated on some
       // systems. What git prints about commits and files does not depend on it.
-      env: { ...process.env, LC_ALL: "C" },
+      env: { ...process.env, LC_ALL: "C", ...env },
       encoding: "buffer",
       // execFile's own default is 1 MB, and a read that passes the limit fails.
       // None by default: these are lists of files, and at most ID_BATCH item

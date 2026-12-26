@@ -280,6 +280,29 @@ test("no repository, and no commits, are no fault", async () => {
   assert.equal(orphan.lastCommit, undefined);
 });
 
+test("a vault in a folder of a bare repository is in none, and gets its own", async () => {
+  // Worktrees beside the repository they share, and the vault beside them.
+  const project = await tmpDir();
+  await git(project, "init", "-q", "--bare", ".bare");
+  await fs.writeFile(path.join(project, ".git"), "gitdir: ./.bare\n");
+  const larger = await init(await tmpDir());
+  await git(larger, "commit", "-q", "--allow-empty", "-m", "Notes");
+  await git(larger, "config", "core.bare", "true");
+
+  for (const outer of [project, larger]) {
+    const vault = await Vault.init(path.join(outer, "tasks"), { git: true });
+    const status = await vault.gitStatus();
+    assert.equal("fault" in status, false, status.fault);
+    assert.equal(status.gitAvailable, true);
+    assert.equal(status.isRepo, false);
+    const identity = { name: "A", email: "a@example.com" };
+    assert.equal((await vault.turnOnHistory({ identity })).outcome, "done");
+    const own = await vault.gitStatus();
+    assertHealthy(own);
+    assert.equal(path.basename(own.repoRoot ?? ""), "tasks");
+  }
+});
+
 test("a shallow clone, a merge and a linked worktree are no fault", async () => {
   const vault = await gitVault();
   const branch = await git(vault.root, "branch", "--show-current");
@@ -374,6 +397,23 @@ test("the ignore rules are asked about by the folder's exact name", async () => 
   for (const folder of ["-dash", "[x]", "#h", "!bang", "with space", "zażółć 日本", path.join("a", "b")]) {
     assert.equal((await (await nestedVault("/*\n", folder)).gitStatus()).ignored, true, folder);
     assertHealthy(await (await nestedVault("/x\n", folder)).gitStatus());
+  }
+});
+
+test("how the environment makes git read paths does not change the answer", async () => {
+  const ignored = await nestedVault("tasks/\n");
+  const kept = await nestedVault("");
+  for (const how of ["LITERAL", "GLOB", "NOGLOB", "ICASE"]) {
+    const name = `GIT_${how}_PATHSPECS`;
+    process.env[name] = "1";
+    try {
+      const status = await ignored.gitStatus();
+      assert.equal("fault" in status, false, status.fault);
+      assert.equal(status.ignored, true, name);
+      assertHealthy(await kept.gitStatus());
+    } finally {
+      delete process.env[name];
+    }
   }
 });
 

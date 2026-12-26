@@ -8,7 +8,7 @@
  * repository, and is a fault since TV-141, is in git-status-faults.test.ts.
  */
 import { strict as assert } from "node:assert";
-import { ChildProcess, execFile } from "node:child_process";
+import { ChildProcess, execFile, execFileSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -452,6 +452,25 @@ test("a later git that fails twice is a fault, and one that is gone by then is n
   assert.equal(rules.fault, "fatal: no rules today");
   assert.equal(rules.ignored, false);
   assert.equal(rules.healthy, false);
+});
+
+test("a first commit that lands during a status is reported, and is no lost branch", async () => {
+  const vault = await Vault.init(await init(await tmpDir()), { git: true });
+  let landed = false;
+  const status = await changingGit(
+    (args) => {
+      // `git log` has said by now that there are no commits.
+      if (args.includes("symbolic-ref") && !landed) {
+        landed = true;
+        execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "First"], { cwd: vault.root, windowsHide: true });
+      }
+      return undefined;
+    },
+    () => vault.gitStatus(),
+  );
+  assert.ok(landed);
+  await assertAsBefore(vault, status);
+  assert.equal(status.lastCommit?.subject, "First");
 });
 
 test("a tree that only the first git could not read is no fault", async () => {

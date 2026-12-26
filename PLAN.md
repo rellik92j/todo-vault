@@ -6557,12 +6557,28 @@ The rule is one: never `git init` over a repository that git refused to read. It
 refuses an empty `.git` folder and a `core.bare` one, which `git init` used to mend, as
 guessing which are safe is how the second history came about. It is a throw rather than
 a new `outcome`, because callers switch over those and already show an error's message.
+It throws too when the repository is a larger one around a vault with no `.git` of its
+own. `git init` would not touch that one, but it may hold the vault's history, and a new
+repository would cut the vault off from it.
+
+**A bare repository around the vault is not a fault.** With `project/.bare`, its
+worktrees and the vault side by side, git says "this operation must be run in a work
+tree" in the vault. Nothing is damaged, and git could not commit the vault there, so
+it can have a repository of its own. The same message about the vault's own `.git` is a
+wrong `core.bare`, and stays a fault.
+
+**The first commit can land during a status.** `git log` says there are no commits, the
+commit is made, and then the branch's log is there, just as when a ref is lost. So
+before a branch counts as lost, `HEAD^{commit}` is asked for once more, and if it is
+there the read is done again. `history()` had the same gap.
 
 **The ignore rules are asked about by the folder's path in the repository,** as
 `:(top)path`. By its path on disk, git calls a vault opened through a junction "outside
 repository", which read as "not ignored". `check-ignore .` was not the answer: with
 `v/*` and `!v/items` it says "ignored" of a vault whose items are committed. The short
-form `:/` fails for folders named `-dash`, `#h` or `!bang`.
+form `:/` fails for folders named `-dash`, `#h` or `!bang`. `GIT_LITERAL_PATHSPECS` and
+the three like it are left out of that command's environment, since `check-ignore` fails
+with any of them.
 
 **A git that was killed is asked again,** as in TV-120, and is a fault only when that
 fails too.
@@ -6570,8 +6586,15 @@ fails too.
 **Not seen.** A vault without its own `.git`, inside a larger repository whose `HEAD` is
 missing, still reads as "not a repository", as in `history()`: git says the same for
 both. Damage below the top folder of the newest commit shows only when a write or a
-history read meets it. On Windows a `check-ignore` that another process ended exits as
+history read meets it. A corrupt `.git/index`, and a branch ref that names a tree
+instead of a commit, read as healthy. On Windows a `check-ignore` that another process ended exits as
 if it had said "not ignored".
+
+**Two new branches read as lost.** `history()` has had this since TV-114, both are rare,
+and the first commit clears it. One is made by `git checkout -l --orphan` with
+`core.logAllRefUpdates=false`, which starts an empty log. The other is an orphan branch
+on Windows whose name differs only in case from one that is in `packed-refs`, as the
+other's log file is found under both names.
 
 **Tests.** `git-status-faults.test.ts` damages a repository in each of these ways, looks
 at it from an open vault and a reopened one, and mends it. The process counts and the
