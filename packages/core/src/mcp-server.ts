@@ -5,6 +5,7 @@ import { z } from "zod";
 
 import { SCRATCH_MAX_CHARS, Vault, VaultError } from "./vault.js";
 import { listEveryItem } from "./every-item.js";
+import { LINK_TARGETS_MAX, linkFilter } from "./link-filter.js";
 import { buildPushPlan, loadJiraMap } from "./jira.js";
 import { sessionStart } from "./session-start.js";
 import { itemDependencies } from "./item-dependencies.js";
@@ -379,9 +380,10 @@ Args:
   - open (boolean, optional): true excludes closed items — both 'done' and 'disregard'
   - text (string, optional): case-insensitive match on summary, description, category, labels, and reporter
   - linkTarget (string, optional): a link's target — a URL, path, item key or note — matched case-insensitively. To find the item behind a PR, pass the PR's full URL here with linkMatch 'exact', not its "PR #N" label: labels repeat across repos that share a vault, so "PR #116" can return another repo's item, while the URL is unambiguous.
-  - linkLabel (string, optional): a link's label, e.g. "PR #12", matched case-insensitively. With linkTarget too, both must hold on the same link. An item with several matching links is still returned once.
-  - linkMatch ('substring'|'exact', default 'substring'): how linkTarget and linkLabel match. A substring lets "PR #1" also find "PR #12" and ".../pull/12" find ".../pull/120"; 'exact' compares the whole value (trimmed, any case). Ignored without a link filter.
-    A blank or whitespace-only linkTarget or linkLabel is an error, not "no filter" — leave the argument out to list without one.
+  - linkTargets (string[], 1-${LINK_TARGETS_MAX}, optional): several link targets at once, e.g. every PR URL in a release: finds the items with a link matching any of them. Pass linkMatch 'exact' with PR URLs, and limit: 500 with a long list, since the default page is 100. Use this or linkTarget, not both.
+  - linkLabel (string, optional): a link's label, e.g. "PR #12", matched case-insensitively. With linkTarget or linkTargets too, both must hold on the same link. An item with several matching links is still returned once.
+  - linkMatch ('substring'|'exact', default 'substring'): how linkTarget, each entry of linkTargets, and linkLabel match. A substring lets "PR #1" also find "PR #12" and ".../pull/12" find ".../pull/120"; 'exact' compares the whole value (trimmed, any case). Ignored without a link filter.
+    A blank or whitespace-only linkTarget, linkLabel or entry of linkTargets is an error, not "no filter", and so is an empty linkTargets — leave the argument out to list without one.
   - sort ('work'|'rank', default 'work'): the order of the rows.
       work — work order: items with a due date first, earliest first; then by priority, highest first; then by key number.
       rank — the manual order vault_move_item sets, as a board column shows it: ranked items in their set order, then never-ranked items by key number, oldest first, with done and disregard items last. Ranks are per project, so pass project with it; across several projects the rows are grouped by project in sidebar order, each group in its own manual order.
@@ -389,6 +391,9 @@ Args:
 
 Returns: { total, count, offset, sort, items: [{ key, type, summary, status, priority, dueDate?, ... }], has_more }
   - sort: the order the rows are in, echoed on every reply. A server too old to know the argument drops it and answers in work order with no error, so a reply without sort was not sorted by rank.
+  With linkTargets only:
+  - matchedTargets, on each item: the targets of its links that matched, as stored on the item.
+  - unmatchedTargets: the entries that matched no item on any page, as you wrote them. An entry is also here when its item exists but another filter (project, open, linkLabel, ...) left it out, so it does not mean "no item exists": list it again without the other filters before creating one. A reply without unmatchedTargets came from a server too old for linkTargets, which listed everything.
 
 Use when: "what's open on ACME", "show me everything blocked", "find the task about the vendor SOW".
 Don't use when: you want today's or this week's priorities — vault_get_agenda is better.`,
@@ -409,6 +414,7 @@ Don't use when: you want today's or this week's priorities — vault_get_agenda 
       open: z.boolean().optional(),
       text: z.string().optional(),
       linkTarget: z.string().optional(),
+      linkTargets: z.array(z.string()).min(1).max(LINK_TARGETS_MAX).optional(),
       linkLabel: z.string().optional(),
       linkMatch: z.enum(["substring", "exact"]).optional(),
       sort: z.enum(["work", "rank"]).default("work"),
@@ -419,14 +425,18 @@ Don't use when: you want today's or this week's priorities — vault_get_agenda 
   },
   guard(async (args) => {
     await vault.load();
-    const { total, items } = vault.listItems(args);
+    const { total, items, unmatchedLinkTargets } = vault.listItems(args);
+    const page = { total, count: items.length, offset: args.offset, sort: args.sort };
+    const has_more = total > args.offset + items.length;
+    const byLink = args.linkTargets && linkFilter(args);
+    if (!byLink) return ok({ ...page, items: items.map(summarize), has_more });
+    // The rows go last here: ok() cuts long text from the end, and the entries
+    // that found nothing matter more to this caller than the last rows.
     return ok({
-      total,
-      count: items.length,
-      offset: args.offset,
-      sort: args.sort,
-      items: items.map(summarize),
-      has_more: total > args.offset + items.length,
+      ...page,
+      has_more,
+      unmatchedTargets: unmatchedLinkTargets,
+      items: items.map((item) => ({ ...summarize(item), matchedTargets: byLink.matchedTargets(item) })),
     });
   }),
 );

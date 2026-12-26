@@ -92,3 +92,117 @@ test("vault_list_items matches a PR label exactly and refuses a blank one", asyn
   assert.equal(blank.isError, true, "a blank label must not list the whole vault");
   assert.match(blank.content[0].text, /linkLabel is blank/);
 });
+
+const url = (n: number) => `https://github.com/acme/app/pull/${n}`;
+
+/** Items in PRs 7, 12 and 120, the last one done, each PR linked under two labels. */
+async function threePrs(t: test.TestContext) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vault-mcp-list-links-"));
+  const setup = await Vault.init(root);
+  await setup.createProject({ key: "ACME", name: "Acme rollout" });
+  const keys: Record<number, string> = {};
+  for (const n of [7, 12, 120]) {
+    const item = await setup.createItem({
+      project: "ACME",
+      summary: `Shipped in #${n}`,
+      status: n === 120 ? "done" : "todo",
+    });
+    await setup.addLink(item.key, { type: "url", target: url(n), label: `PR #${n}` });
+    await setup.addLink(item.key, { type: "url", target: url(n), label: "reviewed-in" });
+    keys[n] = item.key;
+  }
+  await setup.createItem({ project: "ACME", summary: "Not in any PR" });
+  const client = await connect(root);
+  t.after(() => client.close());
+  const list = async (args: Record<string, unknown>) => {
+    const result = await call(client, "vault_list_items", args);
+    assert.equal(result.isError, undefined, result.content[0]?.text);
+    return result;
+  };
+  /** Each row's key and the links it says matched. */
+  const rows = (r: ToolResult): Record<string, string[]> =>
+    Object.fromEntries(
+      r.structuredContent.items.map((i: { key: string; matchedTargets: string[] }) => [i.key, i.matchedTargets]),
+    );
+  return { setup, client, keys, list, rows };
+}
+
+test("linkTargets finds the items behind several PRs, and each row names its own", async (t) => {
+  const { keys, list, rows } = await threePrs(t);
+
+  const two = await list({ linkTargets: [url(7), url(12)], linkMatch: "exact" });
+  assert.equal(two.structuredContent.total, 2, "PR 120 is not PR 12");
+  assert.deepEqual(rows(two), { [keys[7]]: [url(7)], [keys[12]]: [url(12)] });
+  assert.deepEqual(two.structuredContent.unmatchedTargets, []);
+
+  // The default is substring for a list too.
+  assert.deepEqual(rows(await list({ linkTargets: [url(12)] })), { [keys[12]]: [url(12)], [keys[120]]: [url(120)] });
+
+  const missing = await list({ linkTargets: [url(7), url(99)], linkMatch: "exact" });
+  assert.deepEqual(missing.structuredContent.unmatchedTargets, [url(99)]);
+});
+
+test("unmatchedTargets covers every page, and includes what another filter left out", async (t) => {
+  const { keys, list } = await threePrs(t);
+  const args = { linkTargets: [url(7), url(12), url(99)], linkMatch: "exact", limit: 1 };
+
+  const first = await list(args);
+  assert.equal(first.structuredContent.count, 1);
+  assert.equal(first.structuredContent.total, 2);
+  assert.equal(first.structuredContent.has_more, true);
+  const second = await list({ ...args, offset: 1 });
+  assert.equal(second.structuredContent.has_more, false);
+  assert.deepEqual(
+    [first, second].flatMap((r) => r.structuredContent.items.map((i: { key: string }) => i.key)).sort(),
+    [keys[7], keys[12]].sort(),
+  );
+  for (const page of [first, second]) assert.deepEqual(page.structuredContent.unmatchedTargets, [url(99)]);
+
+  // PR 120's item exists but is done, so `open` leaves it out and its URL is
+  // reported. The description has to say so, or an agent files it again.
+  const open = await list({ linkTargets: [url(7), url(120)], linkMatch: "exact", open: true });
+  assert.deepEqual(
+    open.structuredContent.items.map((i: { key: string }) => i.key),
+    [keys[7]],
+  );
+  assert.deepEqual(open.structuredContent.unmatchedTargets, [url(120)]);
+});
+
+test("a list of links that cannot mean anything is refused, not read as no filter", async (t) => {
+  const { client } = await threePrs(t);
+  const refused = async (args: Record<string, unknown>, message: RegExp) => {
+    const result = await call(client, "vault_list_items", args);
+    assert.equal(result.isError, true, JSON.stringify(args).slice(0, 80));
+    assert.match(result.content[0].text, message);
+  };
+  await refused({ linkTargets: [url(7), "  "] }, /linkTargets: entry 2 of 2 is blank/);
+  await refused({ linkTargets: [] }, /linkTargets/);
+  await refused({ linkTargets: Array.from({ length: 501 }, (_, n) => url(n)) }, /linkTargets/);
+  await refused({ linkTarget: url(7), linkTargets: [url(12)] }, /linkTarget for one target or linkTargets for several/);
+  // A list sent as one JSON string would be a valid linkTarget that finds nothing.
+  await refused({ linkTargets: JSON.stringify([url(7)]) }, /linkTargets/);
+});
+
+test("without linkTargets the reply has the same fields as before", async (t) => {
+  const { list } = await threePrs(t);
+  for (const args of [{}, { linkTarget: url(7) }, { linkLabel: "PR #7" }]) {
+    const { structuredContent } = await list(args);
+    assert.deepEqual(Object.keys(structuredContent), ["total", "count", "offset", "sort", "items", "has_more"]);
+    assert.deepEqual(Object.keys(structuredContent.items[0]), ["key", "type", "summary", "status", "priority"]);
+  }
+});
+
+test("a reply cut for length still shows what matched nothing", async (t) => {
+  const { setup, list } = await threePrs(t);
+  // Long enough that the indented text passes the server's 24,000 characters.
+  for (let n = 200; n < 320; n++) {
+    const item = await setup.createItem({ project: "ACME", summary: `Shipped in #${n} ${"x".repeat(100)}` });
+    await setup.addLink(item.key, { type: "url", target: url(n) });
+  }
+  const linkTargets = [...Array.from({ length: 120 }, (_, i) => url(200 + i)), url(9999)];
+  const result = await list({ linkTargets, linkMatch: "exact", limit: 500 });
+  assert.equal(result.structuredContent.count, 120);
+  const text = result.content[0].text;
+  assert.match(text, /\.\.\. truncated/);
+  assert.ok(text.includes(url(9999)), "the unmatched entry comes before the rows");
+});
