@@ -6368,3 +6368,73 @@ paging, and give pages that are short or empty.
 
 **Tests.** `mcp-history.test.ts` over real sessions, `item-changes.test.ts` for the
 size rules, and the core fixes in `item-history.test.ts` and `history-failures.test.ts`.
+
+## A write commits only the files it touched ✅ built
+
+TV-95. Each commit began with `git add -A`, which takes everything uncommitted in
+the repository. A hand edit to `PROTOCOL.md` was committed as "Update TV-9". A
+vault inside another repository committed that repository's files, a `.env`
+included, and a write during a conflicted merge committed the conflict markers.
+
+**The write records what it touches; the caller does not list it.** The paths are
+added where a file is changed, into a set that follows the write through its
+calls (`Vault.recorded`). A new method that changes files the usual way cannot
+forget one. `auto-commit.ts` then asks `git status` which of those paths changed
+and gives exactly those to `git commit --only`, which leaves the rest of the
+index as the user had it.
+
+**The sweep was also a safety net, and only part of it could be kept.** A file
+whose commit failed used to go into the next commit. Now the process remembers it
+and commits it by itself later, and a write that fails partway commits what it did
+at once. A process that is killed, or one that ran with git off, leaves a file
+uncommitted for good, because git cannot tell it from a hand edit. A list of such
+files kept in `.git` would have closed that gap, at the price of one more file
+write in every vault write. The file itself is right, so the gap was accepted, and
+TV-148 is to report it.
+
+**A move is the exception, because its history could not be repaired later.** The
+review found this. A move leaves two files, and a later write touches only the
+new one. Committing that alone put the two halves in different commits, or left
+the old one out for good, and an item's history is followed through a move by
+finding both in one commit. It then began at the later write. So when a commit has
+one half and git reports the other as uncommitted, it takes that too, matched by
+`id` as the reader does. It works in both directions: after a failed commit, another
+process with git off can move the item on, and then the first one holds only the
+removal. It takes every uncommitted item file with that `id`, not the first one
+found. Two items share an `id` once a file has been copied by hand, and picking
+one here gave each of them the other's past. The reader tells them apart by key,
+so it has to find them all.
+
+**Items that share an `id` can still show each other's past,** when the commit
+already has one half of each and so looks whole. Taking the rest whenever the
+numbers of new and removed files differ was tried. It repaired a moved item whose
+project was then renamed, but the hand-made copy lost its own past if it had the
+original's number, which it keeps without that. So it was left out, and
+`SCHEMA.md` names the limit.
+
+**A git that did not start or was killed fails the commit.** Only one that exits
+with 128, git's own code for a fatal error, is taken to have met a damaged file.
+Any other code is not enough: on Windows, a git ended by another process exits
+with 1. Otherwise one bad moment would commit half of a move, and the item's
+history could not be put right later.
+
+**Two commits still take the whole vault folder:** turning on history, which is a
+snapshot, and the first commit in an empty repository. Without the second, someone
+who ran `git init` by hand would have had none of the existing items in history.
+
+**Waiting for `index.lock` is limited across writes, not only within one.** With
+`git add -A`, losing the race for the lock went unnoticed, since the next commit
+took the file. Now it is worth trying again. But most commits hold the vault's
+write lock, and a lock file left by a git that died never clears. If each write
+waited 3 seconds for it, a queue of them could pass the 30 seconds a writer waits
+for its turn. So after one full wait, a process tries once per commit until one
+works.
+
+**A merge is checked for before anything is staged.** Git would refuse the commit
+anyway, but only after the new files had been staged into the user's merge. A
+revert is checked for as well: git makes the commit, but `git revert --continue`
+no longer works after it.
+
+**Tests.** `commit-only-touched.test.ts`. Its "every write leaves a clean vault
+clean" runs every public write method and is what catches one that records
+nothing. A new write method belongs in it.

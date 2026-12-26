@@ -300,7 +300,7 @@ export function formatLinkImportPlan(
     );
     if (result.updated.length && options.committed === false) {
       lines.push(
-        "WARNING: git auto-commit is off, so these changes are in the files but NOT committed. The next write through the MCP server or CLI will sweep them into an unrelated commit. Commit them yourself, or re-run with --git (or VAULT_GIT=1).",
+        "WARNING: git auto-commit is off, so these changes are in the files but NOT committed. No later write will commit them for you. Commit them yourself, or re-run with --git (or VAULT_GIT=1).",
       );
     }
   }

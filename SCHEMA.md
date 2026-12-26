@@ -955,6 +955,58 @@ extension, and the CLI. The defences:
   each other's list.
 - **Git.** With `--git`, every write is committed. Last-write-wins is fine when
   every previous version is one `git revert` away.
+- **A commit holds what its write touched (TV-95).** That is every file the write
+  created, changed, moved or deleted, and no other, with one exception given
+  below. A hand edit, a file the user
+  has staged, and, for a vault inside a larger repository, everything outside
+  the vault's folder stay as they were. A hand edit in a file the write also
+  changes goes in with it, since the file is committed as it is on disk. So
+  can a number another process has just added to `.counters.json`. Older builds
+  run `git add -A`, which commits everything in the repository, so a hand edit
+  stays uncommitted only once every build that writes the vault has this.
+
+  Nothing sweeps up what a commit left behind, so these stay **uncommitted**
+  until the file is written again or someone commits it: a file from a process
+  that was killed between its write and its commit, one from a CLI command
+  whose commit failed, and one written with git off. The file on disk is right;
+  only its history has a gap. Git cannot tell it from a hand edit. When git
+  refuses a commit and the process goes on running, it keeps the paths and
+  commits them after its next commit that works, as "Commit files left by an
+  earlier write". A write that failed partway, and could not be undone, is
+  committed as "Record a write that did not finish".
+
+  The exception is an item's move, trash or restore that was never committed. A
+  write that then touches the item's new file also commits the removal of its
+  old one, and the reverse. Without this the item would lose its history from
+  before the move, since that is followed by finding both files in one commit.
+  The files are matched by `id`, and the commit takes every new or removed item
+  file with that `id` that is still uncommitted. So a copy of the item made by
+  hand, with its `id` left in, can go in as well. Any other item file removed
+  by hand stays uncommitted, and so do the item's attachments.
+
+  Two cases still get that history wrong. One is a process killed in the middle
+  of a move, with the new file written and the old one not yet removed, and then
+  a delete of the item under its old key. The delete is whole by itself, so the
+  new file stays out of its commit, and the item loses its history from before
+  the move. The other is two items that share an `id`, because one was copied by
+  hand with its `id` left in. After a move of either that was not committed at
+  the time, one can show the other's past, for instance once the project it went
+  to is renamed, or it is moved again.
+
+  Two commits take the whole vault folder, though nothing outside it. One is
+  **turning on history**, which is a snapshot. The other is the **first commit in a
+  repository that has none**, since someone who ran `git init` by hand expects
+  the items already there to be in it.
+
+  While a merge, a cherry-pick or a revert is unfinished, writes land and are
+  not committed. Git refuses to commit some files and not others during the
+  first two, and forgets a revert if anything is committed. `gitStatus()` says
+  so, and they are committed once it is over. When another git process holds
+  `index.lock`, a commit tries again for up to 3 seconds. After it has waited
+  that long in vain, later commits in the process try once, until one works,
+  because most commits are made while holding the write lock above.
+  Auto-commit needs git 2.25 or later, which is the first where both
+  `git add` and `git commit` read their paths from stdin.
 
 The lock used to be deliberately absent, on the grounds that for a
 single-user tracker stale-lock recovery would cost more than it saved. Several
