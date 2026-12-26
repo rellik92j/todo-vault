@@ -6042,8 +6042,8 @@ without one gets the same instructions as before, character for character.
 **The tool does not reply through `ok()`.** Measured with Claude Code 2.1.357:
 when a result has both text and `structuredContent`, the model is shown only
 the `structuredContent`. `ok()` sends both, and cuts its text at 24,000
-characters. So the tool returns one text block with the file's exact text. The
-other tools' summary lines have the same problem, filed as TV-117.
+characters. So the tool returns one text block with the file's exact text. What
+this means for the other tools is the next section.
 
 **The paragraph goes second, not last.** Claude Code cuts a server's
 instructions at 4,096 characters, and did at 2,048 before v2.1.296. Ours are
@@ -6071,6 +6071,47 @@ a link to itself, a link to nothing, a file whose read is denied while `stat`
 still works, a Windows-1252 file and a UTF-16 one; and a call that leaves the
 files, `HEAD` and `git status` as they were. The embed smoke test covers both
 halves in the bundled server.
+
+## What a tool's reply has to say in its payload ✅ built
+
+TV-117. `ok()` sends every result twice, as text and as `structuredContent`, and
+31 of the 38 tools put a sentence before the text. TV-108 found that Claude Code
+never shows the model that sentence. The question was what is lost.
+
+**What each client shows the model.** A real server and vault, with a fake API
+recording what each client sent it. No model was run.
+
+| Client | When a result has both |
+|---|---|
+| Claude Code 2.1.357 | Only the payload, as compact JSON |
+| Copilot CLI 1.0.123 | The text, then the payload. Once, if the text is the same JSON |
+| VS Code 1.151.1's own chat | Only the payload. Read in its installed code, not run |
+
+An error is text alone, and both CLIs show it. Claude Desktop was not checked. So
+the cut at 24,000 characters does nothing in Claude Code, and loses nothing in
+Copilot CLI, where the whole payload follows the cut text.
+
+**Only `vault_tick_item` changed.** The sentence says more than the payload in eight
+tools. In seven, such as "Recoverable with vault_restore_item", the tool's
+description already says it or the caller passed it. A tick is different. Its reply
+lists the last five completions, so filling in an older day gave a reply without
+that day in it, and undoing a date that was never ticked gave the same one. No
+description can say what happened in one call. The reply now has `date`, the day the
+call was about, and `recorded`, whether the item has it now.
+
+**`recorded` does not say that this call changed anything.** It is read off the item
+the write returned. Whether the date was there before needs a read ahead of the
+write, which another process can make wrong, so only the sentence uses that. An undo
+of a date that is not there no longer says it removed one, and a tick on a closed
+item no longer says the item will return.
+
+**Considered and not done.** A `message` field on every reply would cost Claude Code
+context on each call to repeat what it has. Dropping `structuredContent` would leave
+every client with text cut at 24,000 characters, and SessionsAI's tests and ours read
+the structured part. Sending Copilot CLI each result once is TV-154.
+
+**Tests.** `mcp-tick.test.ts`, over stdio. The one for a day older than the last five
+first checks that the list does not show it.
 
 ## A load reads only what changed ✅ built
 
