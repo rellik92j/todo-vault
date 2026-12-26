@@ -55,7 +55,12 @@ test("vault_plan_jira_push plans every matching item, past listItems' page size"
   });
 
   const planned = async (args: Record<string, unknown>) => {
-    const result = (await client.callTool({ name: "vault_plan_jira_push", arguments: args })) as {
+    // The client gives up after 60 s by default. This takes about 9 s alone, but
+    // the files of a full run compete for the machine and it has gone past 60
+    // (TV-104).
+    const result = (await client.callTool({ name: "vault_plan_jira_push", arguments: args }, undefined, {
+      timeout: 300_000,
+    })) as {
       isError?: boolean;
       structuredContent?: any;
       content: Array<{ text: string }>;

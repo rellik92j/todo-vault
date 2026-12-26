@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { isDeepStrictEqual } from "node:util";
 
 import { FSWatcher } from "chokidar";
-import { SCRATCH_DIR } from "todo-vault/constants";
+import { isClosed, SCRATCH_DIR } from "todo-vault/constants";
 import {
   itemDependencies,
   jiraMapPath,
@@ -608,18 +608,29 @@ export class VaultService extends EventEmitter {
 
   /** A snapshot of `vault` as it is in memory, with `errors` from the load that put it there. */
   private async snapshotOf(vault: Vault, errors: readonly string[]): Promise<VaultSnapshot> {
+    const items = listEveryItem(vault);
+    // Counted in one pass over the items the snapshot carries anyway. Asking
+    // `listItems` for each total sorted the vault's items twice per project,
+    // only to throw the order away (TV-104).
+    const counts = new Map<string, { open: number; total: number }>();
+    for (const item of items) {
+      const count = counts.get(item.project) ?? { open: 0, total: 0 };
+      count.total += 1;
+      if (!isClosed(item.status)) count.open += 1;
+      counts.set(item.project, count);
+    }
+
     // listProjects() is unfiltered by design, so hidden projects arrive here
     // like any other. `hidden` is decoded once, here, and the UI works
     // from that — nothing over the boundary needs to know that "archived" is
     // the value carrying it.
     const projects: ProjectSummary[] = vault.listProjects().map((project) => ({
       ...project,
-      openItems: vault.listItems({ project: project.key, open: true, limit: 500 }).total,
-      totalItems: vault.listItems({ project: project.key, limit: 500 }).total,
+      openItems: counts.get(project.key)?.open ?? 0,
+      totalItems: counts.get(project.key)?.total ?? 0,
       hidden: project.status === "archived",
     }));
 
-    const items = listEveryItem(vault);
     const trash = await vault.listTrash();
     const scratch = await vault.listScratch();
     const trashedNotes = await vault.listTrashedScratch();
