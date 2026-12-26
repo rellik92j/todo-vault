@@ -413,26 +413,26 @@ Args:
   - status (string[], optional): any of ${STATUSES.join(", ")}
   - cadence ('daily'|'weekly'|'monthly'|'quarterly'|'none', optional)
   - category, label, assignee, parent (string, optional)
-  - reporter (string, optional): who asked for the work — also spoken as "requested by". Matched case-insensitively, so "john doe" finds "John Doe".
+  - reporter (string, optional): who asked for the work — also spoken as "requested by". Matched case-insensitively.
   - dueBefore / dueAfter (YYYY-MM-DD, optional)
-  - startBefore / startAfter (YYYY-MM-DD, optional): by startDate, the day work is meant to begin. "startAfter: <tomorrow>" finds work that is not meant to begin yet. Items with no startDate never match either one.
+  - startBefore / startAfter (YYYY-MM-DD, optional): by startDate, the day work is meant to begin. "startAfter: <tomorrow>" finds work not meant to begin yet. Items with no startDate match neither.
   - open (boolean, optional): true excludes closed items — both 'done' and 'disregard'
   - text (string, optional): case-insensitive match on summary, description, category, labels, and reporter
-  - linkTarget (string, optional): a link's target — a URL, path, item key or note — matched case-insensitively. To find the item behind a PR, pass the PR's full URL here with linkMatch 'exact', not its "PR #N" label: labels repeat across repos that share a vault, so "PR #116" can return another repo's item, while the URL is unambiguous.
-  - linkTargets (string[], 1-${LINK_TARGETS_MAX}, optional): several link targets at once, e.g. every PR URL in a release: finds the items with a link matching any of them. Pass linkMatch 'exact' with PR URLs, and limit: 500 with a long list, since the default page is 100. Use this or linkTarget, not both.
+  - linkTarget (string, optional): a link's target — a URL, path, item key or note — matched case-insensitively. To find the item behind a PR, pass the PR's full URL here with linkMatch 'exact', not its "PR #N" label, which repeats across repos that share a vault and can return another repo's item.
+  - linkTargets (string[], 1-${LINK_TARGETS_MAX}, optional): several at once, e.g. every PR URL in a release: finds items with a link matching any of them. Pass linkMatch 'exact' with PR URLs, and limit: 500 with a long list (the default page is 100). Use this or linkTarget, not both.
   - linkLabel (string, optional): a link's label, e.g. "PR #12", matched case-insensitively. With linkTarget or linkTargets too, both must hold on the same link. An item with several matching links is still returned once.
-  - linkMatch ('substring'|'exact', default 'substring'): how linkTarget, each entry of linkTargets, and linkLabel match. A substring lets "PR #1" also find "PR #12" and ".../pull/12" find ".../pull/120"; 'exact' compares the whole value (trimmed, any case). Ignored without a link filter.
-    A blank or whitespace-only linkTarget, linkLabel or entry of linkTargets is an error, not "no filter", and so is an empty linkTargets — leave the argument out to list without one.
+  - linkMatch ('substring'|'exact', default 'substring'): how linkTarget, linkTargets and linkLabel match. A substring lets "PR #1" also find "PR #12" and ".../pull/12" find ".../pull/120"; 'exact' compares the whole value (trimmed, any case). Ignored without a link filter.
+    A blank linkTarget, linkLabel or entry of linkTargets, or an empty linkTargets, is an error, not "no filter": leave the argument out to list without one.
   - sort ('work'|'rank', default 'work'): the order of the rows.
       work — work order: items with a due date first, earliest first; then by priority, highest first; then by key number.
-      rank — the manual order vault_move_item sets, as a board column shows it: ranked items in their set order, then never-ranked items by key number, oldest first, with done and disregard items last. Ranks are per project, so pass project with it; across several projects the rows are grouped by project in sidebar order, each group in its own manual order.
+      rank — the manual order vault_move_item sets, as a board column shows it: ranked items in their set order, then never-ranked items by key number, oldest first, with done and disregard items last. Ranks are per project, so pass project with it; without it, rows are grouped by project in sidebar order, each group in its own manual order.
   - limit (number, 1-500, default 100), offset (number, default 0)
 
 Returns: { total, count, offset, sort, items: [{ key, type, summary, status, priority, dueDate?, ... }], has_more }
-  - sort: the order the rows are in, echoed on every reply. A server too old to know the argument drops it and answers in work order with no error, so a reply without sort was not sorted by rank.
+  - sort: the order the rows are in, echoed on every reply. A reply without sort came from a server too old for the argument, and is in work order whatever you asked for.
   With linkTargets only:
   - matchedTargets, on each item: the targets of its links that matched, as stored on the item.
-  - unmatchedTargets: the entries that matched no item on any page, as you wrote them. An entry is also here when its item exists but another filter (project, open, linkLabel, ...) left it out, so it does not mean "no item exists": list it again without the other filters before creating one. A reply without unmatchedTargets came from a server too old for linkTargets, which listed everything.
+  - unmatchedTargets: the entries that matched no item on any page, as you wrote them. That includes an entry whose item exists but was left out by another filter (project, open, linkLabel, ...), so list it again without the other filters before creating one. A reply without unmatchedTargets came from a server too old for linkTargets, which listed everything.
 
 Use when: "what's open on ACME", "show me everything blocked", "find the task about the vendor SOW".
 Don't use when: you want today's or this week's priorities — vault_get_agenda is better.`,
