@@ -36,7 +36,7 @@ import {
   legalParents,
   legalTransitions,
 } from "./pieces";
-import { EMPTY_DRAFTS, putBack, useDraft } from "./drafts";
+import { EMPTY_DRAFTS, keepDescription, putBack, sameText, useDraft } from "./drafts";
 import { useVaultCalls } from "./vault-calls";
 
 /**
@@ -172,11 +172,13 @@ export function ItemDetail({
   }, [unsentComment]);
   const [linkDraft, setLinkDraft] = useDraft("link", item.id, item.key);
   const showLinkForm = linkDraft.open;
-  /** A description the vault refused, so that the text is not lost with the editor. */
-  const [refusedDescription, setRefusedDescription] = useDraft("description", item.id, item.key);
-  /** Saving it would replace text that was not there when it was written. */
-  const descriptionMovedOn =
-    refusedDescription !== null && refusedDescription.base.trim() !== item.description.trim();
+  /** Descriptions that were typed and not saved, so that they are not lost with the editor. */
+  const [keptDescriptions, setKeptDescriptions] = useDraft("description", item.id, item.key);
+  // The item says it by now, whoever wrote it, so there is nothing left to save.
+  useLayoutEffect(() => {
+    if (!keptDescriptions.some((kept) => sameText(kept.text, item.description))) return;
+    setKeptDescriptions((all) => all.filter((kept) => !sameText(kept.text, item.description)));
+  }, [keptDescriptions, setKeptDescriptions, item.description]);
   /**
    * The index of the link row whose label is open for editing. An index is
    * enough because a relabel keeps the row where it stands; it is cleared when
@@ -190,7 +192,10 @@ export function ItemDetail({
    * because it is a statement rather than a question.
    */
   const [dropNote, setDropNote] = useState<string | null>(null);
-  const [editingDescription, setEditingDescription] = useState(false);
+  /** By item, so that another one's description never opens in the editor, not even for a frame. */
+  const [descriptionEditedFor, setDescriptionEditedFor] = useState<string | null>(null);
+  const editingDescription = descriptionEditedFor === item.id;
+  const setEditingDescription = (next: boolean): void => setDescriptionEditedFor(next ? item.id : null);
   const [sourceDescription, setSourceDescription] = useState(false);
 
   const ticked = isTickedFor(item, todayIso());
@@ -261,7 +266,7 @@ export function ItemDetail({
   // different document, so the field closes, but a write landing while you type
   // must not take the textarea out from under you.
   useEffect(() => {
-    setEditingDescription(false);
+    setDescriptionEditedFor(null);
     setSourceDescription(false);
     // The note describes a drop onto *this* item, so it must not follow the
     // panel to the next one.
@@ -276,13 +281,16 @@ export function ItemDetail({
   /** `base` is the description this text was written over. */
   const saveDescription = (description: string, base: string): void => {
     void mutate(() => calls.updateItem(item.key, { description })).then((err) => {
-      setRefusedDescription((kept) => {
+      setKeptDescriptions((kept) => {
+        if (!err) return kept.filter((k) => k.text !== description);
         // An emptied description has no text to keep.
-        if (err) return description ? { text: description, base } : null;
-        return kept?.text === description ? null : kept;
+        return description ? keepDescription(kept, { text: description, base }) : kept.filter((k) => k.held);
       });
     });
   };
+
+  const holdDescription = (text: string, base: string): void =>
+    setKeptDescriptions((kept) => keepDescription(kept, { text, base, held: true }));
 
   const reveal = (kind: "item" | "attachment", value: string): void => {
     void calls.revealPath({ kind, value });
@@ -639,24 +647,33 @@ export function ItemDetail({
             setEditing={setEditingDescription}
             source={sourceDescription}
             onCommit={saveDescription}
+            onHold={holdDescription}
             onOpenLink={(href) => openTarget("external", href)}
           />
-          {refusedDescription && !editingDescription && (
-            <div className="description-refused" role="status">
-              <div className="field-note">
-                {descriptionMovedOn
-                  ? "This text was not saved, and the description above has changed since."
-                  : "This text was not saved."}
-              </div>
-              <pre>{refusedDescription.text}</pre>
-              <button className="btn" onClick={() => saveDescription(refusedDescription.text, item.description)}>
-                {descriptionMovedOn ? "Replace the description with this" : "Save it now"}
-              </button>{" "}
-              <button className="btn" onClick={() => setRefusedDescription(null)}>
-                Discard
-              </button>
-            </div>
-          )}
+          {!editingDescription &&
+            keptDescriptions.map((kept) => {
+              /** Saving it would replace text that was not there when it was written. */
+              const movedOn = !sameText(kept.base, item.description);
+              return (
+                <div className="description-refused" role="status" key={kept.text}>
+                  <div className="field-note">
+                    {movedOn
+                      ? "This text was not saved, and the description above has changed since."
+                      : "This text was not saved."}
+                  </div>
+                  <pre>{kept.text}</pre>
+                  <button className="btn" onClick={() => saveDescription(kept.text, item.description)}>
+                    {movedOn ? "Replace the description with this" : "Save it now"}
+                  </button>{" "}
+                  <button
+                    className="btn"
+                    onClick={() => setKeptDescriptions((all) => all.filter((k) => k.text !== kept.text))}
+                  >
+                    Discard
+                  </button>
+                </div>
+              );
+            })}
         </div>
 
         {/*

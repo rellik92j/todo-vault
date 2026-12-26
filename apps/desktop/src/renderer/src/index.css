@@ -2243,10 +2243,12 @@ input[type="date"]::-webkit-calendar-picker-indicator:hover {
   color: var(--text);
 }
 
-.description-refused {
+.description-refused,
+.description-newer {
   margin-top: 8px;
 }
-.description-refused pre {
+.description-refused pre,
+.description-newer pre {
   max-height: 160px;
   margin: 4px 0 6px;
   overflow: auto;
