@@ -3053,11 +3053,19 @@ export class Vault {
    * outside the vault that quoted the old key (an email, a Jira issue) will not
    * be updated; `sync.jiraKey` is left alone because that one is Jira's.
    *
-   * Refused, before anything is written, while `items/` has a file that belongs
-   * to the project and does not read as one of the items being re-keyed
-   * (TV-101). `onPassedOver` is given the unreadable files that do not stop the
-   * rename but may name an old key, as in `MoveProjectResult.passedOver`. It is
-   * called after the rename, and only when there are any.
+   * The old key's high-water mark stays under it as well as going to the new
+   * one, so a project created under the old key later starts after the numbers
+   * this one used, and a quoted ACME-42 never comes to name another item
+   * (TV-118). The exception is a rename onto a key whose later numbers another
+   * project used: item numbers are preserved, so it can use those keys again.
+   *
+   * Refused, before anything is written, while `.counters.json` cannot be read,
+   * since writing it back would lose every other project's mark, and while
+   * `items/` has a file that belongs to the project and does not read as one of
+   * the items being re-keyed (TV-101). `onPassedOver` is given the unreadable
+   * files that do not stop the rename but may name an old key, as in
+   * `MoveProjectResult.passedOver`. It is called after the rename, and only
+   * when there are any.
    */
   async renameProject(
     oldKey: string,
@@ -3082,13 +3090,18 @@ export class Vault {
       const renamed: Project = { ...frontmatter, description: project.description };
 
       const mapping = new Map<string, string>();
+      let highest = 0;
       for (const item of this.items.values()) {
         if (item.project === oldKey) {
-          mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
+          const number = item.key.split("-")[1];
+          mapping.set(item.key, `${newKey}-${number}`);
+          highest = Math.max(highest, Number(number));
         }
       }
+      const refused = `Project ${oldKey} was not renamed`;
       const unread = await this.assertNoFileLeftBehind(oldKey, "renamed");
-      const passedOver = this.assertReferencesWritable(`Project ${oldKey} was not renamed`, mapping, unread);
+      const passedOver = this.assertReferencesWritable(refused, mapping, unread);
+      await this.readCountersOrRefuse(`${refused}, and nothing was changed`);
 
       // Claim the new key's project file first, with an exclusive create, as
       // createProject does (TV-87). A file already there is one the index could
@@ -3132,12 +3145,15 @@ export class Vault {
         this.projects.delete(oldKey);
         this.projects.set(newKey, renamed);
 
-        // Carry the high-water mark across, so numbers are never reissued under
-        // the new key either. Last, and one atomic write, so it needs no undo.
-        const counters = await this.readCounters();
-        if (counters[oldKey] !== undefined) {
-          counters[newKey] = Math.max(counters[newKey] ?? 0, counters[oldKey]);
-          delete counters[oldKey];
+        // Record the numbers used so far under both keys, so neither issues one
+        // again. The items count too, for a mark that is missing or behind them.
+        // Read again, since a build that takes no lock may have written it. Last,
+        // and one atomic write, so it needs no undo.
+        const counters = await this.readCountersOrRefuse(`${refused}, and what it had changed was undone`);
+        const spent = Math.max(counters[oldKey] ?? 0, highest);
+        if (spent > 0) {
+          counters[oldKey] = spent;
+          counters[newKey] = Math.max(counters[newKey] ?? 0, spent);
           await this.writeCounters(counters);
         }
       });
@@ -4757,6 +4773,42 @@ export class Vault {
     } catch {
       return {};
     }
+  }
+
+  /**
+   * The counters, or a `VaultError` starting with `refused` if the file is there
+   * but does not hold them. For a caller that writes the whole file back, where
+   * taking an unread one for empty would lose the other projects' marks. A file
+   * another program holds for a moment is waited for.
+   */
+  private async readCountersOrRefuse(refused: string): Promise<Counters> {
+    const refuse = (why: string) =>
+      new VaultError(
+        `${refused}. .counters.json ${why}. It holds the highest item number each project has used, ` +
+          "so correct it first.",
+      );
+    let raw: string;
+    try {
+      raw = await retryTransient(() => fs.readFile(this.countersPath, "utf8"));
+    } catch (err) {
+      if (hasErrorCode(err, "ENOENT")) return {};
+      throw refuse(`could not be read (${err instanceof Error ? err.message : String(err)})`);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw refuse(`is not valid JSON (${err instanceof Error ? err.message : String(err)})`);
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw refuse("is not an object of project keys and numbers");
+    }
+    for (const [key, mark] of Object.entries(parsed)) {
+      if (!Number.isSafeInteger(mark) || (mark as number) < 0) {
+        throw refuse(`has ${JSON.stringify(mark)} for ${key}, which is not a whole number`);
+      }
+    }
+    return parsed as Counters;
   }
 
   private async writeCounters(counters: Counters): Promise<void> {

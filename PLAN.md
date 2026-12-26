@@ -6240,3 +6240,29 @@ that cannot be read either, the window has nothing open and says so.
 until the app closes. ✕ and Escape still discard it. The rule that a click on
 another card is refused while a comment is unsent stayed, since the user chose it,
 though the text would no longer be lost.
+
+## A renamed project's old keys stay used ✅ built
+
+TV-118. A rename moved the project's mark in `.counters.json` to the new key and
+deleted it under the old one. A project created under the old key then issued
+`SA-1` again, and every commit subject, link or note naming the old item came to
+name the new one. A trashed `SA-2` could not be restored once there was a new one.
+
+**The mark stays under both keys.** The file keeps its format, and a key with no
+project was already possible, since a deleted project leaves one. So older builds
+(v0.9.0 and v0.15.0 were tried) obey the mark and keep it when they write. A
+nested form for retired keys would have been kept by them but not obeyed. A rename
+by an older build still drops that project's mark.
+
+**The rename refuses when the counters cannot be read.** Every other caller takes
+an unread file for empty. A rename doing that would have written back a file with
+two keys in it and lost every other project's mark. It reads before changing
+anything, and again just before the write, and waits out a file held for a moment
+both times. Creates and moves still have that weakness (TV-146).
+
+**Not covered:** renaming onto a key whose later numbers another project used. A
+rename keeps item numbers, so it cannot avoid them, and refusing would also have
+blocked undoing a rename. A mark lost before this is not repaired either, as
+nothing in the vault says what it was. `SCHEMA.md` gives the repair by hand.
+
+**Tests.** `rename-keeps-spent-numbers.test.ts`.
