@@ -703,7 +703,7 @@ test("a load that times out waiting for the lock keeps its read and says so in a
 
   assert.deepEqual(errors, []);
   assert.equal(notices.length, 1);
-  assert.match(notices[0], /^\.write-lock: could not take the write lock \(another process kept it.*1 item\(s\)/);
+  assert.match(notices[0], /^\.write-lock: could not take the write lock \(the wait for it ran out\), so 1 item\(s\)/);
   assert.equal(a.getItem(key).summary, "Written during read 2", "the read stands as it was swapped in");
   await fs.access(lock); // the other process's lock is left alone
 });

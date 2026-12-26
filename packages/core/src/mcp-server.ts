@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { SCRATCH_MAX_CHARS, Vault, VaultError } from "./vault.js";
+import { SCRATCH_MAX_CHARS, Vault, VaultError, type LoadResult } from "./vault.js";
 import { listEveryItem } from "./every-item.js";
 import { LINK_TARGETS_MAX, linkFilter } from "./link-filter.js";
 import { buildPushPlan, loadJiraMap } from "./jira.js";
@@ -341,6 +341,32 @@ function strictArgs<S extends z.ZodRawShape>(shape: S) {
   return z.strictObject(shape, { error: unknownArgumentError });
 }
 
+/** The notices the last load() gave, so that one which stands is logged once. */
+let standingNotices: ReadonlySet<string> = new Set();
+
+/**
+ * Writes a load's notices to the server's log. No tool result carries them,
+ * and one of them, that load() could not take the write lock, happens only
+ * where writes overlap a load, which is this process and not `vault doctor`
+ * (TV-100).
+ *
+ * To stderr, because stdout is the MCP transport. Every tool call loads, so
+ * only a notice the load before did not give is written: a field this build
+ * does not know is one line and not one per call, and a notice that went away
+ * and came back is news again.
+ */
+function logNotices({ notices }: LoadResult): void {
+  for (const n of notices) {
+    if (!standingNotices.has(n)) process.stderr.write(`  notice: ${n}\n`);
+  }
+  standingNotices = new Set(notices);
+}
+
+/** What a tool calls instead of `vault.load()`, so that no notice is dropped. */
+async function loadVault(): Promise<void> {
+  logNotices(await vault.load());
+}
+
 /**
  * Reloads before running, since the desktop app may have changed files
  * underneath us.
@@ -352,7 +378,7 @@ function strictArgs<S extends z.ZodRawShape>(shape: S) {
  * claims to be about writes.
  */
 async function withFreshVault<T>(fn: () => Promise<T>): Promise<T> {
-  await vault.load();
+  await loadVault();
   return fn();
 }
 
@@ -425,7 +451,7 @@ Don't use when: you want today's or this week's priorities — vault_get_agenda 
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async (args) => {
-    await vault.load();
+    await loadVault();
     const { total, items, unmatchedLinkTargets } = vault.listItems(args);
     const page = { total, count: items.length, offset: args.offset, sort: args.sort };
     const has_more = total > args.offset + items.length;
@@ -460,7 +486,7 @@ Use when: you need the full context of a task before updating it or writing abou
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key }) => {
-    await vault.load();
+    await loadVault();
     const item = vault.getItem(key);
     return ok({
       item: detail(item),
@@ -543,7 +569,7 @@ Don't use when: you want everything open, including what is blocked or taken —
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async (args) => {
-    await vault.load();
+    await loadVault();
     const { total, items } = vault.listItems({ ...args, ready: true });
     return ok({
       total,
@@ -587,7 +613,7 @@ Don't use when: you already know your item — vault_get_item it.`,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async (args) => {
-    await vault.load();
+    await loadVault();
     const start = await sessionStart(vault, args);
     const withAssignee = (item: Item) => ({ ...summarize(item), assignee: item.assignee ?? null });
     const payload = {
@@ -757,7 +783,7 @@ Use when: "what's on for today", "what's due this week", "what's coming up next 
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ scope, reference }) => {
-    await vault.load();
+    await loadVault();
     const sections = vault.agenda(scope, reference ?? todayIso());
     return ok({
       reference: reference ?? todayIso(),
@@ -795,7 +821,7 @@ Use when: you need a project key before creating an item, or want a portfolio-le
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async () => {
-    await vault.load();
+    await loadVault();
     return ok({
       projects: vault.listProjects().map((p) => ({
         key: p.key,
@@ -1638,7 +1664,7 @@ Pass 'file' to vault_restore_item, vault_restore_project or vault_scratch_restor
   },
   guard(async ({ projects, scratch }) => {
     if (projects && scratch) throw new VaultError("Pass projects or scratch, not both");
-    await vault.load();
+    await loadVault();
     if (scratch) {
       const entries = await vault.listTrashedScratch();
       return ok({ entries }, `${entries.length} recoverable scratch note(s).`);
@@ -1879,7 +1905,7 @@ Don't use when: you want the items themselves — use vault_list_items.`,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ project, includeDone, mapPath }) => {
-    await vault.load();
+    await loadVault();
     const map = await loadJiraMap(mapPath ?? path.join(vault.root, "jira-map.yaml"));
     const items = listEveryItem(vault, { project, open: includeDone ? undefined : true });
     const plan = buildPushPlan(items, map, vault);
@@ -1920,7 +1946,7 @@ server.registerResource(
   },
   async (uri: URL) => {
     const key = decodeURIComponent(uri.pathname.replace(/^\/+/, "")) || uri.href.split("/").pop()!;
-    await vault.load();
+    await loadVault();
     const item = vault.getItem(key);
     const { promises: fsp } = await import("node:fs");
     const text = await fsp.readFile(vault.itemPath(item.key), "utf8");
@@ -1929,13 +1955,18 @@ server.registerResource(
 );
 
 async function main(): Promise<void> {
+  // A client may close our stderr and go on using the tools. Unhandled, the
+  // error from the next notice written there would end the process.
+  process.stderr.on("error", () => {});
   vault = await Vault.open(VAULT_DIR, { git: process.env.VAULT_GIT === "1" });
-  const { items, projects, errors } = await vault.load();
+  const loaded = await vault.load();
+  const { items, projects, errors } = loaded;
   // stderr only — stdout is the MCP transport and must carry nothing else.
   process.stderr.write(
     `todo-vault MCP server ready: ${projects} project(s), ${items} item(s) at ${vault.root}\n`,
   );
   for (const e of errors) process.stderr.write(`  invalid file: ${e}\n`);
+  logNotices(loaded);
 
   await server.connect(new StdioServerTransport());
 }
