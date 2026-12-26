@@ -1570,10 +1570,13 @@ This is NOT a delete. The project file, its items, and its history all stay exac
 
 Refuses while the project still holds items that are not done or disregarded, and the error names them. That refusal is the point: hiding pulls every one of the project's items out of the app's views, so live work would go quiet rather than get finished. Report the named items rather than looking for a way round.
 
+Also refuses while the project has an item file that cannot be read, unless the file still says the item is closed. The error names the files, at most ten; fix those first.
+
 Args:
   - key (string, required)
 
-Returns: { project }
+Returns: { project, passedOver? }
+  - passedOver: item files that cannot be read and do not show which project they are in, so any may be open work in this one. Tell the user.
 
 Use when: the user wants a finished or dormant project out of the way.
 Don't use when: they want it gone — that is vault_delete_project, which is recoverable from .trash.`,
@@ -1581,11 +1584,15 @@ Don't use when: they want it gone — that is vault_delete_project, which is rec
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   guard(async ({ key }) => {
-    const project = await withFreshVault(() => vault.hideProject(key));
+    let passedOver: string[] | undefined;
+    const project = await withFreshVault(() =>
+      vault.hideProject(key, { onPassedOver: (files) => (passedOver = files) }),
+    );
     return ok(
-      { project },
+      { project, ...(passedOver ? { passedOver } : {}) },
       `Hid project ${project.key}. Nothing was deleted — it is still in vault_list_projects, ` +
-        `and vault_unhide_project puts it back in the sidebar.`,
+        `and vault_unhide_project puts it back in the sidebar.` +
+        (passedOver ? " Some item files could not be read and may be open work in it: see passedOver." : ""),
     );
   }),
 );
@@ -1621,6 +1628,8 @@ server.registerTool(
 
 Refuses when the item has children, rather than orphaning them — the error lists them. Pass cascade to trash the whole subtree together.
 
+Also refuses, with cascade or without, while an item file that cannot be read could be a child of an item being trashed. The error names the files, at most ten; fix those first.
+
 Items elsewhere that link to this one are reported in danglingBacklinks. Their links are left alone rather than silently edited; mention them when reporting the result.
 
 The key is never reissued, even though items/ no longer contains it.
@@ -1629,19 +1638,24 @@ Args:
   - key (string, required)
   - cascade (boolean, default false): also trash everything beneath it
 
-Returns: { trashed: [{ key, trashedTo, attachmentsTrashedTo?, danglingBacklinks }] }
+Returns: { trashed: [{ key, trashedTo, attachmentsTrashedTo?, danglingBacklinks }], passedOver? }
+  - passedOver: other item files that cannot be read and may be a child of what was trashed. Tell the user.
 
 Use when: the user asks to delete, remove, or drop an item.`,
     inputSchema: strictArgs({ key: itemKey, cascade: z.boolean().default(false) }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   guard(async ({ key, cascade }) => {
-    const trashed = await withFreshVault(() => vault.deleteItem(key, { cascade }));
+    let passedOver: string[] | undefined;
+    const trashed = await withFreshVault(() =>
+      vault.deleteItem(key, { cascade, onPassedOver: (files) => (passedOver = files) }),
+    );
     const dangling = trashed.flatMap((t) => t.danglingBacklinks);
     return ok(
-      { trashed },
+      { trashed, ...(passedOver ? { passedOver } : {}) },
       `Trashed ${trashed.map((t) => t.key).join(", ")}. Recoverable with vault_restore_item.` +
-        (dangling.length ? ` Still linking to it: ${[...new Set(dangling)].join(", ")}.` : ""),
+        (dangling.length ? ` Still linking to it: ${[...new Set(dangling)].join(", ")}.` : "") +
+        (passedOver ? " Some item files could not be read and may be a child of it: see passedOver." : ""),
     );
   }),
 );

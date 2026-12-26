@@ -4282,6 +4282,15 @@ child from another project too, since the parent rules allow that. Refusing for
 those would let one broken file stop moves everywhere, so they stop a move only
 if a `parent:` line in them names an item being moved.
 
+**Trashing an item refuses by the move's rule, though a trashed parent can be
+restored (TV-122).** Only reporting the file was the alternative. But the desktop
+app and an embedder get a delete's result as a list of trashed items, with no
+place for a report, so there it would have stayed silent. The check runs before
+the question of `cascade`, or the app would offer a cascade and then drop its
+refusal. Hiding a project counts an unreadable item as open unless its
+frontmatter still says that it is closed, because a finished project should not
+be stuck in the sidebar over a bad `estimate`.
+
 **References in an unreadable file are reported, not fixed.** The file cannot be
 rewritten safely, and refusing would hold up a re-key for a file in some other
 project. What the re-key passed over is named in its result if it mentions an

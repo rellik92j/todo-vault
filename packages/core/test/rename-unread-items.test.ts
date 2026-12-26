@@ -3,6 +3,7 @@
 // project that no longer existed, without a word.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -181,16 +182,105 @@ test("renameProject still renames a readable item file with a lower-case name", 
 
   await vault.renameProject("ACME", "NEW");
   assert.equal(vault.getItem("NEW-2").summary, "Two");
-  const files = await fs.readdir(items);
-  assert.ok(files.includes("NEW-2.md"));
-  // Where case counts in filenames, the old file is not the one the rename
-  // removes, so it stays, as it did before TV-101 (TV-119). CI
-  // runs on Windows only, so nothing there checks that half.
-  const caseCounts = await fs.access(path.join(vault.root, "ITEMS")).then(
-    () => false,
-    () => true,
-  );
-  assert.equal(files.includes("acme-2.md"), caseCounts);
+  assert.deepEqual((await fs.readdir(items)).sort(), ["NEW-1.md", "NEW-2.md", "OPS-1.md"]);
+});
+
+// ------------------------------------------- where case counts in filenames
+
+/** `twoProjects`, with case counting in `items/`. Windows can do that for one folder. Skips the test where it cannot. */
+async function caseCounts(t: TestContext): Promise<{ vault: Vault; items: string } | undefined> {
+  const vault = await twoProjects();
+  const items = path.join(vault.root, "items");
+  if (process.platform === "win32") {
+    // The folder has to be empty when it is turned on.
+    const aside = path.join(vault.root, "aside");
+    await fs.rename(items, aside);
+    await fs.mkdir(items);
+    try {
+      execFileSync("fsutil", ["file", "setCaseSensitiveInfo", items, "enable"], { stdio: "ignore" });
+    } catch {
+      // Checked below.
+    }
+    for (const name of await fs.readdir(aside)) await fs.rename(path.join(aside, name), path.join(items, name));
+  }
+  if (await fs.access(path.join(items, "acme-1.md")).then(() => true, () => false)) {
+    t.skip("case does not count in filenames here");
+    return undefined;
+  }
+  return { vault, items };
+}
+
+test("where case counts, a rename removes the lower-case file it read the item from", async (t) => {
+  const { vault, items } = (await caseCounts(t)) ?? {};
+  if (!vault || !items) return;
+  await fs.rename(path.join(items, "ACME-2.md"), path.join(items, "acme-2.md"));
+  await fs.rename(path.join(items, "OPS-1.md"), path.join(items, "ops-1.md"));
+
+  await vault.renameProject("ACME", "NEW");
+  // One file each: a second would come back as an item in ACME, or put the old reference back.
+  assert.deepEqual((await fs.readdir(items)).sort(), ["NEW-1.md", "NEW-2.md", "OPS-1.md"]);
+  assert.deepEqual((await vault.load()).errors, []);
+  assert.equal(vault.getItem("NEW-2").summary, "Two");
+  assert.deepEqual(vault.getItem("OPS-1").dependsOn, ["NEW-1"]);
+});
+
+test("where case counts, an edit to the lower-case file stops the rename and is kept", async (t) => {
+  const { vault, items } = (await caseCounts(t)) ?? {};
+  if (!vault || !items) return;
+  const lower = path.join(items, "acme-2.md");
+  await fs.rename(path.join(items, "ACME-2.md"), lower);
+  await fs.rename(path.join(items, "OPS-1.md"), path.join(items, "ops-1.md"));
+  const before = await filesOf(vault);
+
+  const real = fs.rm.bind(fs) as (...args: unknown[]) => Promise<void>;
+  const edited = before["items/acme-2.md"].replace("summary: Two", "summary: By hand");
+  const mocked = mock.method(fs, "rm", async (...args: unknown[]) => {
+    await real(...args);
+    if (String(args[0]) === path.join(items, "ACME-1.md")) await fs.writeFile(lower, edited);
+  });
+  t.after(() => mocked.mock.restore());
+  await assert.rejects(vault.renameProject("ACME", "NEW"), /^VaultError: items\/acme-2\.md was changed by something else/);
+  mocked.mock.restore();
+  assert.deepEqual(await filesOf(vault), { ...before, "items/acme-2.md": edited });
+});
+
+test("where case counts, undoing keeps the new file of an item whose lower-case file cannot be put back", async (t) => {
+  const { vault, items } = (await caseCounts(t)) ?? {};
+  if (!vault || !items) return;
+  const lower = path.join(items, "ops-1.md");
+  await fs.rename(path.join(items, "OPS-1.md"), lower);
+
+  // The last step, removing the old project file, fails, and so does putting ops-1.md back.
+  const refuse = () => {
+    throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+  };
+  const rm = fs.rm.bind(fs) as (...args: unknown[]) => Promise<void>;
+  const rename = fs.rename.bind(fs) as (...args: unknown[]) => Promise<void>;
+  const mocks = [
+    mock.method(fs, "rm", async (...args: unknown[]) =>
+      String(args[0]) === path.join(vault.root, "projects", "ACME.md") ? refuse() : rm(...args),
+    ),
+    mock.method(fs, "rename", async (...args: unknown[]) => (String(args[1]) === lower ? refuse() : rename(...args))),
+  ];
+  t.after(() => mocks.forEach((m) => m.mock.restore()));
+  await assert.rejects(vault.renameProject("ACME", "NEW"), /items\/OPS-1\.md was kept, as the only copy of OPS-1/);
+  assert.deepEqual((await fs.readdir(items)).filter((name) => name.endsWith(".md")).sort(), [
+    "ACME-1.md",
+    "ACME-2.md",
+    "OPS-1.md",
+  ]);
+});
+
+test("where case counts, a move or rename names the second file of an item it has to update", async (t) => {
+  const { vault, items } = (await caseCounts(t)) ?? {};
+  if (!vault || !items) return;
+  const text = await fs.readFile(path.join(items, "OPS-1.md"), "utf8");
+  await fs.writeFile(path.join(items, "ops-1.md"), text.replace("summary: Outside", "summary: Other"));
+  const before = await filesOf(vault);
+  const expected = /^items\/ops-1\.md: it declares key: OPS-1, so rename it to OPS-1\.md, or delete it/m;
+  await assert.rejects(vault.renameProject("ACME", "NEW"), expected);
+  await assert.rejects(vault.moveItemsToProject("ACME-1", "OPS"), expected);
+  assert.deepEqual(await filesOf(vault), before);
 });
 
 test("a refused rename gives each file one line, and names at most ten", async () => {

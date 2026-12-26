@@ -184,8 +184,8 @@ interface IndexRead {
 /**
  * Which files the items in the index came from, as of the read that filled it.
  * Only right after a read of the whole folder under the write lock
- * (freshWrite "all") does it say what is on disk, so only re-keying and
- * deleting a project use it.
+ * (freshWrite "all") does it say what is on disk, so only writes that
+ * re-read everything (re-keying, deleting, hiding) use it.
  */
 interface ItemFiles {
   /** Every filename that declared each key, in folder order. The last is the one in the index. */
@@ -2684,11 +2684,23 @@ export class Vault {
    * the vault was never `git init`ed. Refuses to orphan children unless
    * `cascade` is set — a dangling parent is invisible in every view and only
    * surfaces when `doctor` runs.
+   *
+   * Refused too, with `cascade` or without, while a file that cannot be read
+   * could be a child of an item that would go (TV-122). `onPassedOver` is
+   * called after the delete with the files in other projects, or showing none,
+   * that do not say whose child they are, each with the reason. At most ten,
+   * then "and N more", and only when there are any.
    */
-  async deleteItem(key: string, opts: { cascade?: boolean } = {}): Promise<DeleteResult[]> {
+  async deleteItem(
+    key: string,
+    opts: { cascade?: boolean; onPassedOver?: (files: string[]) => void } = {},
+  ): Promise<DeleteResult[]> {
     return this.freshWrite("all", async () => {
-      const item = this.getItem(key);
+      this.getItem(key);
+      const item = this.itemToWrite(key);
       const below = this.descendants(key);
+      // Before the question of cascade, so that nobody agrees to a cascade that is then refused.
+      const passedOver = await this.assertNoChildOrphaned([item, ...below]);
 
       if (below.length && !opts.cascade) {
         throw new VaultError(
@@ -2711,6 +2723,7 @@ export class Vault {
       await this.commit(
         doomed.length > 1 ? `Trash ${key} and ${doomed.length - 1} descendant(s)` : `Trash ${key}`,
       );
+      if (passedOver.length) opts.onPassedOver?.(nameFiles(passedOver.map((u) => u.line)));
       return results;
     });
   }
@@ -3170,8 +3183,15 @@ export class Vault {
    * of every view in the app, and open work that disappears silently is how a
    * commitment gets forgotten. Closed items — done or disregarded, both of them —
    * are precisely what you want out of sight, so they are no obstacle.
+   *
+   * An item file that cannot be read counts as open work, unless its
+   * frontmatter still says that it is closed (TV-122). `onPassedOver` is called
+   * after the hide with the ones that show no project, as in `deleteItem`.
    */
-  async hideProject(key: string): Promise<Project> {
+  async hideProject(
+    key: string,
+    opts: { onPassedOver?: (files: string[]) => void } = {},
+  ): Promise<Project> {
     return this.freshWrite("all", async () => {
       const project = this.getProject(key);
       if (project.status === "archived") return project;
@@ -3192,10 +3212,28 @@ export class Vault {
         );
       }
 
-      return this.persistProject(
+      const unread = (await this.unreadItems()).filter(
+        ({ data }) => !DONE_STATUSES.includes(data?.status as Status),
+      );
+      const inProject = unread.filter((u) => belongsTo(key, u));
+      if (inProject.length) {
+        throw new VaultError(
+          [
+            `Project ${key} was not hidden, and nothing was changed. ${inProject.length} file(s) belonging to it ` +
+              "cannot be read, and could be open work. " +
+              "Fix each one, or move it out of items/, first, unless it says to try again:",
+            ...nameFiles(inProject.map((u) => u.line).sort()),
+          ].join("\n"),
+        );
+      }
+
+      const hidden = await this.persistProject(
         { ...project, status: "archived", updated: nowIso() },
         `Hide project ${key}`,
       );
+      const passedOver = unread.filter((u) => isUnplaced(u, this.projects)).map((u) => u.line);
+      if (passedOver.length) opts.onPassedOver?.(nameFiles(passedOver));
+      return hidden;
     });
   }
 
@@ -3486,17 +3524,9 @@ export class Vault {
    * The same check for moving `subtree`, whose first item is the one asked for
    * (TV-119). Throws if a file could be a child of an item that moves, or is a
    * second file for one, and returns the other unreadable files.
-   *
-   * A file that fails only the schema shows its parent, and stops the move only
-   * if that is one of the items. For one that shows no frontmatter the parent
-   * is unknown. It stops the move when its name or what can be read of it puts
-   * it in a project the items come from. A child may be in another project, but
-   * refusing for every broken file in the vault would stop moves that have
-   * nothing to do with it, so those are returned to be named.
    */
   private async assertNoChildLeftBehind(subtree: readonly Item[]): Promise<UnreadItem[]> {
     const moving = new Set(subtree.map((i) => i.key));
-    const projects = new Set(subtree.map((i) => i.project));
     const left: string[] = [];
     for (const key of moving) {
       for (const name of this.straysOf(key)) left.push(`items/${name}: it declares key: ${key}`);
@@ -3504,15 +3534,9 @@ export class Vault {
 
     const others: UnreadItem[] = [];
     for (const unread of await this.unreadItems()) {
-      const { name, says, data } = unread;
-      const tied =
-        moving.has(fileKey(name)) || [...says.key, ...says.parent].some((key) => moving.has(key));
-      const couldBeChild =
-        // Nothing goes under a subtask.
-        subtree[0].type !== "subtask" &&
-        [...projects].some((p) => belongsTo(p, unread)) &&
-        (!data || unread.parentUnclear);
-      if (tied || couldBeChild) left.push(unread.line);
+      const { name, says } = unread;
+      const isCopy = [fileKey(name), ...says.key].some((key) => moving.has(key));
+      if (isCopy || couldBeChild(subtree, unread)) left.push(unread.line);
       else others.push(unread);
     }
     if (!left.length) return others;
@@ -3527,12 +3551,38 @@ export class Vault {
   }
 
   /**
+   * The same check for trashing `subtree` (TV-122), but only for children: a
+   * copy of an item is not trashed with it, readable or not. Returned are the
+   * files that do not stop it and cannot show that they are not a child.
+   *
+   * The message must not say "beneath it", which the desktop app takes as the
+   * refusal that `cascade` answers.
+   */
+  private async assertNoChildOrphaned(subtree: readonly Item[]): Promise<UnreadItem[]> {
+    const unread = await this.unreadItems();
+    const left = unread.filter((u) => couldBeChild(subtree, u));
+    if (left.length) {
+      throw new VaultError(
+        [
+          `${subtree[0].key} was not trashed, and nothing was changed. ${left.length} file(s) that cannot be read ` +
+            "could be a child of an item being trashed, and would be left without its parent. " +
+            "Fix each one, or move it out of items/, first, unless it says to try again:",
+          ...nameFiles(left.map((u) => u.line).sort()),
+        ].join("\n"),
+      );
+    }
+    if (subtree[0].type === "subtask") return [];
+    return unread.filter((u) => !u.whole || u.parentUnclear || (!u.data && isUnplaced(u, this.projects)));
+  }
+
+  /**
    * Throw if updating the references to `keys` would write over a file that is
    * not the one the index read, or would miss a reference in a healthy file
    * (TV-119). Otherwise returns those of `unread` that may name one of them.
    *
    * An item loaded from `Copy of OPS-1.md` is written to OPS-1.md, so a file
-   * there that could not be read would lose its text to the copy's.
+   * there that could not be read would lose its text to the copy's. The same
+   * goes for `ops-1.md` beside OPS-1.md, where case counts in filenames.
    */
   private assertReferencesWritable(
     refused: string,
@@ -3546,8 +3596,10 @@ export class Vault {
         (item.parent !== undefined && keys.has(item.parent)) ||
         item.dependsOn.some((dep) => keys.has(dep)) ||
         item.links.some((l) => l.type === "item" && keys.has(l.target));
-      const source = this.itemFiles.declaring.get(item.key)?.at(-1);
-      if (!refers || source === undefined || fileKey(source) === item.key) continue;
+      const names = this.itemFiles.declaring.get(item.key) ?? [];
+      const source = names.at(-1);
+      if (!refers || source === undefined || source === `${item.key}.md`) continue;
+      if (fileKey(source) === item.key && names.filter((name) => fileKey(name) === item.key).length === 1) continue;
       left.push(`items/${source}: it declares key: ${item.key}, so rename it to ${item.key}.md, or delete it if items/${item.key}.md is the one to keep`);
       left.push(...unread.filter((u) => fileKey(u.name) === item.key).map((u) => u.line));
     }
@@ -3569,6 +3621,21 @@ export class Vault {
   private straysOf(key: string): string[] {
     const names = this.itemFiles.declaring.get(key) ?? [];
     return names.filter((name) => (names.length > 1 ? name !== `${key}.md` : fileKey(name) !== key));
+  }
+
+  /**
+   * The items whose only file is named for them in another case, as `acme-2.md`
+   * is for ACME-2, by key, where case counts in filenames (TV-122). Elsewhere
+   * that name and ACME-2.md are one file, and there are none.
+   */
+  private async otherCaseHomes(): Promise<Map<string, string>> {
+    const homes = new Map<string, string>();
+    for (const [key, names] of this.itemFiles.declaring) {
+      const [name] = names;
+      if (names.length > 1 || name === `${key}.md` || fileKey(name) !== key) continue;
+      if (!(await pathExists(this.itemPath(key)))) homes.set(key, path.join(this.itemsDir, name));
+    }
+    return homes;
   }
 
   /** The files the read under the lock could not read, with what can be told about each now. */
@@ -3952,8 +4019,7 @@ export class Vault {
     // What each file held under the lock. A file that holds something else when
     // its turn comes was edited since, and going on would lose that edit.
     const started = new Map(this.items);
-    const check = (filePath: string) => (before: Buffer) => {
-      const key = path.basename(filePath, ".md");
+    const check = (filePath: string, key: string) => (before: Buffer) => {
       let now: Item | undefined;
       try {
         now = parseItemFile(before.toString("utf8")).value;
@@ -3962,7 +4028,7 @@ export class Vault {
       }
       if (!isDeepStrictEqual(now, started.get(key))) {
         throw new VaultError(
-          `items/${key}.md was changed by something else while ${[...mapping.keys()][0]} was being re-keyed, ` +
+          `items/${path.basename(filePath)} was changed by something else while ${[...mapping.keys()][0]} was being re-keyed, ` +
             "so this was undone and that change was kept. Try again.",
         );
       }
@@ -3970,7 +4036,9 @@ export class Vault {
 
     const rewritten: Item[] = [];
     const arriving = new Set<string>();
-    const vacated: string[] = [];
+    /** The files to remove, with the key of the item each one held. */
+    const vacated: Array<{ filePath: string; key: string }> = [];
+    const otherCase = await this.otherCaseHomes();
     /** Where each re-keyed item came from, by its new key. */
     const homeOf = new Map<string, { oldKey: string; oldPath: string }>();
     const attachMoves: Array<{ from: string; to: string; oldPath: string }> = [];
@@ -4011,14 +4079,18 @@ export class Vault {
 
       if (keyChanged) {
         arriving.add(newKey);
-        const oldPath = this.itemPath(item.key);
+        const oldPath = otherCase.get(item.key) ?? this.itemPath(item.key);
         homeOf.set(newKey, { oldKey: item.key, oldPath });
-        vacated.push(oldPath);
+        vacated.push({ filePath: oldPath, key: item.key });
         attachMoves.push({
           from: this.attachmentDir(item.key),
           to: this.attachmentDir(newKey),
           oldPath,
         });
+      } else {
+        // Written to the file named for its key, so the old one would be a second copy.
+        const oldPath = otherCase.get(item.key);
+        if (oldPath) vacated.push({ filePath: oldPath, key: item.key });
       }
 
       rewritten.push({
@@ -4041,7 +4113,7 @@ export class Vault {
     // undo: the only changes so far are files this call just created. A key that
     // some other item in this mapping is vacating (a chain like A→B, B→C) is
     // already ours, and keeps the replacing write.
-    const vacatedPaths = new Set(vacated);
+    const vacatedPaths = new Set(vacated.map((v) => v.filePath));
     const claims = rewritten.filter(
       (i) => arriving.has(i.key) && !vacatedPaths.has(this.itemPath(i.key)),
     );
@@ -4071,11 +4143,13 @@ export class Vault {
 
     for (const item of rewritten) {
       if (claimed.has(item.key)) continue;
-      await undo.change(
-        this.itemPath(item.key),
-        async () => itemText(await this.writeAndIndex(item)),
-        { stuck: "so it still names the new keys", check: check(this.itemPath(item.key)) },
-      );
+      const filePath = this.itemPath(item.key);
+      const oldPath = otherCase.get(item.key);
+      await undo.change(filePath, async () => itemText(await this.writeAndIndex(item)), {
+        stuck: "so it still names the new keys",
+        check: check(filePath, item.key),
+        ...(oldPath && { keepIfLeft: [oldPath], kept: `as the only copy of ${item.key}, and still names the new keys` }),
+      });
     }
 
     // Then the attachment folders. After the writes, because a folder is the
@@ -4097,9 +4171,9 @@ export class Vault {
     // Drop the files left behind, but never one that is now someone's new home.
     // Last, so that until every new file is in place the old ones still are.
     const live = new Set(rewritten.map((i) => this.itemPath(i.key)));
-    for (const filePath of vacated) {
+    for (const { filePath, key } of vacated) {
       if (live.has(filePath)) continue;
-      await undo.change(filePath, () => this.removeFile(filePath), { check: check(filePath) });
+      await undo.change(filePath, () => this.removeFile(filePath), { check: check(filePath, key) });
     }
     for (const from of mapping.keys()) {
       if (!rewritten.some((i) => i.key === from)) this.items.delete(from);
@@ -5343,6 +5417,24 @@ function belongsTo(projectKey: string, { name, says }: UnreadItem): boolean {
 function isUnplaced({ name, says }: UnreadItem, projects: ReadonlyMap<string, Project>): boolean {
   const keys = [fileKey(name), ...says.key].filter((key) => ITEM_KEY_RE.test(key));
   return ![...keys.map((key) => key.split("-")[0]), ...says.project].some((p) => projects.has(p));
+}
+
+/**
+ * Whether an unreadable file could be a child of one of the items of `subtree`,
+ * whose first item is the one the operation was asked for.
+ *
+ * A file that fails only the schema shows its parent, so it could be only if
+ * that is one of the items. For one that shows no frontmatter the parent is
+ * unknown. It could be when its name or what can be read of it puts it in a
+ * project the items come from. A child may be in another project, but counting
+ * every broken file in the vault would stop operations that have nothing to do
+ * with it, so the caller names those instead.
+ */
+function couldBeChild(subtree: readonly Item[], unread: UnreadItem): boolean {
+  if (subtree.some((i) => unread.says.parent.includes(i.key))) return true;
+  // Nothing goes under a subtask.
+  if (subtree[0].type === "subtask") return false;
+  return (!unread.data || unread.parentUnclear) && subtree.some((i) => belongsTo(i.project, unread));
 }
 
 /** Frontmatter that does not say whether the item has a parent, or which. */

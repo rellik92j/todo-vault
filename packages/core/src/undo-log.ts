@@ -86,7 +86,7 @@ export class UndoLog {
     if (before) check?.(before);
     const text = (await change()) ?? undefined;
     if (before === undefined) {
-      if (text !== undefined) this.created(filePath, text);
+      if (text !== undefined) this.created(filePath, text, leftover);
       return;
     }
     const bytes = before;
