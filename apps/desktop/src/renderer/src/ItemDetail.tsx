@@ -17,6 +17,7 @@ import { labelChanged, type LinkRow } from "todo-vault/link-rows";
 import { parseUriList } from "./drops";
 import { HistoryList } from "./History";
 import { emptyHistoryNote } from "./history-format";
+import { readForItem, type ItemRead } from "./late-commit";
 import { Markdown } from "./Markdown";
 import { openThrough } from "./open-through";
 import { RichEditor } from "./RichEditor";
@@ -60,6 +61,8 @@ export function ItemDetail({
   onPushToJira,
   mutate,
   attachPaths,
+  head,
+  followCommits,
   refusedClicks = 0,
   onOutstandingChange,
 }: {
@@ -91,6 +94,10 @@ export function ItemDetail({
     paths: string[],
     copy: boolean,
   ) => Promise<{ error: string | null; linkedInstead: string[]; skippedNoPath: number }>;
+  /** The newest commit the window knows of, for the history section. */
+  head: string | undefined;
+  /** Says that a history is on screen, until what it returns is called. See useVault. */
+  followCommits: () => () => void;
   /**
    * Bumped by App each time a click beside the panel was refused because a
    * comment is unsent. Each bump shows the notice by the comment box and
@@ -220,13 +227,25 @@ export function ItemDetail({
     };
   }, [item.key, item.updated]);
 
+  useEffect(() => (showHistory ? followCommits() : undefined), [showHistory, followCommits]);
+
+  /**
+   * The reads for the history on screen, numbered. Null while the section is
+   * closed. A new one for each item, so an answer for another item is told by it.
+   */
+  const historyReads = useRef<{ asked: number; shown: number; last: ItemRead | null } | null>(null);
+
   // Another item's log, or one just opened, starts from "Reading the git log…".
   // By `id` as well as key: after a switch of vault, the same key can be
-  // another item, and the panel stays open on it.
+  // another item.
   useEffect(() => {
     setHistory(null);
     setHistoryError(null);
-  }, [item.id, item.key, showHistory]);
+    historyReads.current = showHistory ? { asked: 0, shown: 0, last: null } : null;
+    return () => {
+      historyReads.current = null;
+    };
+  }, [calls, item.id, item.key, showHistory]);
 
   /*
     `item.updated` and `item.rank`, never `item`.
@@ -234,11 +253,16 @@ export function ItemDetail({
     This component re-renders on every keystroke — it holds the comment box and
     the inline editors — and `git log` is the most expensive call in the app.
     `updated` is the ISO stamp the core rewrites when someone changes this item,
-    and typing in the comment box does not touch it. Same trick as the global
-    view's dependency on lastCommit.hash, for the same reason.
+    and typing in the comment box does not touch it.
 
     `rank` is there because one commit leaves `updated` alone: moving another
     item can give this one a rank, and nobody changed this one (TV-116).
+
+    `head` is there because the commit of another process's change can land after
+    the read for it (TV-126). It changes with every commit in the vault, so
+    `readForItem` lets one of them through for each change to this item. Hence
+    the numbers too: a commit that brings no read must not drop the answer to one
+    still under way, as a cleanup here would.
 
     The list on screen stays while the same item is read again. Blanking it
     makes the panel shorter for a moment, which scrolls the comment box out
@@ -246,10 +270,16 @@ export function ItemDetail({
     It stays when that read fails too, with the reason above it.
   */
   useEffect(() => {
-    if (!showHistory) return;
-    let live = true;
+    const reads = historyReads.current;
+    if (!reads) return;
+    const { read, next } = readForItem(reads.last, { updated: item.updated, rank: item.rank, head });
+    reads.last = next;
+    if (!read) return;
+    const mine = ++reads.asked;
     void calls.getHistory({ key: item.key, limit: 10 }).then((result) => {
-      if (!live) return;
+      // Left, closed, or a later read has answered first.
+      if (historyReads.current !== reads || mine < reads.shown) return;
+      reads.shown = mine;
       if (!result.ok) {
         setHistoryError(result.message);
         return;
@@ -257,10 +287,7 @@ export function ItemDetail({
       setHistoryError(null);
       setHistory(result.value);
     });
-    return () => {
-      live = false;
-    };
-  }, [item.id, item.key, item.updated, item.rank, showHistory]);
+  }, [calls, item.id, item.key, item.updated, item.rank, head, showHistory]);
 
   // Keyed on the item alone, not on `updated`: another item's description is a
   // different document, so the field closes, but a write landing while you type

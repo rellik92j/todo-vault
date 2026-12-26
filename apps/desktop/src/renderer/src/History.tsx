@@ -219,12 +219,15 @@ export function History({
   project,
   liveKeys,
   onSelect,
+  followCommits,
 }: {
   git: GitStatus;
   /** The toolbar's project filter, or null for the whole vault. */
   project: string | null;
   liveKeys: Set<string>;
   onSelect: (key: string) => void;
+  /** Says that a history is on screen, until what it returns is called. See useVault. */
+  followCommits: () => () => void;
 }): React.JSX.Element {
   const calls = useVaultCalls();
   /*
@@ -254,8 +257,12 @@ export function History({
     and only if a commit landed. So this refreshes through the existing
     onChanged subscription for free, with no second channel, and never
     otherwise.
+
+    A commit can land after that push, when another process made it. Following
+    commits is what gets a snapshot with it on screen (TV-126).
   */
   const head = git.lastCommit?.hash;
+  useEffect(() => followCommits(), [followCommits]);
 
   // A new commit shifts every offset below it, so accumulated pages are void.
   useEffect(() => {

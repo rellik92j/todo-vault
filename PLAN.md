@@ -6201,9 +6201,8 @@ by, and a rank given in passing is not work on the item. The cost is that the sa
 `updated` no longer means the same file, which `EMBED.md` says. The desktop's item
 panel read history again only when `updated` changed, so it missed a rank line until
 it was reopened. It now goes by `rank` as well (TV-124). A change made by another
-process can still be missed: if its commit lands after the app has read the log, the
-line is not shown until the item changes again or is reopened (TV-126). The Jira
-push goes by a hash of the fields it sends, and `rank` is not one, so neither half
+process whose commit lands after the app has read the log is looked for afterwards
+(TV-126, in its own section below). The Jira push goes by a hash of the fields it sends, and `rank` is not one, so neither half
 of this reaches it.
 
 **When a gap closes,** the few ranked items after the drop are spread out, not the
@@ -6521,3 +6520,45 @@ else's.
 **Tests.** `git-status.test.ts` lets git log its own starts (`GIT_TRACE2_EVENT`) and
 compares every answer with the four old commands. `git-processes.test.ts` in host
 counts a whole edit.
+
+## A late commit reaches the history on screen ✅ built
+
+TV-126. Another process writes its files first and commits them afterwards. The app
+reloads on the files, and nothing watches `.git`, so when the log was read before the
+commit was in it, nothing asked again. The History view missed it because the
+snapshot's `lastCommit` stayed old. The item panel missed it even when a later
+snapshot had the commit, since it read only when the item itself changed. On a quiet
+machine about 1 change in 30 was behind, and with other git work running 18 in 30.
+
+**Two looks after each change, and only with a history on screen.** `useVault` asks
+for the newest entry in the log 1 s and 4 s after the last change from disk, or after a
+history is opened, and fetches a snapshot only if that entry is a commit it does not
+have. A look is one git process. Core gives up on a held `index.lock` 3 s after it wrote,
+so there is little left to find after 4 s, and an unchanged vault costs nothing. The
+second look runs even when the first found a commit: creating an item, adding a note
+and copying an attachment do not take the write lock, so two of those can both be late.
+
+**Nothing cheap says that a commit is still to come.** A hand edit and a write with
+git off look the same on disk as one about to be committed. Nor does a new
+`lastCommit` say that all is in: of a comment and a status in quick succession, the
+first can be committed and the second not. So the looks do not try to tell.
+
+**An item's history is read once more after each change to it,** at the next new
+commit, whoever made it. Reading at every commit would be simpler, but it is the
+dearest read in the app, 0.5 to 1.8 s in a vault of 800 items. Once is enough, because
+changes to one item take turns under the write lock, commit included. The rules are in
+`late-commit.ts`, without React, so that they can be tested without a window.
+
+**In the window, not in the host.** One late `gitStatus()` after each reload in
+`VaultService` would have made `lastCommit` right for every embedder. It would also have
+cost a process or two for each change with nobody looking at a history, and only the
+desktop's History view goes by `lastCommit`. It can be added if another embedder comes
+to need it.
+
+**Still missed:** a commit more than about 4 s after the last change, until the next
+change on disk. And when some other commit lands between a change and its own, the
+panel's one more read can go to that one. That takes a writer that does not use the
+lock.
+
+**Tests.** `late-commit.test.ts` for the rules. `e2e/history-late-commit.e2e.mts` holds
+the commit back with `.git/index.lock`, and counts the reads where there should be none.
