@@ -519,7 +519,12 @@ Returns: { key, offset, count, changes: [{ commit, at, subject, kind, from?, to?
   - A page can hold fewer than limit, because it stops once it is large. Go on with offset: next_offset while has_more is true. A commit made between two calls moves the rest down by one, so a change can come twice; commit tells you.
   - A vault without a history gives { key, noHistory, message } and no changes list. An empty changes list has a message with the reason.
 
-Reading it: an 'added' change does not repeat the description the item was created with. A line that is in no diff here and not in the item now was never in a committed version, unless an entry is unparsed. Not in the history: a write that was never committed, and a change made only in a merge commit. No name is given for who made a change, since git records the machine's user for every agent.
+Reading it: an 'added' change does not repeat the description the item was created with. Once you have every page, a line that is in no diff and not in the item now was never in a committed version, except where one of these holds, and then it proves nothing:
+  - an entry is unparsed.
+  - there is more than one 'added' change: the item's file was deleted and added again outside the vault's tools, perhaps with other text.
+  - the item is in the trash or gone, so there is no text now to compare with.
+
+Not in the history: a write that was never committed, and a change made only in a merge commit. No name is given for who made a change, since git records the machine's user for every agent.
 
 Use when: "when did this change", "was this line ever in the description", "what changed since I last read it".
 Don't use when: you want the item as it is now — use vault_get_item.`,
@@ -530,7 +535,7 @@ Don't use when: you want the item as it is now — use vault_get_item.`,
     }),
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
-  guard(async (args) => ok(await itemChanges(vault, args))),
+  guard(async (args) => ok(await itemChanges(vault, args, loadVault))),
 );
 
 server.registerTool(

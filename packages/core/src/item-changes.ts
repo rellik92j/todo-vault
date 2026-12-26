@@ -89,10 +89,15 @@ const NO_HISTORY: Record<NoItemChanges["noHistory"], string> = {
  *
  * Throws a VaultError when the history cannot be read, or when no item has this
  * key and none in the history had it.
+ *
+ * `load` loads `vault`. It is the caller's, so that the MCP server's own goes on
+ * writing the notices of every load to its log. Called only when no commit has
+ * the item, since the history itself is read from git.
  */
 export async function itemChanges(
   vault: Vault,
   { key, limit, offset }: { key: string; limit: number; offset: number },
+  load: () => Promise<unknown>,
 ): Promise<ItemChanges | NoItemChanges> {
   const page = await vault.history({ key, limit, offset });
   if (page.noHistory) return { key, noHistory: page.noHistory, message: NO_HISTORY[page.noHistory] };
@@ -109,7 +114,7 @@ export async function itemChanges(
   if (offset > 0 && (await vault.history({ key, limit: 1 })).entries.length > 0) {
     return empty(`${key} has no changes from offset ${offset} on. Start at offset 0 for the newest.`);
   }
-  await vault.load();
+  await load();
   vault.getItem(key); // throws for a key that names nothing
   return empty(
     (await vault.gitStatus()).ignored

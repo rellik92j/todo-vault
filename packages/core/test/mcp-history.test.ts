@@ -49,8 +49,10 @@ async function connect(t: test.TestContext, root: string) {
     command: process.execPath,
     args: [tsx, server],
     env: { ...process.env, VAULT_DIR: root, VAULT_GIT: "1" } as Record<string, string>,
-    stderr: "ignore",
+    stderr: "pipe",
   });
+  let log = "";
+  transport.stderr!.on("data", (chunk) => (log += chunk));
   const client = new Client({ name: "history-test", version: "0" });
   await client.connect(transport);
   t.after(() => client.close());
@@ -59,6 +61,12 @@ async function connect(t: test.TestContext, root: string) {
     (await client.callTool({ name: "vault_get_history", arguments: args })) as ToolResult;
   return {
     client,
+    /** The server's log once `text` is in it: stderr is not in step with stdout. */
+    logWith: async (text: string): Promise<string> => {
+      const deadline = Date.now() + 20_000;
+      while (!log.includes(text) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      return log;
+    },
     /** The error's text. */
     refused: async (args: Record<string, unknown>): Promise<string> => {
       const result = await call(args);
@@ -207,16 +215,20 @@ test("an item is found after the trash and under a new key", async (t) => {
 test("an item no commit has, one that is ignored, and a key that names nothing are told apart", async (t) => {
   const vault = await gitVault();
   await vault.createItem({ project: "SA", summary: "one" });
-  const { history, refused } = await connect(t, vault.root);
+  const { history, refused, logWith } = await connect(t, vault.root);
 
   // Written after the server started, by something that does not commit.
   const uncommitted = await Vault.open(vault.root);
   await uncommitted.load();
   await uncommitted.createItem({ project: "SA", summary: "two" });
+  const file = uncommitted.itemPath("SA-2");
+  await fs.writeFile(file, (await fs.readFile(file, "utf8")).replace("---\n", "---\ndueDtae: 2026-12-31\n"));
   const reply = await history({ key: "SA-2" });
   assert.deepEqual(reply.changes, []);
   assert.equal(reply.has_more, false);
   assert.match(reply.message!, /SA-2 is in the vault, but no commit has its file yet/);
+  // Its load goes through the server's own, which logs what the load noticed.
+  assert.match(await logWith("dueDtae"), /notice: .*SA-2\.md: field\(s\) this build does not know: dueDtae/);
 
   assert.match(await refused({ key: "SA-99" }), /No item with key SA-99/);
 
@@ -241,4 +253,26 @@ test("a history that cannot be read is an error with git's reason", async (t) =>
   const ref = (await git(vault.root, "symbolic-ref", "HEAD")).trim();
   await fs.writeFile(path.join(vault.root, ".git", ref), `${"12".repeat(20)}\n`);
   assert.match(await refused({ key: "SA-1" }), /This vault's history could not be read: fatal: bad object HEAD/);
+});
+
+test("a file deleted and added again by hand is where a line can be lost unseen, and the tool says so", async (t) => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "one", description: "Kept\nLost" });
+  const file = vault.itemPath("SA-1");
+  const text = await fs.readFile(file, "utf8");
+  await fs.rm(file);
+  await git(vault.root, "commit", "-qam", "Remove it");
+  await fs.writeFile(file, text.replace("Lost", "Other"));
+  await git(vault.root, "add", "-A");
+  await git(vault.root, "commit", "-qm", "Put it back");
+  const { client, history } = await connect(t, vault.root);
+
+  const reply = await history({ key: "SA-1" });
+  assert.deepEqual(reply.changes.map((c) => c.kind), ["added", "deleted", "added"]);
+  assert.doesNotMatch(JSON.stringify(reply), /Lost|unparsed/);
+
+  const { tools } = await client.listTools();
+  const description = tools.find((tool) => tool.name === "vault_get_history")!.description!;
+  assert.match(description, /more than one 'added' change/);
+  assert.match(description, /in the trash or gone/);
 });
