@@ -269,6 +269,93 @@ describe("a description changed while its editor is open", { concurrency: 1 }, (
     });
   }
 
+  /** Where the kept text's button comes up for these texts, found by closing with the keyboard. */
+  const placeOf = async (name: string, form: Form, newer: string): Promise<{ x: number; y: number }> => {
+    const key = await makeItem();
+    await openEditor(key, form);
+    await page.keyboard.type(" and mine");
+    await changeElsewhere(key, newer);
+    await notice().waitFor();
+    await page.keyboard.press("Control+Enter");
+    const at = await button(name).boundingBox();
+    assert.ok(at);
+    return { x: at.x + at.width / 2, y: at.y + at.height / 2 };
+  };
+  const whatIsAt = (at: { x: number; y: number }): Promise<string> =>
+    page.evaluate(({ x, y }) => {
+      const el = document.elementFromPoint(x, y);
+      if (el?.closest(".description-newer")) return "the newer text";
+      if (el?.closest(".rich-editor, textarea")) return "the editor";
+      if (el?.closest("button, a, input, select")) return "a control";
+      return el?.closest("aside.detail") ? "the panel" : "something else";
+    }, at);
+  const paragraphs = (count: number): string =>
+    Array.from({ length: count }, (_, i) => `Paragraph ${i + 1} by an agent`).join("\n\n");
+
+  for (const form of FORMS) {
+    for (const name of ["Replace the description with this", "Discard"]) {
+      test(`${form}: a double-click on the newer text, where "${name}" would come up, stays in the editor`, async () => {
+        const newer = paragraphs(form === "rich" ? 4 : 6);
+        const at = await placeOf(name, form, newer);
+        const key = await makeItem();
+        await openEditor(key, form);
+        await page.keyboard.type(" and mine");
+        const before = await changeElsewhere(key, newer);
+        await notice().waitFor();
+        assert.equal(await whatIsAt(at), "the newer text");
+        await page.mouse.dblclick(at.x, at.y);
+        await stays("the item on disk", () => onDisk(key), before);
+        assert.equal(await hasFocus(form), true);
+        await page.keyboard.type(", still");
+        await page.keyboard.press("Control+Enter");
+        assert.equal(await kept().locator("pre").innerText(), "Before and mine, still");
+        assert.deepEqual(await onDisk(key), before);
+      });
+
+      test(`${form}: a double-click beside the editor does not press "${name}" as it comes up`, async () => {
+        const newer = paragraphs(form === "rich" ? 10 : 13);
+        const at = await placeOf(name, form, newer);
+        const key = await makeItem();
+        await openEditor(key, form);
+        await page.keyboard.type(" and mine");
+        const before = await changeElsewhere(key, newer);
+        await notice().waitFor();
+        assert.equal(await whatIsAt(at), "the panel");
+        await page.mouse.dblclick(at.x, at.y);
+        await box(form).waitFor({ state: "detached" });
+        await stays("the item on disk", () => onDisk(key), before);
+        assert.equal(await kept().locator("pre").innerText(), "Before and mine");
+        // The keyboard still presses it. On the board, since Space and Enter are
+        // the backlog's own keys, even with the focus on a button.
+        await page.getByRole("tab", { name: "Board", exact: true }).click();
+        await button(name).press("Space");
+        await kept().waitFor({ state: "detached" });
+        if (name === "Discard") assert.deepEqual(await onDisk(key), before);
+        else await saved(key, "Before and mine");
+        await page.getByRole("tab", { name: "Backlog", exact: true }).click();
+      });
+    }
+
+    test(`${form}: a long newer text can be scrolled by its scrollbar`, async () => {
+      const key = await makeItem();
+      await openEditor(key, form);
+      await page.keyboard.type(" and mine");
+      await changeElsewhere(key, paragraphs(30));
+      const pre = notice().locator("pre");
+      await pre.scrollIntoViewIfNeeded();
+      const at = await pre.boundingBox();
+      assert.ok(at);
+      const x = at.x + at.width - 5;
+      await page.mouse.move(x, at.y + 25);
+      await page.mouse.down();
+      await page.mouse.move(x, at.y + 90, { steps: 5 });
+      await page.mouse.up();
+      assert.ok((await pre.evaluate((el) => el.scrollTop)) > 0);
+      assert.equal(await hasFocus(form), true);
+      await page.keyboard.press("Escape");
+    });
+  }
+
   test("a kept text can be saved once the change is undone, and goes once it is saved elsewhere", async () => {
     const key = await makeItem();
     await openEditor(key, "rich");

@@ -292,6 +292,17 @@ export function ItemDetail({
   const holdDescription = (text: string, base: string): void =>
     setKeptDescriptions((kept) => keepDescription(kept, { text, base, held: true }));
 
+  /**
+   * For the kept texts' buttons, which come up as the editor closes, so the
+   * second click of a double-click elsewhere can land on one. A key press has
+   * a `detail` of 0.
+   */
+  const unlessDoubled =
+    (act: () => void) =>
+    (event: React.MouseEvent): void => {
+      if (event.detail <= 1) act();
+    };
+
   const reveal = (kind: "item" | "attachment", value: string): void => {
     void calls.revealPath({ kind, value });
   };
@@ -662,12 +673,17 @@ export function ItemDetail({
                       : "This text was not saved."}
                   </div>
                   <pre>{kept.text}</pre>
-                  <button className="btn" onClick={() => saveDescription(kept.text, item.description)}>
+                  <button
+                    className="btn"
+                    onClick={unlessDoubled(() => saveDescription(kept.text, item.description))}
+                  >
                     {movedOn ? "Replace the description with this" : "Save it now"}
                   </button>{" "}
                   <button
                     className="btn"
-                    onClick={() => setKeptDescriptions((all) => all.filter((k) => k.text !== kept.text))}
+                    onClick={unlessDoubled(() =>
+                      setKeptDescriptions((all) => all.filter((k) => k.text !== kept.text)),
+                    )}
                   >
                     Discard
                   </button>

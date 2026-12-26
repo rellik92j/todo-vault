@@ -504,7 +504,10 @@ function MarkdownEditor({
         </>
       )}
       {newer !== null && (
-        <div className="description-newer" role="status">
+        // A press here does not leave the editor: the kept text's buttons would
+        // come up under the pointer, and a double-click's second press hit one.
+        // The cost is that this text cannot be selected with the mouse.
+        <div className="description-newer" role="status" onMouseDown={(e) => e.preventDefault()}>
           <div className="field-note">
             This description was changed while you were editing it.{" "}
             {newer.trim() ? "It now says:" : "It is now empty."}
