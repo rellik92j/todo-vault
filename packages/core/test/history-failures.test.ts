@@ -239,6 +239,27 @@ test("a text of git's that core does not know is a failure, never an empty page"
   }
 });
 
+test("a page over the limit with whole files is read again with less of them", async () => {
+  const vault = await gitVault();
+  await vault.updateItem("SA-1", { priority: "high" });
+  const inner = vault as unknown as { readGit: (args: string[], options?: object) => Promise<Buffer> };
+  const readGit = inner.readGit.bind(vault);
+  const asked: string[] = [];
+  inner.readGit = (args, options) => {
+    const context = args.find((arg) => arg.startsWith("--unified="));
+    if (context) asked.push(context);
+    return context === "--unified=1000000"
+      ? Promise.reject(Object.assign(new Error("too long"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }))
+      : readGit(args, options);
+  };
+  for (const query of VIEWS) {
+    asked.length = 0;
+    const [newest] = (await vault.history(query)).entries;
+    assert.deepEqual(asked, ["--unified=1000000", "--unified=1000"]);
+    assert.deepEqual(newest!.files[0]!.fields, [{ field: "priority", before: "medium", after: "high" }]);
+  }
+});
+
 test("a failure without a reason from git gets words, not a command line", async () => {
   const vault = await Vault.init(await tmp());
   await everyViewFails(failing(vault, { code: 3 }), "git exited with code 3 and gave no reason");

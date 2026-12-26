@@ -31,7 +31,10 @@ export interface FieldChange {
   /** Rendered value. Absent means the field was not present on that side. */
   before?: string;
   after?: string;
-  /** Which entries came and went. Present for array fields with a change. */
+  /**
+   * Which entries came and went. Present for array fields with a change, also
+   * where a side is absent: the first entry of a list, or the last one gone.
+   */
   items?: EntryChange[];
 }
 
@@ -426,7 +429,12 @@ export function diffFrontmatter(
     }
 
     if (HIDDEN_FIELDS.has(field)) continue;
-    const items = Array.isArray(b) && Array.isArray(a) ? diffArray(field, b, a) : undefined;
+    // A list without entries is left out of the file, so a missing one is empty.
+    const [from, to] = [b ?? [], a ?? []];
+    const items =
+      (Array.isArray(b) || Array.isArray(a)) && Array.isArray(from) && Array.isArray(to)
+        ? diffArray(field, from, to)
+        : undefined;
     out.push({ field, before: renderValue(b), after: renderValue(a), ...(items ? { items } : {}) });
   }
 
@@ -609,10 +617,10 @@ function parseFileBlock(block: string, toVaultPath: (path: string) => string): F
   if (subject === "other") return base;
 
   // Everything below reconstructs the two whole files out of the patch, which
-  // only works because `--unified=1000` makes the single hunk span the file.
-  // See the note on that flag in vault.ts: this is a property of how the app
-  // writes files, not a guarantee, so every failure below degrades to a coarser
-  // answer rather than throwing.
+  // only works because `--unified` asks for so many lines of context that the
+  // single hunk spans the file. See `readPatches` in vault.ts, which has to ask
+  // for fewer on a page that would be too large, so every failure below degrades
+  // to a coarser answer rather than throwing.
   const hunkHeaders: HunkHeader[] = [];
   const beforeLines: string[] = [];
   const afterLines: string[] = [];

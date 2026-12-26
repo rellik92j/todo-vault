@@ -16,8 +16,14 @@ export interface TextDiff {
   removed: number;
   /** Changed lines only, in file order. No context lines. */
   lines: DiffLine[];
-  /** Too large to diff; counts are line totals, `lines` is empty. */
+  /** Too large to diff; counts are line totals, `lines` is empty. The text is in `before` and `after`. */
   truncated?: boolean;
+  /**
+   * With `truncated` only: the two texts, without the lines at the start and
+   * the end that they share. Every line in between, changed or not.
+   */
+  before?: string;
+  after?: string;
 }
 
 /**
@@ -54,7 +60,14 @@ export function diffLines(before: string, after: string): TextDiff {
   const a = afterLines.slice(start, afterLines.length - end);
 
   if (b.length * a.length > MAX_DP_CELLS) {
-    return { added: a.length, removed: b.length, lines: [], truncated: true };
+    return {
+      added: a.length,
+      removed: b.length,
+      lines: [],
+      truncated: true,
+      before: b.join("\n"),
+      after: a.join("\n"),
+    };
   }
 
   const lines = lcsDiff(b, a);

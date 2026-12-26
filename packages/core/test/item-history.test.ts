@@ -930,3 +930,68 @@ test("an item is found among more files than one git run reads", async () => {
     "added SA-250",
   ]);
 });
+
+// ------------------------------------------------- what a change holds (TV-97)
+
+const numbered = (word: string, count: number): string =>
+  Array.from({ length: count }, (_, i) => `${word} ${i + 1}`).join("\n");
+
+test("a rewrite too large to diff line by line comes with both texts", async () => {
+  const vault = await gitVault();
+  const [before, after] = [numbered("old", 300), numbered("new", 300)];
+  await vault.createItem({ project: "SA", summary: "one", description: `Intro\n${before}\nEnd` });
+  await vault.updateItem("SA-1", { description: `Intro\n${after}\nEnd` });
+
+  const [edit] = (await vault.history({ key: "SA-1" })).entries;
+  assert.deepEqual(edit!.files[0]!.body, {
+    added: 300,
+    removed: 300,
+    lines: [],
+    truncated: true,
+    before,
+    after,
+  });
+});
+
+test("a change to a file far longer than 1,000 lines says what changed", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "one", description: "Keep\nOld line" });
+  for (let i = 1; i <= 3; i++) await vault.addComment("SA-1", numbered(`comment ${i}, line`, 1200), "me");
+  await vault.updateItem("SA-1", { description: "Keep\nNew line" });
+  await vault.updateItem("SA-1", { priority: "high" });
+
+  for (const query of [{ key: "SA-1" }, { project: "SA" }, {}]) {
+    const [priority, description, comment] = (await vault.history(query)).entries.map((e) => e.files[0]!);
+    assert.deepEqual(priority!.fields, [{ field: "priority", before: "medium", after: "high" }]);
+    assert.equal(priority!.bodyChanged, false);
+    assert.equal(priority!.unparsed, undefined);
+    assert.deepEqual(description!.fields, []);
+    assert.deepEqual(description!.body, {
+      added: 1,
+      removed: 1,
+      lines: [
+        { op: "remove", text: "Old line" },
+        { op: "add", text: "New line" },
+      ],
+    });
+    assert.deepEqual(comment!.fields[0]!.items, [
+      { op: "added", after: numbered("comment 3, line", 1200) },
+    ]);
+  }
+});
+
+test("the first link and the last one are named when they come and go", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "SA", summary: "one" });
+  await vault.addLink("SA-1", { type: "url", target: "https://a.example", label: "A" });
+  await vault.removeLink("SA-1", "https://a.example");
+
+  const [removed, added] = (await vault.history({ key: "SA-1" })).entries.map((e) => e.files[0]!.fields);
+  const link = "A — https://a.example";
+  assert.deepEqual(added, [
+    { field: "links", before: undefined, after: "1", items: [{ op: "added", after: link }] },
+  ]);
+  assert.deepEqual(removed, [
+    { field: "links", before: "1", after: undefined, items: [{ op: "removed", before: link }] },
+  ]);
+});

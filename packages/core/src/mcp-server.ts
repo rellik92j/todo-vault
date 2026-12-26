@@ -9,6 +9,7 @@ import { LINK_TARGETS_MAX, linkFilter } from "./link-filter.js";
 import { buildPushPlan, loadJiraMap } from "./jira.js";
 import { sessionStart } from "./session-start.js";
 import { itemDependencies } from "./item-dependencies.js";
+import { ADDED_COMMENT_CHARS, itemChanges } from "./item-changes.js";
 import {
   AGENDA_SCOPES,
   CADENCES,
@@ -495,6 +496,46 @@ Use when: you need the full context of a task before updating it or writing abou
       ...itemDependencies(vault, key),
     });
   }),
+);
+
+server.registerTool(
+  "vault_get_history",
+  {
+    title: "Get what changed on one vault item",
+    description: `List the changes to one item, newest first, from the vault's git history: when, in which commit, and the old and new value of every field that changed, with the changed lines of the description.
+
+The item is followed through key changes, the trash and restores. A key it had before gives its changes up to when it lost that key.
+
+Args:
+  - key (string): item key such as "ACME-42"
+  - limit (number, 1-100, default 20): how many changes at most
+  - offset (number, default 0): how many of the newest to skip
+
+Returns: { key, offset, count, changes: [{ commit, at, subject, kind, from?, to?, fields, description?, unparsed? }], has_more, next_offset? }
+  - kind: added, modified, trashed, restored, renamed or deleted. from and to are the file's paths when it moved.
+  - fields: { field, before, after }, where a missing side means the field was not set, or for a list { field, items: [{ op, before?, after? }] } with the entries added, removed and changed. The text of an added comment is cut at ${ADDED_COMMENT_CHARS} characters, with its full length in 'length'; vault_get_item has all of it. Comments changed or removed are given whole.
+  - description: { added, removed, diff }. diff holds only the changed lines, "- " before an old one and "+ " before a new one, and is never cut. After a very large rewrite it is the whole old passage, then the whole new one.
+  - unparsed: the commit changed the file, but what changed in it could not be read. On a very long item, a smaller limit can help.
+  - A page can hold fewer than limit, because it stops once it is large. Go on with offset: next_offset while has_more is true. A commit made between two calls moves the rest down by one, so a change can come twice; commit tells you.
+  - A vault without a history gives { key, noHistory, message } and no changes list. An empty changes list has a message with the reason.
+
+Reading it: an 'added' change does not repeat the description the item was created with. Once you have every page, a line that is in no diff and not in the item now was never in a committed version, except where one of these holds, and then it proves nothing:
+  - an entry is unparsed.
+  - there is more than one 'added' change: the item's file was deleted and added again outside the vault's tools, perhaps with other text.
+  - the item is in the trash or gone, so there is no text now to compare with.
+
+Not in the history: a write that was never committed, and a change made only in a merge commit. No name is given for who made a change, since git records the machine's user for every agent.
+
+Use when: "when did this change", "was this line ever in the description", "what changed since I last read it".
+Don't use when: you want the item as it is now — use vault_get_item.`,
+    inputSchema: strictArgs({
+      key: itemKey,
+      limit: z.number().int().min(1).max(100).default(20),
+      offset: anyInteger().min(0).default(0),
+    }),
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  guard(async (args) => ok(await itemChanges(vault, args, loadVault))),
 );
 
 server.registerTool(

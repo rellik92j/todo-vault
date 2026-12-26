@@ -6301,3 +6301,29 @@ blocked undoing a rename. A mark lost before this is not repaired either, as
 nothing in the vault says what it was. `SCHEMA.md` gives the repair by hand.
 
 **Tests.** `rename-keeps-spent-numbers.test.ts`.
+
+## Agents read what changed on an item ✅ built
+
+TV-97. A reviewer could not tell whether a line of an item had never been there or
+had been overwritten: core read the vault's git log, but no MCP tool did.
+`vault_get_history` is that tool, over `Vault.history()` and `item-changes.ts`.
+
+**Three edits had no text to show,** so core was fixed first. A rewrite too large to
+diff now carries both texts. A list that was missing on one side counts as empty, so
+its first and last entries are named. And a patch holds the whole file: with 1,000
+lines of context, any change to a file longer than that could come back as "too
+large", since comments sit above the description. 100 commits to a file of about
+4,000 lines pass the 32 MB a page may take. Such a page is read again with the 1,000
+lines it had before, so it says less about its longest files instead of failing.
+
+**The reply limits itself.** Claude Code shows the model the structured content, which
+the server's own limit on text does not touch. A page stops at 20,000 characters, but
+never inside a change, and an added comment is cut, since the item has all of it.
+Nothing else is: an old description or a removed comment is nowhere else.
+
+**No author.** It is the machine's git user, the same for every agent, and would be
+taken for who made the change. **No filter by field** either: it would work after
+paging, and give pages that are short or empty.
+
+**Tests.** `mcp-history.test.ts` over real sessions, `item-changes.test.ts` for the
+size rules, and the core fixes in `item-history.test.ts` and `history-failures.test.ts`.

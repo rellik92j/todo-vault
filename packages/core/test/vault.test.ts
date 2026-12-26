@@ -3194,6 +3194,26 @@ test("diffFrontmatter marks an absent side rather than inventing a value", () =>
   ]);
 });
 
+test("diffFrontmatter names a list's first and last entries, and leaves the absent side absent", () => {
+  const link = { type: "url", target: "https://a", label: "A" };
+  const named = "A — https://a";
+  for (const none of [{}, { links: null }, { links: [] }]) {
+    assert.deepEqual(diffFrontmatter(none, { links: [link] }, FRONTMATTER_ORDER), [
+      { field: "links", before: undefined, after: "1", items: [{ op: "added", after: named }] },
+    ]);
+    assert.deepEqual(diffFrontmatter({ links: [link] }, none, FRONTMATTER_ORDER), [
+      { field: "links", before: "1", after: undefined, items: [{ op: "removed", before: named }] },
+    ]);
+  }
+  // Another type of value is not a missing list, so there are no entries to compare.
+  assert.deepEqual(diffFrontmatter({ labels: "x" }, { labels: ["x", "y"] }, FRONTMATTER_ORDER), [
+    { field: "labels", before: "x", after: "x, y" },
+  ]);
+  assert.deepEqual(diffFrontmatter({ labels: ["x", "y"] }, { labels: "" }, FRONTMATTER_ORDER), [
+    { field: "labels", before: "x, y", after: "" },
+  ]);
+});
+
 test("diffLines finds an edit, a pure append, a pure delete, and leaves the unchanged alone", () => {
   assert.deepEqual(diffLines("same", "same"), { added: 0, removed: 0, lines: [] });
 
@@ -3225,11 +3245,15 @@ test("diffLines guards its DP table by cell count, not wall-clock time", () => {
   // the guard by size keeps this deterministic on CI, where timing is not.
   const before = Array.from({ length: 300 }, (_, i) => `before-${i}`).join("\n");
   const after = Array.from({ length: 300 }, (_, i) => `after-${i}`).join("\n");
-  const result = diffLines(before, after);
-  assert.equal(result.truncated, true);
-  assert.equal(result.added, 300);
-  assert.equal(result.removed, 300);
-  assert.deepEqual(result.lines, []);
+  // The text goes along as it is, without the lines that both sides share.
+  assert.deepEqual(diffLines(`same\n${before}\nend`, `same\n${after}\nend`), {
+    added: 300,
+    removed: 300,
+    lines: [],
+    truncated: true,
+    before,
+    after,
+  });
 });
 
 test("diffArray matches array entries by identity, not position", () => {
@@ -3359,8 +3383,18 @@ test("history renders a sync change as sync.state, and a description edit as a b
   const labelled = (await vault.history({ key: plain.key })).entries[0].files[0];
   assert.deepEqual(
     labelled.fields,
-    [{ field: "labels", before: undefined, after: "schema, urgent" }],
-    "an empty array is omitted from the file entirely, so this is an absent side, not an empty one — no items to show",
+    [
+      {
+        field: "labels",
+        before: undefined,
+        after: "schema, urgent",
+        items: [
+          { op: "added", after: "schema" },
+          { op: "added", after: "urgent" },
+        ],
+      },
+    ],
+    "an empty array is omitted from the file, so that side stays absent, but its entries are named (TV-97)",
   );
 });
 
