@@ -4,6 +4,8 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
+import { STATUSES } from "todo-vault/constants";
+
 import { VaultService } from "../src/index.js";
 import { finish, fixture } from "./helpers.js";
 
@@ -25,6 +27,31 @@ test("projects carry open and total counts, and hidden for an archived one", asy
     assert.equal(snap.root, f.dir);
     assert.ok(snap.git, "git status is on the snapshot");
     assert.ok(!Number.isNaN(Date.parse(snap.loadedAt)));
+  } finally {
+    await finish(f);
+  }
+});
+
+test("each project's counts are the totals listItems gives, whatever is in it (TV-104)", async () => {
+  const f = await fixture();
+  try {
+    await f.svc.stopWatching();
+    // ACME gets one item in every status, OPS only closed ones, NONE nothing.
+    for (const status of STATUSES) await f.outside.createItem({ project: "ACME", summary: status, status });
+    await f.outside.createProject({ key: "OPS", name: "Operations" });
+    await f.outside.createItem({ project: "OPS", summary: "Finished", status: "done" });
+    await f.outside.createItem({ project: "OPS", summary: "Dropped", status: "disregard" });
+    await f.outside.createProject({ key: "NONE", name: "Empty" });
+    await f.outside.hideProject("OPS");
+
+    const snap = await f.svc.snapshot();
+    const counts = Object.fromEntries(snap.projects.map((p) => [p.key, [p.openItems, p.totalItems]]));
+    // The fixture's seed item is open too. Two of the six statuses are closed.
+    assert.deepEqual(counts, { ACME: [5, 7], NONE: [0, 0], OPS: [0, 2] });
+    for (const { key, openItems, totalItems } of snap.projects) {
+      assert.equal(openItems, f.svc.listItems({ project: key, open: true }).total, `${key} open`);
+      assert.equal(totalItems, f.svc.listItems({ project: key }).total, `${key} total`);
+    }
   } finally {
     await finish(f);
   }

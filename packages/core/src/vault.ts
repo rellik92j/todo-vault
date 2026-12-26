@@ -1061,8 +1061,27 @@ export class Vault {
     items: Item[];
     unmatchedLinkTargets?: string[];
   } {
-    this.assertLoaded();
     const filter = ItemFilter.parse(filterInput);
+    const { matched, byLink } = this.sortedMatches(filter);
+    return {
+      total: matched.length,
+      items: matched.slice(filter.offset, filter.offset + filter.limit),
+      ...(byLink && filter.linkTargets ? { unmatchedLinkTargets: byLink.unmatched(matched) } : {}),
+    };
+  }
+
+  /**
+   * Every item a filter matches, in the same order as `listItems` but with no
+   * page size. It filters and sorts once, where reading page after page does
+   * both again for each one (TV-104). The array is the caller's to change.
+   */
+  listEveryItem(filterInput: Partial<Omit<ItemFilter, "limit" | "offset">> = {}): Item[] {
+    return this.sortedMatches(ItemFilter.parse(filterInput)).matched;
+  }
+
+  /** What `listItems` and `listEveryItem` share: every match, in order, in a new array. */
+  private sortedMatches(filter: ItemFilter): { matched: Item[]; byLink: ReturnType<typeof linkFilter> } {
+    this.assertLoaded();
     const statuses = filter.status
       ? new Set(Array.isArray(filter.status) ? filter.status : [filter.status])
       : undefined;
@@ -1135,11 +1154,7 @@ export class Vault {
     } else {
       matched.sort(sortByWorkOrder);
     }
-    return {
-      total: matched.length,
-      items: matched.slice(filter.offset, filter.offset + filter.limit),
-      ...(byLink && filter.linkTargets ? { unmatchedLinkTargets: byLink.unmatched(matched) } : {}),
-    };
+    return { matched, byLink };
   }
 
   /** Direct children of an item — stories under an epic, subtasks under a task. */
