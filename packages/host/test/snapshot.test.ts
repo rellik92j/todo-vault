@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 
 import { STATUSES } from "todo-vault/constants";
 
 import { VaultService } from "../src/index.js";
-import { finish, fixture } from "./helpers.js";
+import { finish, fixture, stopWatchingFully } from "./helpers.js";
 
 test("projects carry open and total counts, and hidden for an archived one", async () => {
   const f = await fixture();
@@ -130,6 +130,65 @@ test("scratch is newest first, and trashCount counts trashed items and notes", a
       snap.scratch.map((n) => n.id),
       [second.id],
     );
+  } finally {
+    await finish(f);
+  }
+});
+
+test("trashCount opens no trashed file, and is what the two lists come to (TV-170)", async () => {
+  const f = await fixture();
+  try {
+    await stopWatchingFully(f.svc);
+    const note = await f.svc.addScratch("a note");
+    await f.svc.removeScratch(note.id);
+    await f.svc.deleteItem(f.key, false);
+
+    const items = path.join(f.dir, ".trash", "items");
+    const scratch = path.join(f.dir, ".trash", "scratch");
+    const stamp = "2026-10-01T14-02-11-123Z";
+    const broken = "---\nkey: [unclosed\n---\n";
+    // Listed, though unlabelled: files that do not parse, and folders named
+    // like files, which cannot be read at all.
+    await fs.writeFile(path.join(items, `ACME-7-${stamp}.md`), broken);
+    await fs.mkdir(path.join(items, `ACME-8-${stamp}.md`));
+    await fs.writeFile(path.join(scratch, `${randomUUID()}-${stamp}.md`), broken);
+    await fs.mkdir(path.join(scratch, `${randomUUID()}-${stamp}.md`));
+    // Not listed: an attachments folder, and names that are no trashed file's.
+    await fs.mkdir(path.join(items, `ACME-7-${stamp}-attachments`));
+    await fs.writeFile(path.join(items, "ACME-9.md"), "no stamp");
+    await fs.writeFile(path.join(items, "notes.md"), "no key");
+    await fs.writeFile(path.join(items, `ACME-9-${stamp}.md.tmp`), "not .md");
+    await fs.writeFile(path.join(scratch, `${randomUUID()}.md`), "no stamp");
+    await fs.writeFile(path.join(scratch, `ACME-9-${stamp}.md`), "no note id");
+
+    const listedItems = await f.svc.listTrash();
+    const listedNotes = await f.svc.listTrashedScratch();
+    assert.equal(listedItems.length, 3);
+    assert.equal(listedNotes.length, 3);
+    assert.equal(listedItems.filter((e) => e.summary === undefined).length, 2);
+    assert.equal(listedNotes.filter((e) => e.preview === undefined).length, 2);
+
+    // Core reads files with these. The lists come last, to show that
+    // the watch would have seen a trashed file opened.
+    const opened: string[] = [];
+    const inTrash = (p: unknown): boolean => String(p).includes(`${path.sep}.trash${path.sep}`);
+    const real = { readFile: fs.readFile, open: fs.open };
+    const mocks = (["readFile", "open"] as const).map((name) =>
+      mock.method(fs, name, (...args: unknown[]) => {
+        if (inTrash(args[0])) opened.push(String(args[0]));
+        return Reflect.apply(real[name], fs, args);
+      }),
+    );
+    try {
+      assert.equal((await f.svc.snapshot()).trashCount, 6);
+      assert.equal((await f.svc.reload()).trashCount, 6);
+      assert.deepEqual(opened, []);
+      await f.svc.listTrash();
+      await f.svc.listTrashedScratch();
+      assert.equal(opened.length, 6);
+    } finally {
+      for (const m of mocks) m.mock.restore();
+    }
   } finally {
     await finish(f);
   }

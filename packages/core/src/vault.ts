@@ -2798,18 +2798,29 @@ export class Vault {
     };
   }
 
+  /**
+   * How many entries `listTrash` and `listTrashedScratch` have between them,
+   * from the file names alone (TV-170). Both decide by name what to list, and
+   * open a file only to label it, so one that cannot be read or parsed counts.
+   * Trashed projects are not in it.
+   */
+  async countTrash(): Promise<number> {
+    const [items, notes] = await Promise.all([
+      namesOrNone(this.itemTrashDir),
+      namesOrNone(this.scratchTrashDir),
+    ]);
+    return (
+      items.filter((file) => ITEM_TRASH_RE.test(file)).length +
+      notes.filter((file) => SCRATCH_TRASH_RE.test(file)).length
+    );
+  }
+
   async listTrash(): Promise<TrashEntry[]> {
-    let entries: string[] = [];
-    try {
-      entries = await fs.readdir(this.itemTrashDir);
-    } catch {
-      return [];
-    }
+    const entries = await namesOrNone(this.itemTrashDir);
 
     const out: TrashEntry[] = [];
     for (const file of entries) {
-      if (!file.endsWith(".md")) continue;
-      const match = /^([A-Z][A-Z0-9]{1,9}-\d+)-(.+)\.md$/.exec(file);
+      const match = ITEM_TRASH_RE.exec(file);
       if (!match) continue;
 
       let summary: string | undefined;
@@ -3105,15 +3116,8 @@ export class Vault {
   }
 
   async listTrashedScratch(): Promise<ScratchTrashEntry[]> {
-    let entries: string[];
-    try {
-      entries = await fs.readdir(this.scratchTrashDir);
-    } catch {
-      return [];
-    }
-
     const out: ScratchTrashEntry[] = [];
-    for (const file of entries) {
+    for (const file of await namesOrNone(this.scratchTrashDir)) {
       const match = SCRATCH_TRASH_RE.exec(file);
       if (!match) continue;
       let preview: string | undefined;
@@ -5703,6 +5707,18 @@ function ambiguousLinks(
 function keyNumber(key: string): number {
   return Number.parseInt(key.slice(key.lastIndexOf("-") + 1), 10);
 }
+
+/** The names in a trash folder, or none when it cannot be listed, as before the first delete. */
+async function namesOrNone(dir: string): Promise<string[]> {
+  try {
+    return await fs.readdir(dir);
+  } catch {
+    return [];
+  }
+}
+
+/** `.trash/items/ACME-12-2026-10-01T14-02-11-123Z.md` → key, stamp. Any stamp will do. */
+const ITEM_TRASH_RE = /^([A-Z][A-Z0-9]{1,9}-\d+)-(.+)\.md$/;
 
 /** `.trash/scratch/<id>-2026-10-01T14-02-11-123Z.md` → id, stamp. */
 const SCRATCH_TRASH_RE = new RegExp(
