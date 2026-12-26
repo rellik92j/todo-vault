@@ -9,6 +9,121 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Until 1.0.0
 the version is pre-1.0 semver: 1.0.0 is reserved for freezing the vault file
 format (`SCHEMA.md`) and the MCP tool names and shapes.
 
+## [0.16.0] - 2026-12-25
+
+Agents can read what changed on an item, and find the items behind many links in
+one call. A history that cannot be read now says so instead of looking empty.
+The formatted description editor keeps the words of a nested list, and shows
+what will be saved. A renamed project's old keys are not issued again. Nothing
+in the vault's file format changes. Embedders: `getHistory` now rejects when the
+read fails, so give it a `catch`. See `getHistory(query)` in `EMBED.md`, which
+calls this version "the release after v0.15.0".
+
+### Added
+
+- **Agents can read what changed on an item.** The new MCP tool
+  `vault_get_history` lists one item's changes from the vault's git history,
+  newest first, with old and new values and the changed lines of the
+  description. A page holds 20 changes unless you ask for more, 100 at most, and
+  stops sooner once it is large. The text of an added comment is cut at 200
+  characters. It does not say who made a change, since git records the same user
+  for every agent. (#220)
+- **`vault_list_items` finds the items behind many links in one call.** Pass 1
+  to 500 link targets, such as every PR URL in a release, as `linkTargets`. Each
+  row names the links that matched in `matchedTargets`, and `unmatchedTargets`
+  lists the entries that found nothing. An entry is also there when another
+  filter left its item out, so it does not mean that no item exists. Pass
+  `linkMatch: "exact"` with PR URLs, and `limit: 500` with a long list. A server
+  from 0.10.0 to 0.15.0 refuses the argument, and one before 0.10.0 ignores it
+  and lists everything. (#219)
+- **Embedders: `rules.cjs` can read and write a description for a formatted
+  editor.** It gains `parseDescription`, `serializeDescription`,
+  `isLosslessDescription`, `docFromBlocks` and `blocksFromDoc`, and
+  `rules.d.cts` gains the types `Block`, `Inline` and `EditorNode`. The last two
+  functions map to and from the document of a tiptap editor, which is not
+  bundled. `EMBED.md` says how to open an editor without rewriting a description
+  nobody changed. `rules.cjs` grows from about 13 KB to 24 KB. (#207)
+
+### Changed
+
+- **Embedders: `getHistory` rejects when the vault's history cannot be read.**
+  It used to resolve with an empty page, which looked like an item with no
+  history. The `VaultError` says why, in git's words. Make sure your call has a
+  `catch`. An empty page now says in `noHistory` when there is no history to
+  read: `"no-git"`, `"not-a-repo"` or `"no-commits"`. With an older `host.cjs`,
+  an empty page can still be a failed read. (#216)
+- **An item's history says more.** The app and `vault history` now also name the
+  first entry added to a list and the last one removed, and say what changed in
+  files of over 1,000 lines. A page with more than 32 MB of changes can still
+  leave some of those out. For embedders, a description rewrite too large to
+  compare line by line now has its old and new text in `body.before` and
+  `body.after`. (#220)
+- **The formatted editor's lists and quotes are as flat as the file.** A list
+  item holds one paragraph and a quote holds only paragraphs, so what you see is
+  what is saved. Tab and Shift+Tab in a list now move the focus, as elsewhere in
+  the editor, instead of nesting an item or taking it out. A nested list that
+  you paste becomes one flat list, and several paragraphs pasted into an item
+  become an item each. (#215)
+- **Renaming a project is refused while `.counters.json` cannot be read.** The
+  error names the file and nothing is changed. Going ahead would have lost the
+  other projects' last used numbers. Creating and moving items do not have this
+  check yet. (#218)
+- **Large vaults list and refresh faster.** Listing every item sorts the vault
+  once, not once per 500 items, and the snapshot the app takes after each edit
+  no longer sorts it twice more per project. In a synthetic vault of 2,000 items
+  in four projects, that part went from 630 ms to 111 ms. (#222)
+- **The MCP server writes load notices to its log.** A field this build does not
+  know, or a write lock it could not get while loading, is a line on stderr.
+  Tool results are unchanged. (#221)
+
+### Fixed
+
+- **A history that could not be read no longer looks empty.** The app's item
+  panel and History view and `vault history` show git's reason, and
+  `vault history` exits 1. When there is no history, the item panel and
+  `vault history` say whether git is missing, the vault is not a repository, or
+  nothing is committed yet. In the app, a failed read keeps the changes already
+  on screen, and the History view has "Try again". The app's git
+  status can still call a repository missing that git could not read. (#213, #216)
+- **A project created again under an old key no longer starts at 1.** After a
+  rename, the old key's numbers stay used, so an old commit or link that names
+  `SA-1` cannot come to mean a new item. Limits:
+  - A rename by an older build still forgets them, and numbers it already forgot
+    are not restored. `SCHEMA.md` says how to put them back by hand.
+  - Renaming onto a key that another project has used can still use a key twice.
+
+  (#218)
+- **A nested list in a description no longer loses words when it is saved.**
+  Pressing Tab in a list item and saving used to drop that item's text, in
+  comments too. (#211)
+- **Opening a description and leaving it no longer changes the file.** Text such
+  as `** bold** text`, which the formatted editor would write back differently,
+  now opens in the markdown box. (#211)
+- **Shift+Enter in the description of the New item dialog or the promote panel
+  no longer switches to the markdown box and loses the caret.** Text you fix in
+  the markdown box no longer switches back by itself either: press "source",
+  then "rich". (#217)
+- **A list item holding an unusual line separator no longer hangs the app or the
+  MCP server.** With U+2028, U+2029 or a lone carriage return in it, which
+  pasted text can bring in, reading the description never finished. This also
+  covers the Jira export and push plan. (#208)
+- **Embedders: a closed service no longer keeps the process running.** If the
+  vault folder was deleted just as `close()` ran, the file watcher could start
+  again on a folder above it. The same goes for `stopWatching()`. (#212)
+- **A write no longer fails because Windows is still removing the last write's
+  lock.** It waits up to 5 seconds, where it used to give up after about 0.14
+  with a bare `EPERM`. A vault folder that cannot be written to is still
+  refused, and the error now names it. If a lock was left in that folder, the
+  refusal can take up to 20 seconds. (#214)
+- **Restoring a project no longer replaces a project file that cannot be read.**
+  The restore is refused with nothing changed, and the error names the file. The
+  same goes for a file that declares another key. (#206)
+- **The MCP server keeps running when its client closes the error stream.** The
+  next line it wrote there used to be able to end it. (#221)
+- **Embedders: `EMBED.md` says that `opening` belongs to one `VaultService`.**
+  Each new service starts at 1 again, so compare the number only among snapshots
+  of the same service. (#209)
+
 ## [0.15.0] - 2026-12-24
 
 Changes stay with the vault they were made for: the desktop app shows the open
