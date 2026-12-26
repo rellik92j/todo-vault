@@ -642,8 +642,10 @@ test("a removed item file that can't be read stays uncommitted and stops no comm
   assert.deepEqual(await uncommitted(vault.root), [" D items/ACME-1.md", " D items/ACME-2.md"]);
 });
 
-/** Run a write while each `git cat-file` either does not start or is killed at once. Returns how many there were. */
-async function withoutCatFile(how: "not started" | "killed", write: () => Promise<unknown>): Promise<number> {
+const CAT_FILE_FAILURES = ["not started", "killed", "ended with code 1"] as const;
+
+/** Run a write while each `git cat-file` fails in one of these ways. Returns how many there were. */
+async function withoutCatFile(how: (typeof CAT_FILE_FAILURES)[number], write: () => Promise<unknown>): Promise<number> {
   type Spawn = (this: ChildProcess, options: { file: string; args: string[] }) => number;
   const proto = ChildProcess.prototype as unknown as { spawn: Spawn };
   const real = proto.spawn;
@@ -652,6 +654,10 @@ async function withoutCatFile(how: "not started" | "killed", write: () => Promis
     if (!options.args.includes("cat-file")) return real.call(this, options);
     failed += 1;
     if (how === "not started") return real.call(this, { ...options, file: "git-that-is-not-here" });
+    if (how === "ended with code 1") {
+      // What node reports on Windows for a git that another process ended.
+      return real.call(this, { ...options, file: process.execPath, args: ["node", "-e", "process.exit(1)"] });
+    }
     const started = real.call(this, options);
     this.kill();
     return started;
@@ -664,7 +670,7 @@ async function withoutCatFile(how: "not started" | "killed", write: () => Promis
   return failed;
 }
 
-for (const how of ["not started", "killed"] as const) {
+for (const how of CAT_FILE_FAILURES) {
   test(`a git ${how} while it reads the removed file fails the commit, not half of the move`, async () => {
     const vault = await gitVault();
     await vault.createItem({ project: "ACME", summary: "One" });

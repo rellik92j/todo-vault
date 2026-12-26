@@ -6413,8 +6413,10 @@ original's number, which it keeps without that. So it was left out, and
 `SCHEMA.md` names the limit.
 
 **A git that did not start or was killed fails the commit.** Only one that exits
-with a code is taken to have met a damaged file. Otherwise one bad moment would
-commit half of a move, and the item's history could not be put right later.
+with 128, git's own code for a fatal error, is taken to have met a damaged file.
+Any other code is not enough: on Windows, a git ended by another process exits
+with 1. Otherwise one bad moment would commit half of a move, and the item's
+history could not be put right later.
 
 **Two commits still take the whole vault folder:** turning on history, which is a
 snapshot, and the first commit in an empty repository. Without the second, someone
