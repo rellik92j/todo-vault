@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isLosslessDescription } from "todo-vault/description";
 
 import { Markdown } from "./Markdown";
@@ -351,7 +351,8 @@ export function EditableMarkdown({
   setEditing: (next: boolean) => void;
   /** Edit the markdown by hand, whether or not it would round-trip. */
   source?: boolean;
-  onCommit: (next: string) => void;
+  /** `base` is the text the edit began from, which `value` may no longer be. */
+  onCommit: (next: string, base: string) => void;
   onOpenLink: (href: string) => void;
 }): React.JSX.Element {
   const [draft, setDraft] = useState(value);
@@ -363,8 +364,17 @@ export function EditableMarkdown({
 
   const rich = !source && altered !== value && isLosslessDescription(value);
 
+  // The rich editor takes its text once, as it opens. The markdown box takes
+  // each new value, below.
+  const base = useRef(value);
+  useLayoutEffect(() => {
+    if (editing && rich) base.current = value;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing, rich]);
+
   useEffect(() => {
     if (!editing || rich) return;
+    base.current = value;
     setDraft(value);
     ref.current?.focus();
   }, [editing, rich, value]);
@@ -372,7 +382,7 @@ export function EditableMarkdown({
   const commit = (next: string): void => {
     setEditing(false);
     const trimmed = next.trim();
-    if (trimmed !== value.trim()) onCommit(trimmed);
+    if (trimmed !== value.trim()) onCommit(trimmed, base.current);
   };
 
   if (editing && rich) {

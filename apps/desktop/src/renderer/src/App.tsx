@@ -637,29 +637,17 @@ function Workspace({
     [vault, view, showScratch],
   );
 
-  /**
-   * One note per pasted line, for a paste the person chose to split. Added last
-   * line first, so the notes read top to bottom in the order they were pasted
-   * (the list is newest first). Stops at the first refusal and says which.
-   */
+  /** One note per pasted line, for a paste the person chose to split. */
   const addManyNotes = useCallback(
     async (lines: string[], fromSidebar: boolean): Promise<{ saved: number; error: string | null }> => {
-      let firstLine: ScratchNote | null = null;
-      let saved = 0;
-      for (const text of [...lines].reverse()) {
-        const { error, note } = await vault.addScratch(text);
-        if (error || !note) return { saved, error: error ?? "That note could not be saved." };
-        firstLine = note;
-        saved += 1;
-      }
-      if (fromSidebar && view !== "scratch" && firstLine) {
-        const opened = firstLine;
+      const { saved, error, note } = await vault.addScratchLines(lines);
+      if (!error && fromSidebar && view !== "scratch" && note) {
         setNotice({
           message: `${lines.length} notes added to Scratch`,
-          action: { label: "Open", run: () => showScratch(opened.id) },
+          action: { label: "Open", run: () => showScratch(note.id) },
         });
       }
-      return { saved, error: null };
+      return { saved, error };
     },
     [vault, view, showScratch],
   );

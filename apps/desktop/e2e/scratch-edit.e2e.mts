@@ -160,4 +160,49 @@ describe("editing a scratch note in place", { concurrency: 1 }, () => {
     const texts = (await (await Vault.open(harness.vaultRoot)).listScratch()).notes.map((n) => n.text);
     assert.ok(texts.includes("third note, rescued"));
   });
+
+  test("e and a double-click on a note being edited go back to that edit", async () => {
+    const vault = await Vault.open(harness.vaultRoot, { git: true });
+    const { id } = await vault.addScratch("as it was");
+    await card(id).dblclick();
+    await editor().waitFor({ state: "visible" });
+    await page.keyboard.type(", typed");
+    await vault.updateScratch(id, "newer, from elsewhere");
+    await page.locator(".scratch-gone pre", { hasText: "newer, from elsewhere" }).waitFor();
+
+    const focused = () => editor().evaluate((el) => el === document.activeElement);
+    await page.keyboard.press("Escape");
+    assert.equal(await focused(), false, "Esc left the box");
+    await page.keyboard.press("e");
+    await eventually("the box to have the focus", focused, Boolean);
+    assert.equal(await editor().inputValue(), "as it was, typed");
+
+    await page.keyboard.press("Escape");
+    await card(id).locator(".scratch-meta").dblclick();
+    await eventually("the box to have the focus", focused, Boolean);
+    assert.equal(await editor().inputValue(), "as it was, typed");
+    assert.equal(await textOf(id), "newer, from elsewhere", "nothing was saved over it");
+    await page.getByRole("button", { name: "Discard yours" }).click();
+    await editor().waitFor({ state: "detached" });
+  });
+
+  test("a held edit stays when the note is changed back and another is double-clicked", async () => {
+    const vault = await Vault.open(harness.vaultRoot, { git: true });
+    const { id } = await vault.addScratch("the old text");
+    const other = await vault.addScratch("another note");
+    await card(other.id).waitFor();
+    await card(id).dblclick();
+    await editor().waitFor({ state: "visible" });
+    await page.keyboard.type(", mine");
+    await vault.updateScratch(id, "newer, for a while");
+    const newer = page.locator(".scratch-gone pre", { hasText: "newer, for a while" });
+    await newer.waitFor();
+    await page.locator(".capture textarea").click();
+    await vault.updateScratch(id, "the old text");
+    await newer.waitFor({ state: "detached" });
+
+    await card(other.id).dblclick();
+    await eventually("the box to have the focus", () => editor().evaluate((el) => el === document.activeElement), Boolean);
+    assert.equal(await editor().inputValue(), "the old text, mine");
+  });
 });

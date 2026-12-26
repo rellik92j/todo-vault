@@ -5,14 +5,15 @@ import { execFile } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 
 import { assertCanCommitPart, AutoCommit } from "./auto-commit.js";
+import { FrontmatterReader } from "./frontmatter-reader.js";
 import {
   HISTORY_LOG_FORMAT,
   HISTORY_RAW_FORMAT,
-  itemIdOf,
+  itemIdsOf,
   likeliestFirst,
   parseBlobBatch,
-  parseGitLog,
   parseRawLog,
+  readGitLog,
   splitItemPath,
   type HistoryEntry,
   type HistoryPage,
@@ -54,6 +55,7 @@ import {
   type ScratchNote,
   type Status,
 } from "./schema.js";
+import { inSlices } from "./slices.js";
 import {
   addDays,
   contentHash,
@@ -4256,7 +4258,7 @@ export class Vault {
         "--",
         ...paths,
       ]);
-      const entries = parseGitLog(stdout);
+      const entries = await inSlices(readGitLog(stdout));
       return { entries: entries.slice(0, limit), hasMore: entries.length > limit };
     } catch (err) {
       let failure = err;
@@ -4541,7 +4543,7 @@ export class Vault {
 
   /** The `id` in each of these item files, undefined where none can be read. */
   private async itemIds(blobs: string[]): Promise<Map<string, string | undefined>> {
-    const decoder = new TextDecoder();
+    const reader = new FrontmatterReader();
     const ids = new Map<string, string | undefined>();
     const all = [...new Set(blobs)];
     for (let at = 0; at < all.length; at += ID_BATCH) {
@@ -4549,11 +4551,13 @@ export class Vault {
       const files = parseBlobBatch(
         await this.readGit(["cat-file", "--batch"], { input: `${batch.join("\n")}\n` }),
       );
-      for (const blob of batch) {
+      const contents = batch.map((blob) => {
         const bytes = files.get(blob);
         if (bytes === undefined) throw new VaultError(`git has no blob ${blob}`);
-        ids.set(blob, itemIdOf(decoder.decode(bytes)));
-      }
+        return bytes;
+      });
+      const found = await inSlices(itemIdsOf(contents, reader));
+      batch.forEach((blob, i) => ids.set(blob, found[i]));
     }
     return ids;
   }
@@ -4593,6 +4597,8 @@ export class Vault {
     candidates: T[],
   ): Promise<T | undefined> {
     const decoder = new TextDecoder();
+    const reader = new FrontmatterReader();
+    const idOf = async (file: Uint8Array) => (await inSlices(itemIdsOf([file], reader)))[0];
     let id: string | undefined;
     let unread: string | undefined;
     for (let at = 0; at < candidates.length; at += ID_BATCH) {
@@ -4604,21 +4610,21 @@ export class Vault {
       if (at === 0) {
         const own = files.get(blob);
         if (own === undefined) throw new VaultError(`git has no blob ${blob}`);
-        id = itemIdOf(decoder.decode(own));
+        id = await idOf(own);
       }
       const wanted = id;
       if (!wanted) return undefined;
-      const found = batch.find((c) => {
-        const bytes = files.get(c.blob);
+      for (const candidate of batch) {
+        const bytes = files.get(candidate.blob);
         if (bytes === undefined) {
-          unread = c.blob;
-          return false;
+          unread = candidate.blob;
+          continue;
         }
         // The cheap test first: YAML is only parsed where the id is in the text.
-        const text = decoder.decode(bytes);
-        return text.includes(wanted) && itemIdOf(text) === wanted;
-      });
-      if (found) return found;
+        if (decoder.decode(bytes).includes(wanted) && (await idOf(bytes)) === wanted) {
+          return candidate;
+        }
+      }
     }
     // One of these might have been it, so "no match" would be a guess.
     if (unread) throw new VaultError(`git has no blob ${unread}`);
@@ -4647,7 +4653,9 @@ export class Vault {
       const folder = folders.get(hash) ?? "";
       return p.startsWith(folder) ? p.slice(folder.length) : path.posix.relative(folder, p);
     };
-    const byHash = new Map(parseGitLog(stdout, toVaultPath).map((entry) => [entry.hash, entry]));
+    const byHash = new Map(
+      (await inSlices(readGitLog(stdout, toVaultPath))).map((entry) => [entry.hash, entry]),
+    );
 
     const entries: HistoryEntry[] = [];
     for (const commit of commits) {

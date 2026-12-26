@@ -1,6 +1,7 @@
 import path from "node:path";
 
 import type { VaultSnapshot } from "../shared/api.js";
+import { neitherOpened, stillOpen } from "../shared/switch-error.js";
 
 /** The part of `VaultService` a switch uses. */
 export interface Switchable {
@@ -57,10 +58,36 @@ export async function switchVault(
     try {
       await openWithRetry(service, () => service.open(before));
     } catch (back) {
-      throw new Error(
-        `${failed} ${path.basename(before)} could not be opened again either: ${reason(back)} Choose a folder to go on.`,
-      );
+      throw new Error(neitherOpened(failed, path.basename(before), reason(back)));
     }
-    throw new Error(`${failed} ${path.basename(before)} is still open.`);
+    throw new Error(stillOpen(failed, path.basename(before)));
+  }
+}
+
+/**
+ * Which vault the next start opens: the last one the window showed.
+ *
+ * With no vault open before, one that cannot be read stays the open one, and the
+ * window shows it by itself once it can be. Remembering it at the failure would
+ * give up a vault that worked for one that may never.
+ */
+export class LastShown {
+  private unread: string | undefined;
+
+  constructor(private readonly remember: (root: string) => Promise<void>) {}
+
+  async opened(root: string): Promise<void> {
+    this.unread = undefined;
+    await this.remember(root);
+  }
+
+  /** A switch failed, and left the vault at `root` open. */
+  failed(before: string | undefined, root: string | undefined): void {
+    if (before === undefined) this.unread = root;
+  }
+
+  /** A snapshot of the vault at `root` is on its way to the window. */
+  async shown(root: string): Promise<void> {
+    if (root === this.unread) await this.opened(root);
   }
 }

@@ -22,7 +22,9 @@ import {
   SCRATCH_DIR,
   SCRATCH_FRONTMATTER_ORDER,
 } from "./constants.js";
-import { parseFrontmatter } from "./markdown.js";
+import { FrontmatterReader } from "./frontmatter-reader.js";
+import { parseFrontmatter, type ParsedFile } from "./markdown.js";
+import { finish, type Steps } from "./slices.js";
 import { diffLines, type TextDiff } from "./text-diff.js";
 
 export interface FieldChange {
@@ -224,11 +226,32 @@ export function parseBlobBatch(bytes: Uint8Array): Map<string, Uint8Array> {
 /** The `id` in an item file, or undefined when it has none that can be read. */
 export function itemIdOf(text: string): string | undefined {
   try {
-    const { id } = parseFrontmatter(text).data;
-    return typeof id === "string" || typeof id === "number" ? String(id) : undefined;
+    return idIn(parseFrontmatter(text));
   } catch {
     return undefined;
   }
+}
+
+function idIn({ data: { id } }: ParsedFile): string | undefined {
+  return typeof id === "string" || typeof id === "number" ? String(id) : undefined;
+}
+
+/** `itemIdOf` for several files, most of them versions of one item. */
+export function* itemIdsOf(
+  files: Uint8Array[],
+  reader = new FrontmatterReader(),
+): Steps<Array<string | undefined>> {
+  const decoder = new TextDecoder();
+  const ids: Array<string | undefined> = [];
+  for (const file of files) {
+    try {
+      ids.push(idIn(yield* reader.read(decoder.decode(file))));
+    } catch {
+      ids.push(undefined);
+    }
+    yield;
+  }
+  return ids;
 }
 
 /**
@@ -458,8 +481,19 @@ export function diffFrontmatter(
  */
 export function parseGitLog(
   stdout: string,
-  toVaultPath: (path: string, hash: string) => string = (path) => path,
+  toVaultPath?: (path: string, hash: string) => string,
 ): HistoryEntry[] {
+  return finish(readGitLog(stdout, toVaultPath));
+}
+
+/**
+ * `parseGitLog` in steps, for `inSlices`. No step is longer than comparing one
+ * file's two sides, or parsing one piece of its frontmatter.
+ */
+export function* readGitLog(
+  stdout: string,
+  toVaultPath: (path: string, hash: string) => string = (path) => path,
+): Steps<HistoryEntry[]> {
   const parts = stdout.split("\0");
   const entries: HistoryEntry[] = [];
   const raw: string[] = [];
@@ -486,18 +520,20 @@ export function parseGitLog(
     i += 4;
   }
 
-  return entries.map((entry, n) => ({
-    ...entry,
-    files: parseDiff(raw[n] ?? "", (path) => toVaultPath(path, entry.hash)),
-  }));
+  const reader = new FrontmatterReader();
+  for (const [n, entry] of entries.entries()) {
+    const locate = (path: string) => toVaultPath(path, entry.hash);
+    for (const block of fileBlocks(raw[n] ?? "")) {
+      entry.files.push(yield* parseFileBlock(block, locate, reader));
+      yield;
+    }
+  }
+  return entries;
 }
 
-function parseDiff(patch: string, toVaultPath: (path: string) => string): FileChange[] {
+function fileBlocks(patch: string): string[] {
   if (!patch.trim()) return [];
-  return patch
-    .split(/^(?=diff --git )/m)
-    .filter((block) => block.startsWith("diff --git "))
-    .map((block) => parseFileBlock(block, toVaultPath));
+  return patch.split(/^(?=diff --git )/m).filter((block) => block.startsWith("diff --git "));
 }
 
 interface HunkHeader {
@@ -550,7 +586,11 @@ function headerPath(line: string): string | undefined {
   return before === stripPrefix(names.slice(half + 1)) ? before : undefined;
 }
 
-function parseFileBlock(block: string, toVaultPath: (path: string) => string): FileChange {
+function* parseFileBlock(
+  block: string,
+  toVaultPath: (path: string) => string,
+  reader: FrontmatterReader,
+): Steps<FileChange> {
   const lines = block.split("\n");
 
   let isNew = false;
@@ -651,17 +691,17 @@ function parseFileBlock(block: string, toVaultPath: (path: string) => string): F
     (kind !== "deleted" && hunkHeaders[0]!.afterStart > 1);
   if (partial) return { ...base, bodyChanged: true, unparsed: "partial" };
 
-  let before: { data: Record<string, unknown>; body: string };
-  let after: { data: Record<string, unknown>; body: string };
+  let before: ParsedFile;
+  let after: ParsedFile;
   try {
-    before = parseFrontmatter(`${beforeLines.join("\n")}\n`);
-    after = parseFrontmatter(`${afterLines.join("\n")}\n`);
+    before = yield* reader.read(`${beforeLines.join("\n")}\n`);
+    after = yield* reader.read(`${afterLines.join("\n")}\n`);
   } catch {
     return { ...base, bodyChanged: true, unparsed: "unparsable" };
   }
 
   // A note has no summary field; its title is its first line of text.
-  const titleOf = (side: { data: Record<string, unknown>; body: string }): string | undefined => {
+  const titleOf = (side: ParsedFile): string | undefined => {
     if (subject === "scratch") return noteTitle(side.body);
     const v = subject === "project" ? side.data.name : side.data.summary;
     return typeof v === "string" && v ? v : undefined;

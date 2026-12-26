@@ -3404,6 +3404,15 @@ kbd.pill {
   color: var(--text-dim);
 }
 
+.scratch-gone pre {
+  flex-basis: 100%;
+  max-height: 160px;
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .scratch-orphan {
   margin: 10px 16px 0;
   padding: 10px 12px;
