@@ -272,6 +272,9 @@ function Log({ git, project, liveKeys, onSelect }: HistoryProps): React.JSX.Elem
   useEffect(() => {
     if (page === null) {
       setReading(false);
+      // A page that failed is still wanted, unless the status that asked for it
+      // has gone: a repository was damaged, and is mended with no new commit.
+      setError(null);
       return;
     }
     let live = true;
