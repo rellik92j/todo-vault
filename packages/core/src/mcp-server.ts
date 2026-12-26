@@ -7,6 +7,7 @@ import { SCRATCH_MAX_CHARS, Vault, VaultError, type LoadResult } from "./vault.j
 import { listEveryItem } from "./every-item.js";
 import { LINK_TARGETS_MAX, linkFilter } from "./link-filter.js";
 import { buildPushPlan, loadJiraMap } from "./jira.js";
+import { isClosed } from "./constants.js";
 import { sessionStart } from "./session-start.js";
 import { itemDependencies } from "./item-dependencies.js";
 import { ADDED_COMMENT_CHARS, itemChanges } from "./item-changes.js";
@@ -231,6 +232,17 @@ function detail(item: Item): Record<string, unknown> {
   };
 }
 
+/**
+ * The payload twice, as text and as `structuredContent`, with `text` as a
+ * sentence before the first. What the model is shown differs by client:
+ *
+ *   - Claude Code 2.1.357, and VS Code 1.151.1's own chat: only the payload.
+ *   - Copilot CLI 1.0.123: the text, then the payload again.
+ *
+ * So a fact about this call goes in the payload. The sentence may only repeat
+ * it, or say what the tool's description already does. See "What a tool's
+ * reply has to say in its payload" in PLAN.md.
+ */
 function ok(payload: unknown, text?: string) {
   let body = JSON.stringify(payload, null, 2);
   let truncated = false;
@@ -1085,7 +1097,10 @@ Args:
   - on (YYYY-MM-DD, optional): defaults to today. Use it to backfill a day that was missed.
   - undo (boolean, optional): remove that date's completion instead of adding it.
 
-Returns: { ticked: { key, cadence, completions, tickedThisPeriod, ... } }
+Returns: { ticked: { key, cadence, completions, tickedThisPeriod, ..., date, recorded } }
+  - completions: only the last five, so an older date is not in it even when it is recorded.
+  - date: the day this call was about.
+  - recorded: whether the item has a completion for date now: true after a tick, false after an undo, whether or not this call changed anything. If it is missing, the server predates it; the tick did not fail.
 
 Use when: "I did the daily review", "log my weekly report as done", "tick off ACME-3",
 "I forgot to mark yesterday's run".`,
@@ -1101,14 +1116,20 @@ Use when: "I did the daily review", "log my weekly report as done", "tick off AC
   },
   guard(async ({ key, on, undo }) => {
     const date = on ?? todayIso();
-    const item = await withFreshVault(() =>
-      undo ? vault.untickItem(key, date) : vault.tickItem(key, date),
-    );
+    const { hadIt, item } = await withFreshVault(async () => {
+      // Another process can still change this before the write, so only the
+      // undo's sentence depends on it. The payload is read off the write, and
+      // an item that is not loaded is left for the write to refuse.
+      const hadIt = vault.hasItem(key) && vault.getItem(key).completions.includes(date);
+      return { hadIt, item: await (undo ? vault.untickItem(key, date) : vault.tickItem(key, date)) };
+    });
+    const undone = hadIt
+      ? `Removed ${item.key}'s completion for ${date}.`
+      : `${item.key} has no completion for ${date}.`;
+    const returns = isClosed(item.status) ? "" : `; it returns when the ${item.cadence} cadence comes round`;
     return ok(
-      { ticked: summarize(item) },
-      undo
-        ? `Removed ${item.key}'s completion for ${date}.`
-        : `${item.key} logged as done for ${date}. Status is still ${item.status}; it returns when the ${item.cadence} cadence comes round.`,
+      { ticked: { ...summarize(item), date, recorded: item.completions.includes(date) } },
+      undo ? undone : `${item.key} logged as done for ${date}. Status is still ${item.status}${returns}.`,
     );
   }),
 );
