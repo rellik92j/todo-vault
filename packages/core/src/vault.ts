@@ -524,6 +524,12 @@ export class Vault {
    * changed and does not swap what it read over the write's index (TV-84).
    */
   private writeGeneration = 0;
+  /**
+   * Bumped when a freshWrite("all") puts its read of the whole vault in the
+   * index. Only such a write re-keys or deletes, so load()'s last attempt reads
+   * everything again, rather than single items, if one ran (TV-103).
+   */
+  private wholeIndexWrites = 0;
   /** Outermost freshWrites in flight in this process, waiting on the lock or holding it. */
   private activeWrites = 0;
   /** Resolved when activeWrites drops to 0; load() waits on it. */
@@ -658,10 +664,10 @@ export class Vault {
    * if one started or ended while it was reading, it reads again. A load that
    * keeps losing that race stops retrying after a few reads: it waits for the
    * writes to finish, swaps in its last read, and then reads again from disk,
-   * under the write lock, every entry a write replaced while that read ran
-   * (rereadReplaced). Writes only ever put new objects in the maps, so an
-   * entry that is no longer the object it was when the read began is one a
-   * write touched. Neither the read's copy of such an entry nor the write's
+   * under the write lock, every entry a write replaced while that read ran, or
+   * everything if one of the writes had re-read everything (rereadReplaced).
+   * Writes only ever put new objects in the maps, so an entry that is no
+   * longer the object it was when the read began is one a write touched. Neither the read's copy of such an entry nor the write's
    * is sure to be the newer, since another process may have written it in
    * between; the file under the lock is. Every other entry, including one
    * another process changed, comes from the read. So the index left behind
@@ -679,7 +685,11 @@ export class Vault {
       // read begins, to tell afterwards which entries a write replaced.
       const before =
         !nested && attempt >= MAX_LOAD_ATTEMPTS
-          ? { items: new Map(this.items), projects: new Map(this.projects) }
+          ? {
+              items: new Map(this.items),
+              projects: new Map(this.projects),
+              wholeIndexWrites: this.wholeIndexWrites,
+            }
           : undefined;
       read = await this.readIndex({ from: nested ? "disk" : options.full ? "disk, keeping" : "changed" });
       if (nested || generation === this.writeGeneration) {
@@ -690,12 +700,12 @@ export class Vault {
         // Checked in the same synchronous run as the swap, so no write's fn
         // is left walking a map the swap replaced.
         while (this.activeWrites > 0) await this.writesSettled();
+        const all = before.wholeIndexWrites !== this.wholeIndexWrites;
         const itemKeys = replacedKeys(before.items, this.items);
         const projectsReplaced = replacedKeys(before.projects, this.projects).length > 0;
         this.swapIndex(read);
-        if (itemKeys.length || projectsReplaced) {
-          const notice = await this.rereadReplaced(itemKeys, projectsReplaced);
-          if (notice) read.notices.push(notice);
+        if (all || itemKeys.length || projectsReplaced) {
+          read = await this.rereadReplaced(read, itemKeys, projectsReplaced, all);
         }
         break;
       }
@@ -724,34 +734,81 @@ export class Vault {
    * them, so what is on disk then is the answer.
    * Items are re-read by key; projects, which are few, all at once.
    *
+   * `all` reads both folders again, for when one of the writes was a
+   * freshWrite("all") (TV-103). Such a write may be a re-key that failed and
+   * was undone, and the read may have seen the new files before they were
+   * removed. Their keys are in the index neither before nor after, so nothing
+   * would name them as replaced. Reading by key every key that only the read
+   * has is no answer: it opens `items/<KEY>.md`, so it would drop an item whose
+   * file has another name. This costs little more than going by key would, as
+   * such a write has replaced every entry in the index.
+   *
+   * Nothing that takes the lock changes the index during that second read, and
+   * that includes every project write. createItem takes none, so an item it
+   * indexes meanwhile may be missing from the read, and is put back after the
+   * swap. If `items/` cannot be listed this time, the items the writes replaced
+   * are read by key after all, since the first read's copies of them may be
+   * from before a rename or a delete.
+   *
+   * Returns what load() is to report: `read`, or the read that replaced it,
+   * since errors in the first may be about files that were on their way out.
+   *
    * If the lock cannot be had (the wait for it runs out, or the root is
    * read-only), the read stays as it was swapped in: what a plain
-   * load() would leave, and the next load() reads them again. That is returned
-   * as a notice for load() to pass on, since the caller may have waited 30 s
-   * for it. A wait that ran out does not say why: one process may have held the
+   * load() would leave, and the next load() reads them again. That is added to
+   * `read` as a notice for load() to pass on, since the caller may have waited
+   * 30 s for it. A wait that ran out does not say why: one process may have held the
    * lock throughout, or several in turn, so the notice does not either.
    * Only those two failures are taken this way (TV-90): freshWrite
    * reports the lock timeout as a VaultError, and a permission error can only
    * be the lock's mkdir, since the reads inside report theirs or skip the
    * file. Anything else is a bug or a broken vault, and load() rejects with it.
    */
-  private async rereadReplaced(itemKeys: string[], projects: boolean): Promise<string | undefined> {
+  private async rereadReplaced(
+    read: IndexRead,
+    itemKeys: string[],
+    projects: boolean,
+    all: boolean,
+  ): Promise<IndexRead> {
     try {
-      await this.freshWrite(itemKeys, async () => {
-        if (!projects) return;
-        const read = await this.readIndex({ projectsOnly: true });
-        if (!read.unlisted.projects) this.projects = read.projects;
+      // `all` is read inside rather than by freshWrite("all"), which throws if a
+      // folder cannot be listed. Here that is an error to report, as in any load.
+      return await this.freshWrite(all ? [] : itemKeys, async () => {
+        if (!all && !projects) return read;
+        const atStart = all ? new Map(this.items) : undefined;
+        const again = await this.readIndex({ projectsOnly: !all });
+        if (atStart) {
+          const byKey = again.unlisted.items ? await this.readItemFiles(itemKeys) : undefined;
+          // No await from here on, so nothing is indexed between the look and the swap.
+          const live = this.items;
+          const created = replacedKeys(atStart, live).filter((key) => !again.items.has(key));
+          this.swapIndex(again);
+          for (const key of created) {
+            const item = live.get(key);
+            if (item) this.items.set(key, item);
+          }
+          for (const [key, item] of byKey ?? []) {
+            if (item instanceof UnreadFile) continue;
+            if (item) this.items.set(key, item);
+            else this.items.delete(key);
+          }
+          return again;
+        }
+        if (!again.unlisted.projects) this.projects = again.projects;
+        return read;
       });
-      return undefined;
     } catch (err) {
       const code = ["EPERM", "EACCES", "EROFS"].find((c) => hasErrorCode(err, c));
       if (!code && !(err instanceof VaultError)) throw err;
       const why = code ? `it could not be created: ${code}` : "the wait for it ran out";
-      const what = [itemKeys.length ? `${itemKeys.length} item(s)` : "", projects ? "the projects" : ""];
-      return (
+      const what = all
+        ? ["the items", "the projects"]
+        : [itemKeys.length ? `${itemKeys.length} item(s)` : "", projects ? "the projects" : ""];
+      read.notices.push(
         `${WRITE_LOCK_DIR}: could not take the write lock (${why}), so ${what.filter(Boolean).join(" and ")} ` +
-        "written during this load may be out of date until the next one"
+          "written during this load may be out of date until the next one",
       );
+      return read;
     }
   }
 
@@ -935,8 +992,10 @@ export class Vault {
             scope.unread.set(own, new UnreadFile(`items/${name}: ${readFailure(error)}`));
           }
           // Swapped and then fn started with no await between, as below.
-          if (keys === "all") this.swapIndex(read);
-          else this.projects = read.projects;
+          if (keys === "all") {
+            this.swapIndex(read);
+            this.wholeIndexWrites++;
+          } else this.projects = read.projects;
           return await this.recorded(fn);
         }
         const fresh = await this.readItemFiles(typeof keys === "function" ? await keys() : keys);
@@ -5187,8 +5246,7 @@ const MAX_KEY_ATTEMPTS = 20;
 /**
  * How many times load() reads the vault when a write in this process keeps
  * overlapping its read. The last read is kept rather than thrown away, and
- * the entries the writes touched are read again under the lock
- * (rereadReplaced).
+ * what the writes touched is read again under the lock (rereadReplaced).
  */
 const MAX_LOAD_ATTEMPTS = 3;
 
