@@ -109,7 +109,8 @@ typed list of its members; by name, they are:
   `removeScratch`, `listTrashedScratch`, `promoteScratch`, `restoreScratch`.
 - projects: `createProject`, `updateProject`, `moveProject`, `hideProject`,
   `unhideProject`.
-- Jira and history: `saveJiraMap`, `markPushed`, `turnOnHistory`.
+- Jira and history: `saveJiraMap`, `markPushed`, `turnOnHistory` (see `git.fault`
+  under [Snapshots and changes](#snapshots-and-changes)).
 
 The source also exports these types, which `host.d.cts` carries:
 `VaultServiceOptions`, `VaultSnapshot`, `ProjectSummary`, `AgendaView`,
@@ -150,8 +151,28 @@ From the release after v0.13.1 (TV-105):
   asks for.
 - **`git.lastCommit` is remembered while the newest commit's full hash stays the
   same**, from the release after v0.16.0 (TV-120), so a `git replace` of that commit,
-  a change in the length of short hashes, or its parent or tree going missing shows
+  a change in the length of short hashes, or its parent going missing shows
   only after the next commit or once the vault is opened again.
+- **`git.fault` says why git cannot read the repository**, from the release after
+  v0.16.0 (TV-141), in the words `getHistory` rejects with. It is there when git
+  refuses the repository (another owner, a bad config, a damaged `.git`), when the
+  newest commit or its top folder cannot be read, and when the vault's folder is
+  gone. The key is left out otherwise, also for a vault with no repository or no
+  commits yet. `git.healthy` is `false` with a fault, though git may still commit.
+  `git.isRepo` is `false` for a refused repository, as before, so look at `fault`
+  first: without it, `isRepo: false` means that there is none. The two kinds of
+  damage named under [`getHistory`](#gethistoryquery) read as a normal case here
+  too. Before this, a damaged repository read as healthy, and a refused one as no
+  repository.
+- **`turnOnHistory` rejects when there is a fault**, from the same release, with the
+  reason and the vault's folder in the message, and changes nothing. Before, it could
+  run `git init` over a repository that git could not read and start a second history
+  there. It also refuses some that this mended, such as an empty `.git` folder. And
+  it refuses a vault with no `.git` of its own inside a larger repository that git
+  refuses or cannot read. Before, that vault got a repository of its own there, but
+  the larger one may hold its history, which a new one would cut it off from.
+- **`git.ignored` is right for a vault opened through a junction**, from the same
+  release. It was always `false` there.
 
 #### Opening another vault
 

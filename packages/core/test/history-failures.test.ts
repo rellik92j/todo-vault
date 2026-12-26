@@ -174,6 +174,32 @@ test("a branch whose ref is lost is not taken for one without commits", async ()
   assert.deepEqual(await vault.history(), { ...EMPTY, noHistory: "no-commits" });
 });
 
+test("a first commit that lands while the history is read is in it, in every view", async () => {
+  for (const query of VIEWS) {
+    const dir = await tmp();
+    await initRepo(dir);
+    const vault = await Vault.init(dir);
+    await vault.createProject({ key: "SA", name: "Sessions" });
+    await vault.createItem({ project: "SA", summary: "Recorded" });
+    const inner = vault as unknown as { readGit: (args: string[], options?: object) => Promise<Buffer> };
+    const readGit = inner.readGit.bind(vault);
+    let landed = false;
+    inner.readGit = async (args, options) => {
+      // `git log` has said by now that there are no commits.
+      if (args[0] === "symbolic-ref" && !landed) {
+        landed = true;
+        await git(dir, "add", "-A");
+        await git(dir, "commit", "-q", "-m", "First");
+      }
+      return readGit(args, options);
+    };
+    const page = await vault.history(query);
+    assert.ok(landed);
+    assert.deepEqual(page.entries.map((entry) => entry.subject), ["First"], JSON.stringify(query));
+    assert.equal("noHistory" in page, false);
+  }
+});
+
 test("a look for the branch's log that fails is a failure, not an empty page", async () => {
   const vault = await Vault.init(await tmp());
   const fail = (stderr: string) =>

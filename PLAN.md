@@ -4282,6 +4282,15 @@ child from another project too, since the parent rules allow that. Refusing for
 those would let one broken file stop moves everywhere, so they stop a move only
 if a `parent:` line in them names an item being moved.
 
+**Trashing an item refuses by the move's rule, though a trashed parent can be
+restored (TV-122).** Only reporting the file was the alternative. But the desktop
+app and an embedder get a delete's result as a list of trashed items, with no
+place for a report, so there it would have stayed silent. The check runs before
+the question of `cascade`, or the app would offer a cascade and then drop its
+refusal. Hiding a project counts an unreadable item as open unless its
+frontmatter still says that it is closed, because a finished project should not
+be stuck in the sidebar over a bad `estimate`.
+
 **References in an unreadable file are reported, not fixed.** The file cannot be
 rewritten safely, and refusing would hold up a re-key for a file in some other
 project. What the re-key passed over is named in its result if it mentions an
@@ -6478,8 +6487,8 @@ edit in the app takes two: the reply, and the watcher's reload. Once a load read
 only what had changed (TV-105), that was most of what an edit waited for.
 
 **One question first, then only what its answer calls for.** One `rev-parse` gives
-the repository's root, whether the vault is that root, and the full hash of the
-newest commit. `check-ignore` runs only for a vault inside a larger repository,
+the repository's root, the vault's place in it, and the full hashes of the newest
+commit and, since TV-141, its tree. `check-ignore` runs only for a vault inside a larger repository,
 since git never ignores a root. `log -1` runs only for a hash not seen the time
 before. `git --version` runs only when git gave no answer at all. So an unchanged
 vault costs one process, and an edit three where it was eight.
@@ -6496,7 +6505,7 @@ then hide it.
 is, so they show only after the next commit, or once the vault is opened again.
 `git replace` can give the newest commit another subject or date. The length of a
 short hash can change, by `core.abbrev` or as the repository grows; the old one still
-names the same commit. And the newest commit's parent or tree can go missing after it
+names the same commit. And the newest commit's parent can go missing after it
 was remembered: `log -1` would fail and report no last commit, but does not run, so
 `HEAD^{commit}` shows only damage to that commit itself. Asking for the replace refs
 and the short hash in the first read would catch the first two, still in one process,
@@ -6520,6 +6529,84 @@ else's.
 **Tests.** `git-status.test.ts` lets git log its own starts (`GIT_TRACE2_EVENT`) and
 compares every answer with the four old commands. `git-processes.test.ts` in host
 counts a whole edit.
+
+## A repository git cannot read is a fault ✅ built
+
+TV-141. `gitStatus()` took every error for a normal state. A repository that git
+refuses (another owner, a bad config, no `HEAD`) was "not a repository", and one whose
+newest commit could not be read was healthy without commits. The app offered **Turn on
+history** for the first kind, and where `HEAD` was missing its `git init` worked: it
+started a second history on another branch.
+
+**One optional field.** `fault` says why, and is left out when there is nothing to say,
+since SessionsAI embeds this result. `isRepo` stays false for a refused repository,
+because there is no `repoRoot` to go with a true. `lastError` stays what the last
+auto-commit said.
+
+**One place decides.** `history()` already told "no repository" and "no commits yet"
+from a failure (TV-114). `whyUnread()` is that decision, and both use it, so the
+status and the History view cannot disagree. It also finds the branch whose ref is
+lost, about which git says "does not have any commits yet". That costs a repository
+without commits four processes a snapshot instead of two, until its first one.
+
+**The newest commit's tree is asked for in the first read.** `git log` works without
+it, so a status that relied on `log` never showed it, before TV-120 either, and the
+next commit fails. A tree that the first read does not find is asked for once more by
+`ls-tree`, for git's reason. An unchanged healthy vault still costs one process.
+
+**The parents are not asked for.** A missing one makes `git log` fail, so a vault opened
+in that state gets a fault, and one already open sees it late (above). Writes are still
+committed then, and the fault goes at the next one while the history stays broken, so
+asking at every snapshot would say little. For the same reason `healthy: false` with a
+fault does not always mean that a write would not be committed, and the CLI says "may".
+
+**Turning history on throws over a fault,** before it asks for a name or writes anything.
+The rule is one: never `git init` over a repository that git refused to read. It also
+refuses an empty `.git` folder and a `core.bare` one, which `git init` used to mend, as
+guessing which are safe is how the second history came about. It is a throw rather than
+a new `outcome`, because callers switch over those and already show an error's message.
+It throws too when the repository is a larger one around a vault with no `.git` of its
+own. `git init` would not touch that one, but it may hold the vault's history, and a new
+repository would cut the vault off from it.
+
+**A bare repository around the vault is not a fault.** With `project/.bare`, its
+worktrees and the vault side by side, git says "this operation must be run in a work
+tree" in the vault. Nothing is damaged, and git could not commit the vault there, so
+it can have a repository of its own. The same message about the vault's own `.git` is a
+wrong `core.bare`, and stays a fault.
+
+**The first commit can land during a status.** `git log` says there are no commits, the
+commit is made, and then the branch's log is there, just as when a ref is lost. So
+before a branch counts as lost, `HEAD^{commit}` is asked for once more, and if it is
+there the read is done again. `history()` had the same gap.
+
+**The ignore rules are asked about by the folder's path in the repository,** as
+`:(top)path`. By its path on disk, git calls a vault opened through a junction "outside
+repository", which read as "not ignored". `check-ignore .` was not the answer: with
+`v/*` and `!v/items` it says "ignored" of a vault whose items are committed. The short
+form `:/` fails for folders named `-dash`, `#h` or `!bang`. `GIT_LITERAL_PATHSPECS` and
+the three like it are left out of that command's environment, since `check-ignore` fails
+with any of them.
+
+**A git that was killed is asked again,** as in TV-120, and is a fault only when that
+fails too.
+
+**Not seen.** A vault without its own `.git`, inside a larger repository whose `HEAD` is
+missing, still reads as "not a repository", as in `history()`: git says the same for
+both. Damage below the top folder of the newest commit shows only when a write or a
+history read meets it. A corrupt `.git/index`, and a branch ref that names a tree
+instead of a commit, read as healthy. On Windows a `check-ignore` that another process ended exits as
+if it had said "not ignored".
+
+**Two new branches read as lost.** `history()` has had this since TV-114, both are rare,
+and the first commit clears it. One is made by `git checkout -l --orphan` with
+`core.logAllRefUpdates=false`, which starts an empty log. The other is an orphan branch
+on Windows whose name differs only in case from one that is in `packed-refs`, as the
+other's log file is found under both names.
+
+**Tests.** `git-status-faults.test.ts` damages a repository in each of these ways, looks
+at it from an open vault and a reopened one, and mends it. The process counts and the
+killed gits are in `git-status.test.ts`.
 
 ## A late commit reaches the history on screen ✅ built
 

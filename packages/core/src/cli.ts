@@ -305,11 +305,11 @@ async function recordImport(
   return { lines };
 }
 
-/** After a re-key or a project delete: the files it could not read, and why they matter. */
-function notePassedOver(files: string[] | undefined, why: string): void {
+/** After a re-key, a delete or a hide: the files it could not read, and why they matter. */
+function notePassedOver(files: string[] | undefined, why: string, out: NodeJS.WriteStream = process.stdout): void {
   if (!files) return;
-  process.stdout.write(`Note: these item files could not be read and ${why}:\n`);
-  for (const file of files) process.stdout.write(`  ${file}\n`);
+  out.write(`Note: these item files could not be read and ${why}:\n`);
+  for (const file of files) out.write(`  ${file}\n`);
 }
 
 /** What `vault history` says about an empty page. */
@@ -564,11 +564,13 @@ async function main(): Promise<void> {
         case "hide": {
           const key = _[2];
           if (!key) throw new VaultError("Usage: vault project hide KEY");
-          const hidden = await vault.hideProject(key);
+          let passedOver: string[] | undefined;
+          const hidden = await vault.hideProject(key, { onPassedOver: (files) => (passedOver = files) });
           process.stdout.write(
             `Hid project ${hidden.key}. It is still here and still listed by 'vault projects' — ` +
               `only the desktop app's sidebar drops it. Undo with: vault project unhide ${hidden.key}\n`,
           );
+          notePassedOver(passedOver, "may be open work in this project");
           return;
         }
 
@@ -885,9 +887,15 @@ async function main(): Promise<void> {
     case "delete": {
       const key = _[1];
       if (!key) throw new VaultError("Usage: vault delete KEY [--cascade]");
-      const results = await vault.deleteItem(key, { cascade: flags.cascade === true });
+      let passedOver: string[] | undefined;
+      const results = await vault.deleteItem(key, {
+        cascade: flags.cascade === true,
+        onPassedOver: (files) => (passedOver = files),
+      });
+      const whyNamed = "may be a child of what was trashed";
       if (asJson) {
         process.stdout.write(`${JSON.stringify(results, null, 2)}\n`);
+        notePassedOver(passedOver, whyNamed, process.stderr);
         return;
       }
       for (const r of results) {
@@ -899,6 +907,7 @@ async function main(): Promise<void> {
           process.stdout.write(`  warning: ${source} still links to ${r.key}\n`);
         }
       }
+      notePassedOver(passedOver, whyNamed);
       process.stdout.write(`\nRecover with: vault restore ${path.basename(results[0].trashedTo)}\n`);
       return;
     }
@@ -938,7 +947,11 @@ async function main(): Promise<void> {
       }
       process.stdout.write(`auto-commit  ${status.enabled ? "requested" : "off (no --git, and VAULT_GIT is not 1)"}\n`);
       process.stdout.write(`git present  ${status.gitAvailable ? "yes" : "no"}\n`);
-      process.stdout.write(`is a repo    ${status.isRepo ? "yes" : `no — run: git init ${vault.root}`}\n`);
+      const noRepo = status.fault === undefined ? `no — run: git init ${vault.root}` : "unreadable";
+      process.stdout.write(`is a repo    ${status.isRepo ? "yes" : noRepo}\n`);
+      if (status.fault !== undefined) {
+        process.stdout.write(`cannot read  ${status.fault}\n`);
+      }
       if (status.repoRoot) {
         const nested = status.repoRoot !== vault.root ? "  (the vault is nested inside it)" : "";
         process.stdout.write(`history in   ${status.repoRoot}${nested}\n`);
@@ -956,7 +969,11 @@ async function main(): Promise<void> {
         `\n${
           status.healthy
             ? "Writes are being committed. Undo is available."
-            : "Writes are NOT being committed. Deletes are still recoverable from .trash."
+            : status.fault !== undefined
+              ? // Git may still commit on top of what it cannot read, so neither is certain.
+                "Git cannot read this repository, so writes may not be committed and there may be no undo. " +
+                "Deletes are still recoverable from .trash."
+              : "Writes are NOT being committed. Deletes are still recoverable from .trash."
         }\n`,
       );
       if (!status.healthy) process.exitCode = 1;
