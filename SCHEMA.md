@@ -956,7 +956,8 @@ extension, and the CLI. The defences:
 - **Git.** With `--git`, every write is committed. Last-write-wins is fine when
   every previous version is one `git revert` away.
 - **A commit holds what its write touched (TV-95).** That is every file the write
-  created, changed, moved or deleted, and no other. A hand edit, a file the user
+  created, changed, moved or deleted, and no other, with one exception given
+  below. A hand edit, a file the user
   has staged, and, for a vault inside a larger repository, everything outside
   the vault's folder stay as they were. A hand edit in a file the write also
   changes goes in with it, since the file is committed as it is on disk. So
@@ -974,14 +975,21 @@ extension, and the CLI. The defences:
   earlier write". A write that failed partway, and could not be undone, is
   committed as "Record a write that did not finish".
 
+  The exception is the other half of an item's move, trash or restore that was
+  never committed. A write that then touches the item's new file also commits
+  the removal of its old one, and the reverse. The `id` in the two files has to
+  be the same. Without this the item would lose its history from before the
+  move, since that is followed by finding both files in one commit. Any other
+  item file removed by hand stays uncommitted, and so do the item's attachments.
+
   Two commits take the whole vault folder, though nothing outside it. One is
   **turning on history**, which is a snapshot. The other is the **first commit in a
   repository that has none**, since someone who ran `git init` by hand expects
   the items already there to be in it.
 
-  While a merge or a cherry-pick is unfinished, writes land and are not
-  committed: git will not commit some files and not others then. `gitStatus()`
-  says so, and they are committed once it is over. When another git process
+  While a merge, a cherry-pick or a revert is unfinished, writes land and are
+  not committed. Git refuses to commit some files and not others during the
+  first two, and forgets a revert if anything is committed. `gitStatus()` says so, and they are committed once it is over. When another git process
   holds `index.lock`, a commit tries again for up to 3 seconds. After it has
   waited that long in vain, later commits in the process try once, until one
   works, because most commits are made while holding the write lock above.

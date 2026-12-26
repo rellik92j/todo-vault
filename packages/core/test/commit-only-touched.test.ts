@@ -448,6 +448,123 @@ test("no git is left running after a write whose commit failed", async () => {
   }
 });
 
+test("a write during an unfinished revert is not committed, so the revert can go on", async () => {
+  const vault = await gitVault();
+  const dir = vault.root;
+  await vault.createItem({ project: "ACME", summary: "One" });
+  for (const text of ["First\n", "Second\n", "Third\n"]) {
+    await fs.writeFile(inVault(vault, "PROTOCOL.md"), text);
+    await git(dir, "add", "PROTOCOL.md");
+    await git(dir, "commit", "-qm", text.trim());
+  }
+  await assert.rejects(git(dir, "revert", "--no-edit", "HEAD~1"));
+
+  await vault.addComment("ACME-1", "Said");
+  assert.equal((await subjects(dir))[0], "Third");
+  assert.deepEqual(await uncommitted(dir), [" M items/ACME-1.md", "UU PROTOCOL.md"]);
+  assert.match((await vault.gitStatus()).lastError ?? "", /revert/);
+
+  await fs.writeFile(inVault(vault, "PROTOCOL.md"), "Reverted\n");
+  await git(dir, "add", "PROTOCOL.md");
+  await git(dir, "-c", "core.editor=true", "revert", "--continue");
+  await vault.addScratch("A note");
+  assert.deepEqual((await subjects(dir)).slice(0, 3), [CATCH_UP_SUBJECT, "Add scratch note", 'Revert "Second"']);
+  assert.deepEqual(await uncommitted(dir), []);
+});
+
+// ------------------------------------------- history through an uncommitted move
+
+/** The subjects in an item's own history, newest first. */
+const historyOf = async (vault: Vault, key: string): Promise<string[]> =>
+  (await vault.history({ key })).entries.map((e) => e.subject);
+
+/** Run writes that git is kept from committing. */
+async function withGitHeld(vault: Vault, write: () => Promise<unknown>): Promise<void> {
+  await fs.writeFile(indexLock(vault), "");
+  await write();
+  await fs.rm(indexLock(vault));
+  assert.match((await vault.gitStatus()).lastError ?? "", /index\.lock/);
+}
+
+test("an item keeps its history when the commit of its move failed and the next write is to it", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "ACME", summary: "One" });
+  await vault.addAttachment("ACME-1", await outsideFile("a.txt"));
+  await withGitHeld(vault, () => vault.moveItemsToProject("ACME-1", "OPS"));
+
+  await vault.addComment("OPS-1", "Said");
+  assert.deepEqual(await historyOf(vault, "OPS-1"), ["Comment on OPS-1", "Attach a.txt to ACME-1", "Add ACME-1: One"]);
+  assert.deepEqual(await uncommitted(vault.root), []);
+});
+
+test("every item keeps its history when the commit of a project rename failed", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "ACME", summary: "One" });
+  await vault.createItem({ project: "ACME", summary: "Two" });
+  await withGitHeld(vault, () => vault.renameProject("ACME", "NEW"));
+
+  await vault.addComment("NEW-1", "Said");
+  assert.deepEqual(await historyOf(vault, "NEW-1"), ["Comment on NEW-1", "Add ACME-1: One"]);
+  assert.deepEqual(await historyOf(vault, "NEW-2"), [CATCH_UP_SUBJECT, "Add ACME-2: Two"]);
+  assert.deepEqual(await uncommitted(vault.root), []);
+});
+
+test("an item keeps its history when it was moved with git off", async () => {
+  const { outer, vault, theirs } = await outerRepo();
+  await vault.createProject({ key: "ACME", name: "Acme" });
+  await vault.createProject({ key: "OPS", name: "Ops" });
+  await vault.createItem({ project: "ACME", summary: "One é" });
+  await vault.createItem({ project: "ACME", summary: "Two" });
+  const off = await Vault.open(vault.root);
+  await off.moveItemsToProject("ACME-1", "OPS");
+  await off.moveItemsToProject("ACME-2", "OPS");
+
+  await vault.load();
+  await vault.addComment("OPS-1", "Said");
+  assert.deepEqual(await committed(outer), ["my vault/items/ACME-1.md", "my vault/items/OPS-1.md"]);
+  assert.deepEqual(await historyOf(vault, "OPS-1"), ["Comment on OPS-1", "Add ACME-1: One é"]);
+
+  // The other one is still as it was left, and keeps its history when its turn comes, here on its way to the trash.
+  const left = (await uncommitted(outer)).filter((line) => !theirs.includes(line));
+  assert.deepEqual(left, [' D "my vault/items/ACME-2.md"', ' M "my vault/.counters.json"', '?? "my vault/items/OPS-2.md"']);
+  await vault.deleteItem("OPS-2");
+  await vault.restoreItem((await vault.listTrash())[0].file);
+  assert.deepEqual(await historyOf(vault, "OPS-2"), ["Restore OPS-2 from trash", "Trash OPS-2", "Add ACME-2: Two"]);
+});
+
+test("an item keeps its history when git-off writes moved it again after a failed commit", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "ACME", summary: "One" });
+  await withGitHeld(vault, () => vault.moveItemsToProject("ACME-1", "OPS"));
+  const off = await Vault.open(vault.root);
+  await off.renameProject("OPS", "NEW");
+
+  // This process knows only ACME-1 and OPS-1, and commits those after its next write.
+  await vault.addScratch("A note");
+  assert.equal((await subjects(vault.root))[0], CATCH_UP_SUBJECT);
+  await vault.load();
+  await vault.addComment("NEW-1", "Said");
+  assert.deepEqual(await historyOf(vault, "NEW-1"), ["Comment on NEW-1", CATCH_UP_SUBJECT, "Add ACME-1: One"]);
+});
+
+test("an item file deleted by hand stays uncommitted when another item's file is new", async () => {
+  const vault = await gitVault();
+  for (const summary of ["One", "Two", "Three"]) await vault.createItem({ project: "ACME", summary });
+  await fs.rm(vault.itemPath("ACME-1"));
+  // And a copy made by hand, with the id of an item whose own move is whole.
+  const two = await fs.readFile(vault.itemPath("ACME-2"), "utf8");
+  await fs.writeFile(vault.itemPath("COPY-9"), two.replaceAll("ACME", "COPY").replace("COPY-2", "COPY-9"));
+  const byHand = [" D items/ACME-1.md", "?? items/COPY-9.md"];
+  await vault.load();
+
+  await vault.createItem({ project: "ACME", summary: "Four" });
+  assert.deepEqual(await committed(vault.root), [".counters.json", "items/ACME-4.md"]);
+  assert.deepEqual(await uncommitted(vault.root), byHand);
+  await vault.moveItemsToProject("ACME-2", "OPS");
+  assert.deepEqual(await committed(vault.root), [".counters.json", "items/ACME-2.md", "items/OPS-1.md"]);
+  assert.deepEqual(await uncommitted(vault.root), byHand);
+});
+
 // ---------------------------------------------------------- writes that fail
 
 /** Fail `fs.rename` where `when` says so. */

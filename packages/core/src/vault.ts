@@ -4103,8 +4103,7 @@ export class Vault {
       this.autoCommit.caughtUp();
       return { outcome: "done", commit: { hash, subject } };
     } catch (err) {
-      const stderr = (err as { stderr?: string }).stderr?.trim();
-      const detail = stderr || (err instanceof Error ? err.message : String(err));
+      const detail = gitStderr(err).trim() || (err instanceof Error ? err.message : String(err));
       throw new VaultError(`History could not be turned on: ${detail.split("\n")[0]}`);
     }
   }

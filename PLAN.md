@@ -6351,6 +6351,16 @@ files kept in `.git` would have closed that gap, at the price of one more file
 write in every vault write. The file itself is right, so the gap was accepted, and
 TV-148 is to report it.
 
+**A move is the exception, because its history could not be repaired later.** The
+review found this. A move leaves two files, and a later write touches only the
+new one. Committing that alone put the two halves in different commits, or left
+the old one out for good, and an item's history is followed through a move by
+finding both in one commit. It then began at the later write. So when a commit has
+one half and git reports the other as uncommitted, it takes that too, matched by
+`id` as the reader does. It works in both directions: after a failed commit, another
+process with git off can move the item on, and then the first one holds only the
+removal.
+
 **Two commits still take the whole vault folder:** turning on history, which is a
 snapshot, and the first commit in an empty repository. Without the second, someone
 who ran `git init` by hand would have had none of the existing items in history.
@@ -6364,7 +6374,9 @@ for its turn. So after one full wait, a process tries once per commit until one
 works.
 
 **A merge is checked for before anything is staged.** Git would refuse the commit
-anyway, but only after the new files had been staged into the user's merge.
+anyway, but only after the new files had been staged into the user's merge. A
+revert is checked for as well: git makes the commit, but `git revert --continue`
+no longer works after it.
 
 **Tests.** `commit-only-touched.test.ts`. Its "every write leaves a clean vault
 clean" runs every public write method and is what catches one that records
