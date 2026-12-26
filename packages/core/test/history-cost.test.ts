@@ -111,6 +111,7 @@ const LAYOUTS: Record<string, string> = {
   "not a mapping": file("- a\n- b"),
   "a document marker inside": file("a: 1\n...\nb: 2"),
   "a tab at the margin": file("a:\n\tb: 1"),
+  "a tab on an otherwise blank line of a list": file("labels:\n  - |\n  \t\n  - b"),
   "indented fields": file("  a: 1\n  b: 2"),
   "dates, numbers and tags": file("a: 2026-01-01\nb: 0x10\nc: !!str 1\nd: 1.0"),
 };

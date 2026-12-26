@@ -131,7 +131,7 @@ function cutFields(yaml: string): Field[] | undefined {
       // An entry's other lines are deeper than its dash, or blank.
       else if (
         entries.length === 0 ||
-        (!yaml.startsWith("    ", at) && yaml.slice(at, next).trim() !== "")
+        (!yaml.startsWith("    ", at) && !/^ *\n?$/.test(yaml.slice(at, next)))
       ) {
         entries = undefined;
       }
