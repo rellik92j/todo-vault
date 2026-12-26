@@ -938,7 +938,11 @@ async function main(): Promise<void> {
       }
       process.stdout.write(`auto-commit  ${status.enabled ? "requested" : "off (no --git, and VAULT_GIT is not 1)"}\n`);
       process.stdout.write(`git present  ${status.gitAvailable ? "yes" : "no"}\n`);
-      process.stdout.write(`is a repo    ${status.isRepo ? "yes" : `no — run: git init ${vault.root}`}\n`);
+      const noRepo = status.fault === undefined ? `no — run: git init ${vault.root}` : "unreadable";
+      process.stdout.write(`is a repo    ${status.isRepo ? "yes" : noRepo}\n`);
+      if (status.fault !== undefined) {
+        process.stdout.write(`cannot read  ${status.fault}\n`);
+      }
       if (status.repoRoot) {
         const nested = status.repoRoot !== vault.root ? "  (the vault is nested inside it)" : "";
         process.stdout.write(`history in   ${status.repoRoot}${nested}\n`);
@@ -956,7 +960,11 @@ async function main(): Promise<void> {
         `\n${
           status.healthy
             ? "Writes are being committed. Undo is available."
-            : "Writes are NOT being committed. Deletes are still recoverable from .trash."
+            : status.fault !== undefined
+              ? // Git may still commit on top of what it cannot read, so neither is certain.
+                "Git cannot read this repository, so writes may not be committed and there may be no undo. " +
+                "Deletes are still recoverable from .trash."
+              : "Writes are NOT being committed. Deletes are still recoverable from .trash."
         }\n`,
       );
       if (!status.healthy) process.exitCode = 1;

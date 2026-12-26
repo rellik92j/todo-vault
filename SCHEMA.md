@@ -421,7 +421,8 @@ all — recovery that depends on it would be recovery that quietly is not there.
 A trashed file is on disk either way, and `restoreItem` puts it back. Use
 `gitStatus()` to check whether history is actually accruing; it reports the repo
 the vault commits into and whether that repo ignores the vault, because being
-*inside* a repo is not the same as being tracked by it.
+*inside* a repo is not the same as being tracked by it. When git cannot read that
+repo, or its newest commit, `fault` says why.
 
 Deleting refuses to orphan children unless `cascade` is passed — a dangling
 parent is invisible in every view and only surfaces when `doctor` runs. Items

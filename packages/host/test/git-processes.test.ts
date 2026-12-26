@@ -46,7 +46,7 @@ test("an edit starts one git for each snapshot and one for its new commit, besid
     const snapshots = count("--show-toplevel");
     assert.ok(snapshots >= 2, started.join("\n"));
     assert.equal(count(" log -1 "), 1, "the new commit is read once");
-    const commit = ["--show-prefix", " status ", " commit "];
+    const commit = ["rev-parse --show-prefix", " status ", " commit "];
     for (const step of commit) assert.equal(count(step), 1, step);
     assert.equal(started.length, snapshots + 1 + commit.length, started.join("\n"));
   } finally {
