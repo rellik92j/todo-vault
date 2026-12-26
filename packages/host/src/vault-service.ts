@@ -633,9 +633,7 @@ export class VaultService extends EventEmitter {
       hidden: project.status === "archived",
     }));
 
-    const trash = await vault.listTrash();
     const scratch = await vault.listScratch();
-    const trashedNotes = await vault.listTrashedScratch();
 
     return {
       root: vault.root,
@@ -648,7 +646,8 @@ export class VaultService extends EventEmitter {
       scratch: scratch.notes,
       git: await vault.gitStatus(),
       // Notes count too: the sidebar's Trash button is one promise about everything that left.
-      trashCount: trash.length + trashedNotes.length,
+      // Counted by name, since listing the trash reads every file in it (TV-170).
+      trashCount: await vault.countTrash(),
       loadedAt: new Date().toISOString(),
     };
   }
