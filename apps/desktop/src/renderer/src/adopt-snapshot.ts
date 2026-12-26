@@ -1,5 +1,10 @@
 import type { VaultSnapshot } from "@shared/api";
 
+/** Whether `now` is another opening of a vault than `before`, so that a switch has happened. */
+export function hasMovedOn(before: VaultSnapshot | null, now: VaultSnapshot | null): boolean {
+  return now !== null && (now.root !== before?.root || now.opening !== before.opening);
+}
+
 /**
  * Which snapshot the window shows, when `incoming` arrives and `shown` is up.
  *

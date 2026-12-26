@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { SPLIT_MAX_LINES, normalizePaste, remainingAfter, splitPaste } from "../src/renderer/src/paste.js";
+import {
+  SPLIT_MAX_LINES,
+  normalizePaste,
+  remainingAfter,
+  splitPaste,
+  splitStopped,
+  textRemainingAfter,
+} from "../src/renderer/src/paste.js";
 
 test("plain lines are offered as one note each, trimmed", () => {
   assert.deepEqual(splitPaste("Call the plumber\nOrder printer toner \n  Book dentist"), [
@@ -66,4 +73,33 @@ test("after a split stops part-way only the unsaved lines are left", () => {
   assert.deepEqual(remainingAfter(lines, 2), ["a", "b", "c"], "d and e were saved first");
   assert.deepEqual(remainingAfter(lines, 5), []);
   assert.deepEqual(remainingAfter(lines, 9), [], "never negative");
+});
+
+test("the box keeps the same lines the question does, as they were pasted", () => {
+  const text = "a\n\n  b\nc\n\nd\n";
+  for (const saved of [0, 1, 2, 3]) {
+    assert.deepEqual(
+      textRemainingAfter(text, saved).split("\n").map((line) => line.trim()).filter(Boolean),
+      remainingAfter(splitPaste(text)!, saved),
+    );
+  }
+  assert.equal(textRemainingAfter(text, 0), text);
+  assert.equal(textRemainingAfter(text, 2), "a\n\n  b\n");
+  assert.equal(textRemainingAfter(text, 3), "a\n", "one line break, not the blank line too");
+  assert.equal(textRemainingAfter("a\nb", 1), "a", "none was pasted after the last line");
+  assert.equal(textRemainingAfter("a\nb\n  ", 1), "a\n");
+  assert.equal(textRemainingAfter(text, 9), "");
+});
+
+test("a split that stopped says how far it got, and only then", () => {
+  const stopped = { message: "It broke.", otherVault: false, saved: 0, total: 6, root: "C:\\Vaults\\Home" };
+  assert.equal(splitStopped(stopped), "It broke.");
+  assert.equal(
+    splitStopped({ ...stopped, saved: 5 }),
+    "It broke. (5 of 6 lines were added to Home.) The other line is still in the box there.",
+  );
+  assert.equal(
+    splitStopped({ ...stopped, saved: 2, otherVault: true }),
+    "2 of the 6 pasted lines were added to Home before another vault was opened. The other 4 lines are still in the box there.",
+  );
 });

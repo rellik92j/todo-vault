@@ -66,7 +66,7 @@ import { closeWithin } from "./close-within.js";
 import { openAttachmentRefusal, openPathRefusal } from "./open-path-check.js";
 import { APP_NAME } from "../shared/app-name.js";
 import { OtherVaultError, assertOpenVault } from "./vault-guard.js";
-import { switchVault } from "./vault-switch.js";
+import { LastShown, switchVault } from "./vault-switch.js";
 
 const service = new VaultService();
 let mainWindow: BrowserWindow | undefined;
@@ -171,6 +171,15 @@ function handleVault<A extends unknown[], T>(
 /** Set while a vault is being opened, so that a push does not start in the middle of it. */
 let switching = false;
 
+const lastShown = new LastShown(rememberVault);
+
+/** Not worth failing a snapshot for: the vault is open and on screen without it. */
+function noteShown(snapshot: VaultSnapshot): void {
+  lastShown.shown(snapshot.root).catch((err: unknown) => {
+    console.error("[main] could not remember the vault:", err);
+  });
+}
+
 /**
  * Every way the window opens a vault comes through here: one at a time, not
  * during a Jira push, and remembered for the next launch.
@@ -181,10 +190,14 @@ async function openInstead(open: () => Promise<VaultSnapshot>): Promise<VaultSna
   }
   if (switching) throw new Error("Another vault is being opened already.");
   switching = true;
+  const before = service.root;
   try {
     const snapshot = await switchVault(service, open);
-    await rememberVault(snapshot.root);
+    await lastShown.opened(snapshot.root);
     return snapshot;
+  } catch (err) {
+    lastShown.failed(before, service.root);
+    throw err;
   } finally {
     switching = false;
   }
@@ -327,9 +340,12 @@ async function suggestedVault(): Promise<string | null> {
 }
 
 function registerHandlers(): void {
-  handle<[], MaybeSnapshot>(CHANNELS.getSnapshot, async () =>
-    service.isOpen ? await service.snapshot() : null,
-  );
+  handle<[], MaybeSnapshot>(CHANNELS.getSnapshot, async () => {
+    if (!service.isOpen) return null;
+    const snapshot = await service.snapshot();
+    noteShown(snapshot);
+    return snapshot;
+  });
 
   handle<[], MaybeSnapshot>(CHANNELS.chooseVault, async () => {
     const result = await showOpenDialog({
@@ -869,6 +885,7 @@ app.whenReady().then(async () => {
   }
 
   service.on("changed", (snapshot: VaultSnapshot) => {
+    noteShown(snapshot);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send(CHANNELS.changed, snapshot);
     }

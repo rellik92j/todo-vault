@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   CADENCES,
   ITEM_TYPES,
@@ -36,7 +36,7 @@ import {
   legalParents,
   legalTransitions,
 } from "./pieces";
-import { EMPTY_DRAFTS, useDraft } from "./drafts";
+import { EMPTY_DRAFTS, putBack, useDraft } from "./drafts";
 import { useVaultCalls } from "./vault-calls";
 
 /**
@@ -129,15 +129,30 @@ export function ItemDetail({
   // Kept by item outside this panel, so it is never on screen for another one,
   // and is still there after a switch of vault and back. See drafts.ts.
   const [comment, setComment] = useDraft("comment", item.id, item.key);
-  // Bumped after a successful post, to remount the editor — RichEditor takes
-  // its content once, at mount, so setComment("") alone would clear the state
-  // and leave the typed text on screen. CreateDialog:63 has the same trick.
-  // The item's id is in the key beside it, for the same reason.
-  const [commentGeneration, setCommentGeneration] = useState(0);
-  const itemId = useRef(item.id);
-  itemId.current = item.id;
-  const unsentComment = comment.trim() !== "";
+  // Bumped to remount the editor whenever the draft becomes something that was
+  // not typed into it: emptied by a post, or put back when one is refused.
+  // RichEditor takes its content once, at mount, so setComment("") alone would
+  // clear the state and leave the typed text on screen. CreateDialog has the
+  // same trick. The item's id is in the key beside it, for the same reason.
   const commentFormRef = useRef<HTMLFormElement | null>(null);
+  const [commentEditor, setCommentEditor] = useState({ generation: 0, takeFocus: false });
+  const inEditor = useRef({ id: item.id, text: comment });
+  useLayoutEffect(() => {
+    const before = inEditor.current;
+    if (before.id === item.id && before.text === comment) return;
+    inEditor.current = { id: item.id, text: comment };
+    // Another item's editor is a new one already.
+    if (before.id !== item.id) return;
+    // Someone may be typing in the one about to go, when a refusal arrives.
+    const takeFocus =
+      commentFormRef.current?.querySelector(".rich-editor")?.contains(document.activeElement) ?? false;
+    setCommentEditor(({ generation }) => ({ generation: generation + 1, takeFocus }));
+  }, [item.id, comment]);
+  // Used once: the next item's editor is a new one too, and must open without it.
+  useEffect(() => {
+    if (commentEditor.takeFocus) setCommentEditor(({ generation }) => ({ generation, takeFocus: false }));
+  }, [commentEditor.takeFocus]);
+  const unsentComment = comment.trim() !== "";
   const [showUnsentNotice, setShowUnsentNotice] = useState(false);
 
   useEffect(() => {
@@ -159,6 +174,9 @@ export function ItemDetail({
   const showLinkForm = linkDraft.open;
   /** A description the vault refused, so that the text is not lost with the editor. */
   const [refusedDescription, setRefusedDescription] = useDraft("description", item.id, item.key);
+  /** Saving it would replace text that was not there when it was written. */
+  const descriptionMovedOn =
+    refusedDescription !== null && refusedDescription.base.trim() !== item.description.trim();
   /**
    * The index of the link row whose label is open for editing. An index is
    * enough because a relabel keeps the row where it stands; it is cleared when
@@ -255,9 +273,14 @@ export function ItemDetail({
     void mutate(() => calls.updateItem(item.key, fields));
   };
 
-  const saveDescription = (description: string): void => {
+  /** `base` is the description this text was written over. */
+  const saveDescription = (description: string, base: string): void => {
     void mutate(() => calls.updateItem(item.key, { description })).then((err) => {
-      setRefusedDescription((kept) => (err ? description : kept === description ? "" : kept));
+      setRefusedDescription((kept) => {
+        // An emptied description has no text to keep.
+        if (err) return description ? { text: description, base } : null;
+        return kept?.text === description ? null : kept;
+      });
     });
   };
 
@@ -620,12 +643,16 @@ export function ItemDetail({
           />
           {refusedDescription && !editingDescription && (
             <div className="description-refused" role="status">
-              <div className="field-note">This text was not saved.</div>
-              <pre>{refusedDescription}</pre>
-              <button className="btn" onClick={() => saveDescription(refusedDescription)}>
-                Save it now
+              <div className="field-note">
+                {descriptionMovedOn
+                  ? "This text was not saved, and the description above has changed since."
+                  : "This text was not saved."}
+              </div>
+              <pre>{refusedDescription.text}</pre>
+              <button className="btn" onClick={() => saveDescription(refusedDescription.text, item.description)}>
+                {descriptionMovedOn ? "Replace the description with this" : "Save it now"}
               </button>{" "}
-              <button className="btn" onClick={() => setRefusedDescription("")}>
+              <button className="btn" onClick={() => setRefusedDescription(null)}>
                 Discard
               </button>
             </div>
@@ -892,19 +919,28 @@ export function ItemDetail({
             onSubmit={(e) => {
               e.preventDefault();
               if (!comment.trim()) return;
+              // Emptied as it is sent, like the scratch boxes, and not when the
+              // reply comes: what is typed meanwhile is the next comment, and a
+              // panel closed and opened again meanwhile must not offer this one
+              // a second time.
+              setComment("");
               void mutate(() => calls.addComment(item.key, comment)).then((err) => {
-                if (err) return;
-                setComment("");
-                // Not if the panel has moved on: that editor holds another
-                // item's comment, and a remount would take the caret from it.
-                if (itemId.current === item.id) setCommentGeneration((n) => n + 1);
+                if (err) setComment((typedSince) => putBack(comment, typedSince));
               });
             }}
           >
             {/* No onAltered: this opens empty or on a draft it wrote itself, so
                 there is no file to protect, and Comment posts the draft as it
                 was typed, not as the editor would write it back. */}
-            <RichEditor key={`${item.id}:${commentGeneration}`} value={comment} onChange={setComment} />
+            <RichEditor
+              key={`${item.id}:${commentEditor.generation}`}
+              takeFocus={commentEditor.takeFocus}
+              value={comment}
+              onChange={(next) => {
+                inEditor.current = { id: item.id, text: next };
+                setComment(next);
+              }}
+            />
             <button className="btn" type="submit" disabled={!comment.trim()}>
               Comment
             </button>

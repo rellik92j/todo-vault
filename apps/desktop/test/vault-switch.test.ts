@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { switchVault, type Switchable } from "../src/main/vault-switch.js";
+import { LastShown, switchVault, type Switchable } from "../src/main/vault-switch.js";
 import type { VaultSnapshot } from "../src/shared/api.js";
+import { onceReadable } from "../src/shared/switch-error.js";
 
 /**
  * Opens as `VaultService` does: the vault takes over first, then the snapshot is
@@ -76,4 +77,34 @@ test("with nothing open before, there is nothing to go back to", async () => {
     switchVault(service, () => service.open("/b")),
     (err) => message(err) === "The vault b could not be opened: cannot read /b.",
   );
+});
+
+test("once the old vault can be read again, the error only says the new one could not", async () => {
+  const service = new FakeService("/vaults/a", { "/vaults/a": 9, "/vaults/b": 9 });
+  const err = await switchVault(service, () => service.open("/vaults/b")).then(() => assert.fail("it opened"), message);
+  assert.equal(onceReadable(err, "/vaults/a"), "The vault b could not be opened: cannot read /vaults/b. a is still open.");
+  assert.equal(onceReadable(err, "C:\\vaults\\b"), null, "about another vault");
+  assert.equal(onceReadable("/b is not a vault", "/vaults/a"), null);
+});
+
+test("a vault shown only after its opening failed is remembered then, once", async () => {
+  const remembered: string[] = [];
+  const last = new LastShown(async (root) => void remembered.push(root));
+  last.failed(undefined, "/b");
+  await last.shown("/a");
+  assert.deepEqual(remembered, [], "not at the failure, and not for another vault");
+  await last.shown("/b");
+  await last.shown("/b");
+  assert.deepEqual(remembered, ["/b"]);
+});
+
+test("a failed switch away from a vault changes nothing about the next start", async () => {
+  const remembered: string[] = [];
+  const last = new LastShown(async (root) => void remembered.push(root));
+  last.failed("/a", "/a");
+  await last.shown("/a");
+  last.failed(undefined, "/b");
+  await last.opened("/c");
+  await last.shown("/b");
+  assert.deepEqual(remembered, ["/c"]);
 });
