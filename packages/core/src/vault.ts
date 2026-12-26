@@ -2517,7 +2517,15 @@ export class Vault {
     position: { after?: string; before?: string } = {},
     opts: MoveItemOptions = {},
   ): Promise<Item> {
-    const expected = readExpected(opts, ["expectedStatus", "expectedAfterStatus", "expectedBeforeStatus"]);
+    const options = ["expectedStatus", "expectedAfterStatus", "expectedBeforeStatus"] as const;
+    const expected = readExpected(opts, options);
+    // Ignored there, one would look checked. Any other extra key still is ignored.
+    const misplaced = options.find((name) => (position as MoveItemOptions)[name] !== undefined);
+    if (misplaced) {
+      throw new VaultError(
+        `${misplaced} goes in moveItem's third argument, not in the second with after and before. Nothing was changed.`,
+      );
+    }
     const neighbours = [
       { side: "after", key: position.after, option: "expectedAfterStatus" },
       { side: "before", key: position.before, option: "expectedBeforeStatus" },

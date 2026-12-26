@@ -475,10 +475,13 @@ moveItem(key, { after?, before? }, opts?: {
   where the item is.
 - **Give a neighbour's status when you name only one neighbour.** If the last
   card of a column was closed since you read it, dropping below it ranks the item
-  among the closed ones, and it is listed somewhere else. With both named, core
-  refuses that by itself, because the two are then in the wrong order.
-- **Leave it out for a neighbour in another column.** Its status does not matter
-  to the drop, and you would be refusing the move for nothing.
+  among the closed ones, and it is listed somewhere else. That holds for a
+  neighbour in another column too. With both named, core refuses by itself when
+  only the upper one was closed, because the two are then in the wrong order. If
+  both were closed, it writes, and giving both statuses prevents that.
+- **With both named, you can leave it out for one in another column.** While the
+  other neighbour's status is checked, a change to this one does not misplace the
+  item, and you would be refusing the move for nothing.
 - **Three refusals that come with these options have no `code`:** a status for a
   neighbour you did not name; a neighbour whose file cannot be read, so that its
   status is not known; and a value that is not a status, or an option name core

@@ -180,6 +180,21 @@ test("an expected status for a neighbour that is not named is refused", async ()
   );
 });
 
+test("an expected status in moveItem's second argument is refused, and any other extra key there is not", async () => {
+  const { a } = await twoWriters(["todo", "todo"]);
+  // From a variable, as TypeScript refuses it only in a literal.
+  for (const name of ["expectedStatus", "expectedAfterStatus", "expectedBeforeStatus"]) {
+    const position = { after: "ACME-2", [name]: "todo" };
+    assert.equal(
+      (await refused(a, () => a.moveItem("ACME-1", position))).message,
+      `${name} goes in moveItem's third argument, not in the second with after and before. Nothing was changed.`,
+    );
+  }
+  const position = { after: "ACME-2", column: "todo" };
+  await a.moveItem("ACME-1", position);
+  assert.equal(await order(a), "2 1");
+});
+
 test("a neighbour that cannot be read stops the move only when its status is expected", async () => {
   const { b } = await twoWriters(["todo", "todo", "todo"]);
   await fs.writeFile(b.itemPath("ACME-1"), "---\nkey: [\n---\n");
