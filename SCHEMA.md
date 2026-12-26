@@ -955,6 +955,38 @@ extension, and the CLI. The defences:
   each other's list.
 - **Git.** With `--git`, every write is committed. Last-write-wins is fine when
   every previous version is one `git revert` away.
+- **A commit holds what its write touched (TV-95).** That is every file the write
+  created, changed, moved or deleted, and no other. A hand edit, a file the user
+  has staged, and, for a vault inside a larger repository, everything outside
+  the vault's folder stay as they were. A hand edit in a file the write also
+  changes goes in with it, since the file is committed as it is on disk. So
+  can a number another process has just added to `.counters.json`. Older builds
+  run `git add -A`, which commits everything in the repository, so a hand edit
+  stays uncommitted only once every build that writes the vault has this.
+
+  Nothing sweeps up what a commit left behind, so these stay **uncommitted**
+  until the file is written again or someone commits it: a file from a process
+  that was killed between its write and its commit, one from a CLI command
+  whose commit failed, and one written with git off. The file on disk is right;
+  only its history has a gap. Git cannot tell it from a hand edit. When git
+  refuses a commit and the process goes on running, it keeps the paths and
+  commits them after its next commit that works, as "Commit files left by an
+  earlier write". A write that failed partway, and could not be undone, is
+  committed as "Record a write that did not finish".
+
+  Two commits take the whole vault folder, though nothing outside it. One is
+  **turning on history**, which is a snapshot. The other is the **first commit in a
+  repository that has none**, since someone who ran `git init` by hand expects
+  the items already there to be in it.
+
+  While a merge or a cherry-pick is unfinished, writes land and are not
+  committed: git will not commit some files and not others then. `gitStatus()`
+  says so, and they are committed once it is over. When another git process
+  holds `index.lock`, a commit tries again for up to 3 seconds. After it has
+  waited that long in vain, later commits in the process try once, until one
+  works, because most commits are made while holding the write lock above.
+  Auto-commit needs git 2.25 or later, which is the first where both
+  `git add` and `git commit` read their paths from stdin.
 
 The lock used to be deliberately absent, on the grounds that for a
 single-user tracker stale-lock recovery would cost more than it saved. Several

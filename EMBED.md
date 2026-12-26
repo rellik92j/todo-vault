@@ -74,7 +74,10 @@ node mcp-server.cjs [vaultDir]
 Its start-up interface is the same as the unbundled server:
 
 - `VAULT_DIR`, else `argv[2]`, else `./vault`: the vault folder.
-- `VAULT_GIT=1`: commit every write to git.
+- `VAULT_GIT=1`: commit every write to git, each with the files it touched and
+  no others (from TV-95; before that a commit took every change in the
+  repository). Needs git 2.25 or later. SCHEMA.md, under Concurrency, says what
+  can stay uncommitted.
 - The transport is stdio. `serverInfo.version` in the `initialize` reply is the
   manifest's `version`.
 

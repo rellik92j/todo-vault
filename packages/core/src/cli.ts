@@ -350,8 +350,7 @@ async function main(): Promise<void> {
   const vaultDir = str(flags, "vault") ?? process.env.VAULT_DIR ?? "./vault";
   const asJson = flags.json === true;
   // Same switch the MCP server reads, so a shell with VAULT_GIT=1 exported
-  // commits CLI writes too instead of leaving them for the next MCP write to
-  // sweep up under its own message.
+  // commits CLI writes too. No later commit takes in one that was left out.
   const options = { git: gitEnabled(flags) };
 
   if (command === "init") {
