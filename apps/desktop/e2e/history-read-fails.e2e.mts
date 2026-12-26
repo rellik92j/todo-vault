@@ -32,6 +32,8 @@ interface Control {
   held: Promise<void> | null;
   release?: () => void;
   asked: number;
+  /** Reads that have their answer, whichever it was. */
+  answered: number;
 }
 type WithControl = typeof globalThis & { historyReads: Control };
 
@@ -62,6 +64,7 @@ describe("a history read that fails says so", { concurrency: 1 }, () => {
       control.held = null;
     });
   const asked = () => harness.app.evaluate(() => (globalThis as WithControl).historyReads.asked);
+  const answered = () => harness.app.evaluate(() => (globalThis as WithControl).historyReads.answered);
 
   const openCard = async (key: string) => {
     await card(harness.page, key).click();
@@ -81,13 +84,17 @@ describe("a history read that fails says so", { concurrency: 1 }, () => {
       type Handler = (...args: unknown[]) => unknown;
       const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })._invokeHandlers;
       const read = handlers.get("vault:get-history")!;
-      const control: Control = { fail: null, held: null, asked: 0 };
+      const control: Control = { fail: null, held: null, asked: 0, answered: 0 };
       (globalThis as WithControl).historyReads = control;
       handlers.set("vault:get-history", async (...args) => {
         const { fail, held } = control;
         control.asked += 1;
         await held;
-        return fail === null ? read(...args) : { ok: false, message: fail };
+        try {
+          return fail === null ? await read(...args) : { ok: false, message: fail };
+        } finally {
+          control.answered += 1;
+        }
       });
     });
 
@@ -252,6 +259,46 @@ describe("a history read that fails says so", { concurrency: 1 }, () => {
     await content(page).getByRole("button", { name: "Try again" }).click();
     await content(page).locator(".history-entry").first().waitFor();
     assert.equal(await content(page).getByText(REASON).count(), 0);
+  });
+
+  test("History view: the reason goes by itself once the repository is mended, with no new commit", async () => {
+    const { page, vaultRoot } = harness;
+    const entries = content(page).locator(".history-entry");
+    // Its panel says when the window has each edit.
+    await openCard(first);
+    await page.getByRole("tab", { name: "History" }).click();
+    await content(page).getByRole("button", { name: "Load more" }).waitFor();
+    const before = await content(page).locator(".history-hash").allInnerTexts();
+    assert.equal(before.length, PAGE);
+
+    const uncommitted = await Vault.open(vaultRoot);
+    const edit = async (summary: string) => {
+      await uncommitted.updateItem(first, { summary });
+      await panel(page).locator(".detail-summary", { hasText: summary }).waitFor();
+    };
+    const gitHead = path.join(vaultRoot, ".git", "HEAD");
+    await fs.rename(gitHead, `${gitHead}-away`);
+    try {
+      await edit("Edited while damaged");
+      await content(page).locator(".history-error").waitFor();
+      assert.equal(await entries.count(), PAGE, "the list stays");
+
+      // The page is still wanted, so the message stays and the button reads it.
+      const start = await answered();
+      await content(page).getByRole("button", { name: "Try again" }).click();
+      // Answered, and not only asked: a read still under way would find the repository mended.
+      await eventually("it was read again", answered, (n) => n > start);
+      await content(page).getByRole("button", { name: "Try again" }).waitFor();
+      assert.equal(await content(page).locator(".history-error").count(), 1);
+    } finally {
+      await fs.rename(`${gitHead}-away`, gitHead);
+    }
+
+    // The newest commit is the one the list has, so there is nothing to read.
+    await edit("Edited once mended");
+    await content(page).locator(".history-error").waitFor({ state: "detached", timeout: 5_000 });
+    await content(page).getByRole("button", { name: "Load more" }).waitFor();
+    assert.deepEqual(await content(page).locator(".history-hash").allInnerTexts(), before);
   });
 
   // The last two: this one takes the vault's repository away.

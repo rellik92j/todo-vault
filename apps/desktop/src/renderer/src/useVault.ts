@@ -4,6 +4,7 @@ import type { MaybeSnapshot, Result, VaultApi, VaultCalls, VaultSnapshot } from 
 import { onceReadable } from "@shared/switch-error";
 
 import { adoptSnapshot, hasMovedOn } from "./adopt-snapshot";
+import { commitLooks, isLateCommit, sameGit } from "./late-commit";
 import { splitStopped } from "./paste";
 import { callsFor } from "./vault-calls";
 
@@ -44,6 +45,12 @@ export interface VaultState {
   chooseVault: () => Promise<void>;
   openVault: (root: string) => Promise<void>;
   reload: () => Promise<void>;
+  /**
+   * A history that shows on screen calls this, and calls what it returns when it
+   * goes. Until then the window looks for commits that come after the change
+   * they belong to. See late-commit.ts.
+   */
+  followCommits: () => () => void;
 
   /**
    * Run a mutation and adopt the snapshot it returns.
@@ -237,12 +244,57 @@ export function useVault(): VaultState {
     setSwitching(false);
   }, []);
 
+  /**
+   * One look for a commit newer than the snapshot on screen has. Only the log is
+   * read, and only its newest entry, so a look that finds nothing costs one git.
+   * A look that fails says nothing: the history on screen reports its own.
+   */
+  const lookForCommit = useCallback(async () => {
+    const before = shown.current;
+    if (!before) return;
+    try {
+      const page = await callsFor(before.root).getHistory({ limit: 1 });
+      const now = shown.current;
+      if (!page.ok || !now || hasMovedOn(before, now)) return;
+      if (!isLateCommit(page.value.entries[0], now.git.lastCommit)) return;
+
+      const asked = generation.current;
+      const fresh = await window.vault.getSnapshot();
+      // Something newer has come meanwhile, or another vault is being opened.
+      if (!fresh.ok || !fresh.value || asked !== generation.current) return;
+      if (hasMovedOn(shown.current, fresh.value) || sameGit(now.git, fresh.value.git)) return;
+      show(fresh.value);
+    } catch {
+      // See above.
+    }
+  }, [show]);
+
+  const looks = useMemo(
+    () =>
+      commitLooks(
+        () => void lookForCommit(),
+        () => {
+          const git = shown.current?.git;
+          return git !== undefined && git.isRepo && !git.ignored;
+        },
+      ),
+    [lookForCommit],
+  );
+  // The looks were for the vault that was on screen. A history that stays up
+  // over the next one is a history just opened there.
+  const opening = snapshot?.opening;
+  useEffect(() => {
+    looks.changed();
+    return looks.cancel;
+  }, [looks, root, opening]);
+
   // Disk changes arrive as pushes rather than polling.
   useEffect(() => {
     return window.vault.onChanged((incoming) => {
       generation.current += 1;
       const hadNone = shown.current === null;
       show(incoming);
+      looks.changed();
       // The window had nothing to show and said why. That has changed.
       if (hadNone) {
         setFailure((current) => {
@@ -261,7 +313,7 @@ export function useVault(): VaultState {
       }
       setLoading(false);
     });
-  }, [show, endSwitch]);
+  }, [show, endSwitch, looks]);
 
   /**
    * Open another vault. Not `run`: a disk change or a finished save arriving
@@ -548,6 +600,7 @@ export function useVault(): VaultState {
       chooseVault: () => switchTo(() => window.vault.chooseVault()),
       openVault: (target: string) => switchTo(() => window.vault.openVault(target)),
       reload: () => run(() => window.vault.reload(), { silent: true }),
+      followCommits: looks.follow,
       mutate,
       createItem,
       createProject,
@@ -576,6 +629,7 @@ export function useVault(): VaultState {
       lastCreated,
       run,
       switchTo,
+      looks,
       mutate,
       createItem,
       createProject,

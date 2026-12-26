@@ -1866,6 +1866,7 @@ function Workspace({
               /* Deliberately not visibleItems — see the memo above. */
               liveKeys={liveKeys}
               onSelect={open}
+              followCommits={vault.followCommits}
             />
           )}
         </div>
@@ -1926,6 +1927,8 @@ function Workspace({
           }
           mutate={vault.mutate}
           attachPaths={vault.attachPaths}
+          head={snapshot.git.lastCommit?.hash}
+          followCommits={vault.followCommits}
           refusedClicks={refusedClicks}
           onOutstandingChange={onOutstandingChange}
         />
