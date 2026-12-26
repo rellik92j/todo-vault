@@ -4,10 +4,11 @@
  *
  * The processes are counted by git itself, which logs each start to the file
  * `GIT_TRACE2_EVENT` names, and what is reported is compared with those four
- * commands, kept here as `fourCommands`.
+ * commands, kept here as `fourCommands`. What they took for healthy or for no
+ * repository, and is a fault since TV-141, is in git-status-faults.test.ts.
  */
 import { strict as assert } from "node:assert";
-import { ChildProcess, execFile } from "node:child_process";
+import { ChildProcess, execFile, execFileSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -65,7 +66,9 @@ async function fourCommands(dir: string): Promise<Partial<GitStatus>> {
   if (top === undefined) {
     return { gitAvailable: true, isRepo: false, repoRoot: undefined, ignored: false, lastCommit: undefined };
   }
-  const ignored = await git(dir, "check-ignore", "-q", dir).then(() => true, () => false);
+  // By its real path: git calls one through a junction "outside repository".
+  const real = await fs.realpath(dir);
+  const ignored = await git(real, "check-ignore", "-q", real).then(() => true, () => false);
   const log = await git(dir, "log", "-1", "--format=%h%x00%s%x00%cI").catch(() => "");
   const [hash, subject = "", at = ""] = log.trim().split("\0");
   return {
@@ -93,27 +96,37 @@ async function gitsStarted(run: () => Promise<unknown>): Promise<string[]> {
     .map((e) => (e.argv as string[]).slice(1).join(" ").replace(/(^| )-c \S+/g, "").trim());
 }
 
-const TOP = "rev-parse --show-toplevel --show-cdup HEAD^{commit}";
+const TOP = "rev-parse --show-toplevel --show-prefix HEAD^{commit} HEAD^{tree}";
 const LOG = "log -1 --format=%H%x00%h%x00%s%x00%cI";
-const ignoreCheck = (vault: Vault) => `check-ignore -q ${vault.root}`;
+/** For a vault one folder down in the larger repository. */
+const ignoreCheck = (vault: Vault) => `check-ignore -q :(top)${path.basename(vault.root)}`;
+/** What tells a branch without commits from one whose ref is lost. */
+const isNew = async (vault: Vault) => {
+  const ref = (await git(vault.root, "symbolic-ref", "HEAD")).trim();
+  return ["symbolic-ref HEAD", `reflog exists ${ref}`];
+};
 
 /** Take a status, and check which gits it started and that it is what the four commands say. */
-async function statusStarting(vault: Vault, expected: string[]): Promise<GitStatus> {
+async function statusStarting(vault: Vault, expected: string[], fault?: RegExp): Promise<GitStatus> {
   let status!: GitStatus;
   const started = await gitsStarted(async () => (status = await vault.gitStatus()));
   assert.deepEqual(started.sort(), [...expected].sort());
-  await assertAsBefore(vault, status);
+  await assertAsBefore(vault, status, fault);
   return status;
 }
 
-async function assertAsBefore(vault: Vault, status: GitStatus): Promise<void> {
+/** `fault` is what is said on top of that, about what the four commands took for normal. */
+async function assertAsBefore(vault: Vault, status: GitStatus, fault?: RegExp): Promise<void> {
   const found = await fourCommands(vault.root);
-  // deepStrictEqual, so a field that is there as undefined has to stay there.
+  if (fault) assert.match(status.fault ?? "", fault);
+  // deepStrictEqual, so a field that is there as undefined has to stay there,
+  // and `fault` may not be there at all where there is none.
   assert.deepStrictEqual(status, {
     enabled: true,
     ...found,
     lastError: status.lastError,
-    healthy: Boolean(found.isRepo && !found.ignored && !status.lastError),
+    ...(fault && { fault: status.fault }),
+    healthy: Boolean(found.isRepo && !found.ignored && !status.lastError && !fault),
   });
 }
 
@@ -189,16 +202,17 @@ test("a vault inside a larger repository asks about the ignore rules each time",
   await statusStarting(vault, [TOP, ignoreCheck(vault)]);
 });
 
-test("a repository with no commits starts two, and is still a repository", async () => {
+test("a repository with no commits starts four, and is still a repository", async () => {
   const dir = await init(await tmpDir());
-  const status = await statusStarting(await Vault.init(dir, { git: true }), [TOP, LOG]);
+  const vault = await Vault.init(dir, { git: true });
+  const status = await statusStarting(vault, [TOP, LOG, ...(await isNew(vault))]);
   assert.equal(status.isRepo, true);
   assert.ok(status.repoRoot);
   assert.equal(status.lastCommit, undefined);
 
   await fs.mkdir(path.join(dir, "tasks"));
   const nested = await Vault.init(path.join(dir, "tasks"), { git: true });
-  const inside = await statusStarting(nested, [TOP, LOG, ignoreCheck(nested)]);
+  const inside = await statusStarting(nested, [TOP, LOG, ignoreCheck(nested), ...(await isNew(nested))]);
   assert.equal(inside.repoRoot, status.repoRoot);
 });
 
@@ -230,7 +244,7 @@ test("a repository made, removed or replaced shows up at the next status", async
   assert.equal((await statusStarting(vault, [TOP])).isRepo, false);
 
   await init(vault.root);
-  assert.equal((await statusStarting(vault, [TOP, LOG])).isRepo, true);
+  assert.equal((await statusStarting(vault, [TOP, LOG, ...(await isNew(vault))])).isRepo, true);
   await commitEmpty(vault.root, "First");
   assert.equal((await statusStarting(vault, [TOP, LOG])).lastCommit?.subject, "First");
 
@@ -240,7 +254,7 @@ test("a repository made, removed or replaced shows up at the next status", async
   assert.equal(gone.lastCommit, undefined);
 
   await init(vault.root);
-  assert.equal((await statusStarting(vault, [TOP, LOG])).lastCommit, undefined);
+  assert.equal((await statusStarting(vault, [TOP, LOG, ...(await isNew(vault))])).lastCommit, undefined);
   await commitEmpty(vault.root, "In the new one");
   assert.equal((await statusStarting(vault, [TOP, LOG])).lastCommit?.subject, "In the new one");
 });
@@ -290,7 +304,7 @@ test("an amended, undone or switched commit shows up at the next status", async 
   await git(vault.root, "reset", "-q", "--soft", "HEAD~1");
   assert.equal((await statusStarting(vault, [TOP, LOG])).lastCommit?.subject, "Add project ACME");
   await git(vault.root, "switch", "-q", "--orphan", "empty");
-  assert.equal((await statusStarting(vault, [TOP, LOG])).lastCommit, undefined);
+  assert.equal((await statusStarting(vault, [TOP, LOG, ...(await isNew(vault))])).lastCommit, undefined);
 });
 
 test("a newest commit that git can no longer read is not reported from memory", async () => {
@@ -302,10 +316,10 @@ test("a newest commit that git can no longer read is not reported from memory", 
   const aside = path.join(await tmpDir(), "object");
 
   await fs.rename(object, aside);
-  assert.equal((await statusStarting(vault, [TOP, LOG])).lastCommit, undefined);
+  assert.equal((await statusStarting(vault, [TOP, LOG], /^fatal: bad object HEAD$/)).lastCommit, undefined);
   // Damaged rather than gone, which stops git before it repeats what it was asked.
   await fs.writeFile(object, "not a commit");
-  const status = await statusStarting(vault, [TOP, LOG]);
+  const status = await statusStarting(vault, [TOP, LOG], /^fatal: loose object .* is corrupt$/);
   assert.equal(status.isRepo, true);
   assert.equal(status.lastCommit, undefined);
 
@@ -322,7 +336,7 @@ test("a subject outside ASCII comes back whole, also when it is remembered", asy
   }
 });
 
-test("a vault opened through a link to its folder is reported as before", async () => {
+test("a vault opened through a link to its folder is reported as the folder itself is", async () => {
   const own = await vaultInOwnRepo();
   const { vault, outer } = await uncommittedNestedVault();
   const ignored = await uncommittedNestedVault();
@@ -362,7 +376,7 @@ test("without git, or with one that always fails, the answer is that there is no
 test("a vault whose folder is gone is in no repository, and git is there", async () => {
   const vault = await vaultInOwnRepo();
   await fs.rename(vault.root, path.join(await tmpDir(), "moved"));
-  await assertAsBefore(vault, await vault.gitStatus());
+  await assertAsBefore(vault, await vault.gitStatus(), /^there is no folder at /);
 });
 
 test("a first git that was killed or did not start is not taken for no repository", async () => {
@@ -390,6 +404,83 @@ test("a last commit that was read too early, or not at all, is read again", asyn
     );
     await assertAsBefore(vault, status);
   }
+});
+
+/** Run a status with every git of this command started as `how` says, or only the first of them. */
+const statusWith = (vault: Vault, command: string, how: typeof MISSING, times = Infinity) => {
+  let seen = 0;
+  return changingGit((args) => (args.includes(command) && (seen += 1) <= times ? how : undefined), () => vault.gitStatus());
+};
+
+test("a later git that was killed once is asked again, and is no fault", async () => {
+  const vault = await vaultInOwnRepo();
+  for (const how of [MISSING, ENDED]) {
+    await commitEmpty(vault.root, "From elsewhere");
+    await assertAsBefore(vault, await statusWith(vault, "log", how, 1));
+  }
+  // An `ENDED` one cannot be told from git saying "not ignored".
+  const { vault: ignored, outer } = await uncommittedNestedVault();
+  await fs.writeFile(path.join(outer, ".gitignore"), "tasks/\n");
+  const status = await statusWith(ignored, "check-ignore", MISSING, 1);
+  assert.equal(status.ignored, true);
+  await assertAsBefore(ignored, status);
+
+  const empty = await Vault.init(await init(await tmpDir()), { git: true });
+  await assertAsBefore(empty, await statusWith(empty, "symbolic-ref", ENDED, 1));
+});
+
+test("a later git that fails twice is a fault, and one that is gone by then is no git", async () => {
+  const vault = await vaultInOwnRepo();
+  const unread = /^git exited with code 1 and gave no reason$/;
+  const top = await statusWith(vault, "rev-parse", ENDED);
+  assert.match(top.fault ?? "", unread);
+  assert.equal(top.gitAvailable, true);
+  assert.equal(top.healthy, false);
+
+  await commitEmpty(vault.root, "From elsewhere");
+  const log = await statusWith(vault, "log", ENDED);
+  assert.match(log.fault ?? "", unread);
+  assert.equal(log.isRepo, true);
+  assert.equal(log.healthy, false);
+
+  assert.deepStrictEqual(await statusWith(vault, "log", MISSING), NO_GIT);
+  await statusStarting(vault, [TOP, LOG]);
+
+  const { vault: nested } = await uncommittedNestedVault();
+  const fatal = node("console.error('fatal: no rules today'); process.exit(128)");
+  const rules = await statusWith(nested, "check-ignore", fatal);
+  assert.equal(rules.fault, "fatal: no rules today");
+  assert.equal(rules.ignored, false);
+  assert.equal(rules.healthy, false);
+});
+
+test("a first commit that lands during a status is reported, and is no lost branch", async () => {
+  const vault = await Vault.init(await init(await tmpDir()), { git: true });
+  let landed = false;
+  const status = await changingGit(
+    (args) => {
+      // `git log` has said by now that there are no commits.
+      if (args.includes("symbolic-ref") && !landed) {
+        landed = true;
+        execFileSync("git", ["commit", "-q", "--allow-empty", "-m", "First"], { cwd: vault.root, windowsHide: true });
+      }
+      return undefined;
+    },
+    () => vault.gitStatus(),
+  );
+  assert.ok(landed);
+  await assertAsBefore(vault, status);
+  assert.equal(status.lastCommit?.subject, "First");
+});
+
+test("a tree that only the first git could not read is no fault", async () => {
+  const vault = await vaultInOwnRepo();
+  const root = vault.root.replaceAll("\\", "/");
+  const head = (await git(vault.root, "rev-parse", "HEAD")).trim();
+  const partly = node(`console.log(${JSON.stringify(`${root}\n\n${head}\nHEAD^{tree}`)}); process.exit(128)`);
+  const status = await statusWith(vault, "rev-parse", partly);
+  assert.equal("fault" in status, false);
+  assert.equal(status.healthy, true);
 });
 
 test("no git is still running when a status is returned", async () => {
