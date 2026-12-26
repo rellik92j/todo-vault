@@ -17,11 +17,17 @@ export interface ParsedFile<T = Record<string, unknown>> {
 }
 
 export function parseFrontmatter(text: string): ParsedFile {
+  const { yaml, body } = splitFrontmatter(text);
+  return { data: yaml === undefined ? {} : parseYamlBlock(yaml), body };
+}
+
+/** The YAML between the fences, undefined when there are none, and the text after it. */
+export function splitFrontmatter(text: string): { yaml?: string; body: string } {
   const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
 
   if (!normalized.startsWith(`${FENCE}\n`)) {
     // No frontmatter at all — treat the whole file as body.
-    return { data: {}, body: normalized.trim() };
+    return { body: normalized.trim() };
   }
 
   const end = normalized.indexOf(`\n${FENCE}`, FENCE.length);
@@ -31,12 +37,17 @@ export function parseFrontmatter(text: string): ParsedFile {
     );
   }
 
-  const yamlText = normalized.slice(FENCE.length + 1, end);
-  const rest = normalized.slice(end + FENCE.length + 1);
+  return {
+    yaml: normalized.slice(FENCE.length + 1, end),
+    body: normalized.slice(end + FENCE.length + 1).replace(/^\n+/, "").trimEnd(),
+  };
+}
 
+/** Throws unless it is a mapping, or nothing at all. */
+export function parseYamlBlock(yaml: string): Record<string, unknown> {
   let data: unknown;
   try {
-    data = YAML.parse(yamlText) ?? {};
+    data = YAML.parse(yaml) ?? {};
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`Frontmatter is not valid YAML: ${message}`);
@@ -46,10 +57,7 @@ export function parseFrontmatter(text: string): ParsedFile {
     throw new Error("Frontmatter must be a YAML mapping of field names to values");
   }
 
-  return {
-    data: data as Record<string, unknown>,
-    body: rest.replace(/^\n+/, "").trimEnd(),
-  };
+  return data as Record<string, unknown>;
 }
 
 /** Reorders keys to match `order`, dropping undefined and null values. */
