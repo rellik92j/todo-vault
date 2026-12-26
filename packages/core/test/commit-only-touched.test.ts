@@ -547,13 +547,107 @@ test("an item keeps its history when git-off writes moved it again after a faile
   assert.deepEqual(await historyOf(vault, "NEW-1"), ["Comment on NEW-1", CATCH_UP_SUBJECT, "Add ACME-1: One"]);
 });
 
+/** Copy an item's file by hand to another key, with its `id` left in. */
+async function copyByHand(vault: Vault, from: string, to: string): Promise<void> {
+  const text = await fs.readFile(vault.itemPath(from), "utf8");
+  const [project, copied] = [from, to].map((key) => key.split("-")[0]);
+  const copy = text.replace(`key: ${from}`, `key: ${to}`).replace(`project: ${project}`, `project: ${copied}`);
+  assert.ok(copy.includes(`key: ${to}\n`) && copy.includes(`project: ${copied}\n`));
+  await fs.writeFile(vault.itemPath(to), copy);
+}
+
+test("two items with one id keep their own history when the commit of a rename failed", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "ACME", summary: "One" });
+  await copyByHand(vault, "ACME-1", "ACME-9");
+  await git(vault.root, "add", "items/ACME-9.md");
+  await git(vault.root, "commit", "-qm", "Copy by hand");
+  await vault.load();
+  await vault.updateItem("ACME-1", { priority: "high" });
+  await vault.updateItem("ACME-9", { priority: "low" });
+  await withGitHeld(vault, () => vault.renameProject("ACME", "NEW"));
+
+  await vault.addComment("NEW-9", "Said");
+  assert.deepEqual(await historyOf(vault, "NEW-9"), ["Comment on NEW-9", "Update ACME-9", "Copy by hand"]);
+  assert.deepEqual(await historyOf(vault, "NEW-1"), ["Comment on NEW-9", "Update ACME-1", "Add ACME-1: One"]);
+  assert.deepEqual(await uncommitted(vault.root), []);
+});
+
+test("a moved item keeps its history when the next write is to an uncommitted copy of it", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "ACME", summary: "One" });
+  await copyByHand(vault, "ACME-1", "ACME-9");
+  const off = await Vault.open(vault.root);
+  await off.moveItemsToProject("ACME-1", "OPS");
+
+  await vault.load();
+  await vault.addComment("ACME-9", "Said");
+  assert.deepEqual(await committed(vault.root), ["items/ACME-1.md", "items/ACME-9.md", "items/OPS-1.md"]);
+  await vault.addComment("OPS-1", "Said");
+  assert.deepEqual(await historyOf(vault, "OPS-1"), ["Comment on OPS-1", "Comment on ACME-9", "Add ACME-1: One"]);
+});
+
+test("a moved item keeps its history when only its removal is left to commit, beside a copy of it", async () => {
+  const vault = await gitVault();
+  await vault.createItem({ project: "ACME", summary: "One" });
+  await copyByHand(vault, "ACME-1", "ACME-9");
+  await vault.load();
+  await withGitHeld(vault, () => vault.moveItemsToProject("ACME-1", "OPS"));
+  const off = await Vault.open(vault.root);
+  await off.renameProject("OPS", "NEW");
+
+  await vault.addScratch("A note");
+  assert.equal((await subjects(vault.root))[0], CATCH_UP_SUBJECT);
+  await vault.load();
+  await vault.addComment("NEW-1", "Said");
+  assert.deepEqual(await historyOf(vault, "NEW-1"), ["Comment on NEW-1", CATCH_UP_SUBJECT, "Add ACME-1: One"]);
+});
+
+test("a removed item file that can't be read stays uncommitted and stops no commit", async () => {
+  const vault = await gitVault();
+  for (const summary of ["Too long", "Damaged", "Moves"]) await vault.createItem({ project: "ACME", summary });
+  const off = await Vault.open(vault.root);
+  await off.moveItemsToProject("ACME-3", "OPS");
+  await fs.rm(vault.itemPath("ACME-1"));
+  await fs.rm(vault.itemPath("ACME-2"));
+  // One whose blob in git is cut short, which makes `git cat-file` fail.
+  const blob = (await git(vault.root, "rev-parse", "HEAD:items/ACME-2.md")).trim();
+  const object = inVault(vault, ".git", "objects", blob.slice(0, 2), blob.slice(2));
+  await fs.chmod(object, 0o644);
+  const whole = await fs.readFile(object);
+  await fs.writeFile(object, whole.subarray(0, whole.length >> 1));
+  await assert.rejects(git(vault.root, "cat-file", "-p", blob));
+  // And one that can't be decoded, as one too long for a string can't.
+  const real = TextDecoder.prototype.decode;
+  let refused = 0;
+  const decode = mock.method(TextDecoder.prototype, "decode", function (this: TextDecoder, bytes?: Uint8Array) {
+    if (bytes && Buffer.from(bytes).includes("summary: Too long")) {
+      refused += 1;
+      throw new Error("Cannot create a string longer than 0x1fffffe8 characters");
+    }
+    return real.call(this, bytes);
+  });
+  try {
+    await vault.load();
+    await vault.createItem({ project: "ACME", summary: "New" });
+    assert.deepEqual(await committed(vault.root), [".counters.json", "items/ACME-4.md"]);
+    // The one that can be read is still matched.
+    await vault.addComment("OPS-1", "Said");
+    assert.deepEqual(await committed(vault.root), ["items/ACME-3.md", "items/OPS-1.md"]);
+  } finally {
+    decode.mock.restore();
+  }
+  assert.ok(refused > 0, "the decode was tried");
+  assert.equal((await vault.gitStatus()).lastError, undefined);
+  assert.deepEqual(await uncommitted(vault.root), [" D items/ACME-1.md", " D items/ACME-2.md"]);
+});
+
 test("an item file deleted by hand stays uncommitted when another item's file is new", async () => {
   const vault = await gitVault();
   for (const summary of ["One", "Two", "Three"]) await vault.createItem({ project: "ACME", summary });
   await fs.rm(vault.itemPath("ACME-1"));
   // And a copy made by hand, with the id of an item whose own move is whole.
-  const two = await fs.readFile(vault.itemPath("ACME-2"), "utf8");
-  await fs.writeFile(vault.itemPath("COPY-9"), two.replaceAll("ACME", "COPY").replace("COPY-2", "COPY-9"));
+  await copyByHand(vault, "ACME-2", "COPY-9");
   const byHand = [" D items/ACME-1.md", "?? items/COPY-9.md"];
   await vault.load();
 

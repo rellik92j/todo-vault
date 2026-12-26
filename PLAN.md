@@ -6359,7 +6359,10 @@ finding both in one commit. It then began at the later write. So when a commit h
 one half and git reports the other as uncommitted, it takes that too, matched by
 `id` as the reader does. It works in both directions: after a failed commit, another
 process with git off can move the item on, and then the first one holds only the
-removal.
+removal. It takes every uncommitted item file with that `id`, not the first one
+found. Two items share an `id` once a file has been copied by hand, and picking
+one here gave each of them the other's past. The reader tells them apart by key,
+so it has to find them all.
 
 **Two commits still take the whole vault folder:** turning on history, which is a
 snapshot, and the first commit in an empty repository. Without the second, someone

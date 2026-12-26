@@ -241,6 +241,11 @@ function parseStatusEntry(entry: string): { state: string; headBlob?: string; na
  * from everything before the move for good. The `id` in the two files decides,
  * as it does there.
  *
+ * Two items can have one `id`, when a file was copied by hand. So a half with no
+ * partner in `chosen` brings every uncommitted half with its `id`, on both
+ * sides. Which belongs with which is for the reader to say: it goes by key and
+ * number, and can only do that if it finds all of them in the commit.
+ *
  * Reads nothing unless there is a half on each side, which an ordinary write
  * does not have.
  */
@@ -258,34 +263,53 @@ async function otherHalves(root: string, chosen: Change[], others: Change[]): Pr
 
   const ids = await itemIds(root, [...mine, ...loose]);
   const isOtherHalf = (c: Change) => (o: Change) => pairs(c, o) && ids.get(o) === ids.get(c);
-  const found = new Set<Change>();
+  const incomplete = new Set<string>();
   for (const c of mine) {
-    if (ids.get(c) === undefined || mine.some(isOtherHalf(c))) continue;
-    const other = loose.find(isOtherHalf(c));
-    if (other) found.add(other);
+    const id = ids.get(c);
+    if (id && !mine.some(isOtherHalf(c)) && loose.some(isOtherHalf(c))) incomplete.add(id);
   }
-  return [...found];
+  return loose.filter((o) => incomplete.has(ids.get(o) ?? ""));
 }
 
-/** The `id` in each item file: as it is on disk, or as it was committed for one that is gone. */
+/**
+ * The `id` in each item file: as it is on disk, or as it was committed for one
+ * that is gone. Undefined for one that can't be read, which then has no match
+ * and stays uncommitted. It never stops the commit that was asked for.
+ */
 async function itemIds(root: string, files: Change[]): Promise<Map<Change, string | undefined>> {
   const ids = new Map<Change, string | undefined>();
   const gone = files.filter((c) => c.goneBlob !== undefined);
   if (gone.length) {
-    const blobs = [...new Set(gone.map((c) => c.goneBlob))];
-    const contents = parseBlobBatch(await gitBytes(root, ["cat-file", "--batch"], `${blobs.join("\n")}\n`));
+    const contents = await readBlobs(root, [...new Set(gone.map((c) => c.goneBlob as string))]);
     for (const c of gone) {
       const bytes = contents.get(c.goneBlob as string);
-      ids.set(c, bytes && itemIdOf(new TextDecoder().decode(bytes)));
+      try {
+        ids.set(c, bytes && itemIdOf(new TextDecoder().decode(bytes)));
+      } catch {
+        // Longer than a string can be, say.
+      }
     }
   }
   for (const c of files) {
     if (c.goneBlob !== undefined) continue;
-    // One that can't be read has no match, and stays uncommitted.
     const text = await fs.readFile(path.join(root, c.file), "utf8").catch(() => undefined);
     ids.set(c, text === undefined ? undefined : itemIdOf(text));
   }
   return ids;
+}
+
+/**
+ * The contents of these blobs, without those git cannot read. It stops at a
+ * damaged one, so what it was given is then split until that one is on its own.
+ */
+async function readBlobs(root: string, blobs: string[]): Promise<Map<string, Uint8Array>> {
+  try {
+    return parseBlobBatch(await gitBytes(root, ["cat-file", "--batch"], `${blobs.join("\n")}\n`));
+  } catch {
+    if (blobs.length === 1) return new Map();
+    const half = blobs.length >> 1;
+    return new Map([...(await readBlobs(root, blobs.slice(0, half))), ...(await readBlobs(root, blobs.slice(half)))]);
+  }
 }
 
 /** Whether `file` or a folder it is in is one of `wanted`. */

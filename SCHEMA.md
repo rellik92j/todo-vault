@@ -975,12 +975,19 @@ extension, and the CLI. The defences:
   earlier write". A write that failed partway, and could not be undone, is
   committed as "Record a write that did not finish".
 
-  The exception is the other half of an item's move, trash or restore that was
-  never committed. A write that then touches the item's new file also commits
-  the removal of its old one, and the reverse. The `id` in the two files has to
-  be the same. Without this the item would lose its history from before the
-  move, since that is followed by finding both files in one commit. Any other
-  item file removed by hand stays uncommitted, and so do the item's attachments.
+  The exception is an item's move, trash or restore that was never committed. A
+  write that then touches the item's new file also commits the removal of its
+  old one, and the reverse. Without this the item would lose its history from
+  before the move, since that is followed by finding both files in one commit.
+  The files are matched by `id`, and the commit takes every new or removed item
+  file with that `id` that is still uncommitted. So a copy of the item made by
+  hand, with its `id` left in, can go in as well. Any other item file removed
+  by hand stays uncommitted, and so do the item's attachments.
+
+  One case still loses that history: a process killed in the middle of a move,
+  with the new file written and the old one not yet removed, and then a delete
+  of the item under its old key. The delete is whole by itself, so the new file
+  stays out of its commit.
 
   Two commits take the whole vault folder, though nothing outside it. One is
   **turning on history**, which is a snapshot. The other is the **first commit in a
@@ -989,10 +996,11 @@ extension, and the CLI. The defences:
 
   While a merge, a cherry-pick or a revert is unfinished, writes land and are
   not committed. Git refuses to commit some files and not others during the
-  first two, and forgets a revert if anything is committed. `gitStatus()` says so, and they are committed once it is over. When another git process
-  holds `index.lock`, a commit tries again for up to 3 seconds. After it has
-  waited that long in vain, later commits in the process try once, until one
-  works, because most commits are made while holding the write lock above.
+  first two, and forgets a revert if anything is committed. `gitStatus()` says
+  so, and they are committed once it is over. When another git process holds
+  `index.lock`, a commit tries again for up to 3 seconds. After it has waited
+  that long in vain, later commits in the process try once, until one works,
+  because most commits are made while holding the write lock above.
   Auto-commit needs git 2.25 or later, which is the first where both
   `git add` and `git commit` read their paths from stdin.
 
