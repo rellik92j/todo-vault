@@ -33,16 +33,15 @@ export function RichEditor({
   onSubmit,
   onAltered,
   takeFocus = false,
+  hint = "Ctrl+Enter saves · Esc cancels",
 }: {
   value: string;
-  /**
-   * Every edit, for a form holding its own state. There is no file yet, so
-   * there is nothing to be expensive about.
-   */
+  /** Every edit, for a caller holding the text itself. */
   onChange?: (next: string) => void;
   /**
-   * Leaving the field, or Ctrl+Enter. Omitted by callers that take onChange —
-   * a write per keystroke would be a git commit per keystroke.
+   * Leaving the field, or Ctrl+Enter. Omitted by a form, which saves as a
+   * whole; an inline field writes here and not in `onChange`, since a write per
+   * keystroke would be a git commit per keystroke.
    */
   onCommit?: (next: string) => void;
   /** Escape. Omitted where Escape belongs to something outer, like a dialog. */
@@ -61,11 +60,14 @@ export function RichEditor({
    */
   onAltered?: () => void;
   /**
-   * Open with the caret at the end of the text: for an editor that replaces one
-   * being typed in. Focused in the commit that removes the old one, so no key
-   * can land on the page in between, where a bare letter is a shortcut.
+   * Open with the caret at the end of the text: for an editor someone just
+   * asked for, or one that replaces another being typed in. Focused in the
+   * commit that shows it, so no key can land on the page in between, where a
+   * bare letter is a shortcut.
    */
   takeFocus?: boolean;
+  /** What the keys do here, shown only with `onCommit`. */
+  hint?: string;
 }): React.JSX.Element {
   const [linkForm, setLinkForm] = useState<{ href: string; error: string | null } | null>(null);
   const linkRef = useRef<HTMLInputElement | null>(null);
@@ -223,7 +225,7 @@ export function RichEditor({
         {/* Only where those keys mean that. In a dialog the field commits with
             the form and Escape belongs to the dialog, so the hint would be
             telling you about two shortcuts this field does not have. */}
-        {onCommit && <span className="field-note">Ctrl+Enter saves · Esc cancels</span>}
+        {onCommit && <span className="field-note">{hint}</span>}
       </div>
 
       {linkForm && (

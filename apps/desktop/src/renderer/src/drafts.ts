@@ -34,11 +34,16 @@ export interface NoteEdit {
   missing: boolean;
 }
 
-/** A description whose save was refused. */
-export interface RefusedDescription {
+/** A description that was typed and not saved. */
+export interface KeptDescription {
   text: string;
   /** What the item's description was when its editor opened. */
   base: string;
+  /**
+   * Never sent, because the description had changed while it was typed. Without
+   * it, the vault refused the save.
+   */
+  held?: true;
 }
 
 interface DraftValues {
@@ -46,8 +51,8 @@ interface DraftValues {
   comment: string;
   /** The "+ add" link form, by the item's id. */
   link: LinkDraft;
-  /** A description whose save was refused, by the item's id. */
-  description: RefusedDescription | null;
+  /** Descriptions that were typed and not saved, by the item's id, oldest first. */
+  description: readonly KeptDescription[];
   /** The sidebar's Scratch box. */
   sidebarNote: string;
   /** The Scratch page's box. */
@@ -60,7 +65,7 @@ export type DraftKind = keyof DraftValues;
 export const EMPTY_DRAFTS: Readonly<DraftValues> = {
   comment: "",
   link: { open: false, type: "url", target: "", label: "" },
-  description: null,
+  description: [],
   sidebarNote: "",
   pageNote: "",
   noteEdit: null,
@@ -85,8 +90,9 @@ function hasText({ kind, value }: Entry): boolean {
       return link.target.trim() !== "" || link.label.trim() !== "";
     }
     case "noteEdit":
-    case "description":
       return value !== null;
+    case "description":
+      return (value as readonly KeptDescription[]).length > 0;
     default:
       return (value as string).trim() !== "";
   }
@@ -101,14 +107,52 @@ const WHAT: Record<DraftKind, (about: string) => string> = {
   noteEdit: () => "change to a scratch note",
 };
 
+/** The same text to a reader: the core trims as it saves, so the ends do not count. */
+export function sameText(a: string, b: string): boolean {
+  const plain = (text: string): string => text.replace(/\r\n/g, "\n").trim();
+  return plain(a) === plain(b);
+}
+
 /**
  * Whether a note open for editing now says something this edit neither began
- * from nor wrote itself, so that saving would replace someone else's text. The
- * core trims a note as it saves, so the ends do not count.
+ * from nor wrote itself, so that saving would replace someone else's text.
  */
 export function noteChangedSince(edit: Pick<NoteEdit, "base" | "sent">, now: string): boolean {
-  const plain = (text: string): string => text.replace(/\r\n/g, "\n").trim();
-  return plain(now) !== plain(edit.base) && (edit.sent === undefined || plain(now) !== plain(edit.sent));
+  return !sameText(now, edit.base) && (edit.sent === undefined || !sameText(now, edit.sent));
+}
+
+/**
+ * What closing a description editor on `text` has to do: `base` is what it
+ * opened with and `now` what the item says by now.
+ *
+ * "hold" is typed text over a description that changed meanwhile, which only
+ * the person can choose between.
+ */
+export function leavingDescription({
+  text,
+  base,
+  now,
+}: {
+  text: string;
+  base: string;
+  now: string;
+}): "nothing" | "save" | "hold" {
+  if (sameText(text, base) || sameText(text, now)) return "nothing";
+  return sameText(now, base) ? "save" : "hold";
+}
+
+/**
+ * The kept descriptions with one more. A held text never takes the place of
+ * another; a refused one replaces the refused one before it.
+ */
+export function keepDescription(
+  kept: readonly KeptDescription[],
+  next: KeptDescription,
+): readonly KeptDescription[] {
+  const same = kept.find((k) => k.text === next.text);
+  // A held text that was then sent, and refused, still waits for a choice.
+  const entry: KeptDescription = same?.held ? { ...next, held: true } : next;
+  return [...kept.filter((k) => k !== same && (k.held || entry.held)), entry];
 }
 
 /** A comment that was not posted, put back in front of whatever was typed since. */

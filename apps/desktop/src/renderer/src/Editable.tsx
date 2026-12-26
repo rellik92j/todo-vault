@@ -3,6 +3,7 @@ import { isLosslessDescription } from "todo-vault/description";
 
 import { Markdown } from "./Markdown";
 import { RichEditor } from "./RichEditor";
+import { leavingDescription } from "./drafts";
 
 /**
  * Inline editing primitives.
@@ -10,7 +11,8 @@ import { RichEditor } from "./RichEditor";
  * Each commits on blur or Enter and reverts on Escape, and each takes the value
  * fresh from props every render — the snapshot is the source of truth, so a
  * change written by something else while a field is open wins rather than being
- * overwritten by stale local state.
+ * overwritten by stale local state. The description is the exception: there is
+ * too much typed text in it to lose, so see MarkdownEditor.
  */
 
 export function EditableText({
@@ -343,6 +345,7 @@ export function EditableMarkdown({
   setEditing,
   source,
   onCommit,
+  onHold,
   onOpenLink,
 }: {
   value: string;
@@ -353,79 +356,22 @@ export function EditableMarkdown({
   source?: boolean;
   /** `base` is the text the edit began from, which `value` may no longer be. */
   onCommit: (next: string, base: string) => void;
+  /**
+   * The editor closed on typed text that would replace a `value` it never
+   * showed. Nothing is written: the caller keeps the text and asks.
+   */
+  onHold: (text: string, base: string) => void;
   onOpenLink: (href: string) => void;
 }): React.JSX.Element {
-  const [draft, setDraft] = useState(value);
-  const ref = useRef<HTMLTextAreaElement | null>(null);
-
-  // The text the rich editor could not hold as it is. Kept as the text rather
-  // than a flag, so another item or a change to this one is asked afresh.
-  const [altered, setAltered] = useState<string | null>(null);
-
-  const rich = !source && altered !== value && isLosslessDescription(value);
-
-  // The rich editor takes its text once, as it opens. The markdown box takes
-  // each new value, below.
-  const base = useRef(value);
-  useLayoutEffect(() => {
-    if (editing && rich) base.current = value;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editing, rich]);
-
-  useEffect(() => {
-    if (!editing || rich) return;
-    base.current = value;
-    setDraft(value);
-    ref.current?.focus();
-  }, [editing, rich, value]);
-
-  const commit = (next: string): void => {
-    setEditing(false);
-    const trimmed = next.trim();
-    if (trimmed !== value.trim()) onCommit(trimmed, base.current);
-  };
-
-  if (editing && rich) {
-    return (
-      <RichEditor
-        value={value}
-        onCommit={commit}
-        onCancel={() => setEditing(false)}
-        onAltered={() => setAltered(value)}
-      />
-    );
-  }
-
   if (editing) {
     return (
-      <>
-        {!source && (
-          <div className="field-note">
-            Editing as markdown: this description uses formatting the rich editor
-            would rewrite.
-          </div>
-        )}
-        <textarea
-          ref={ref}
-          className="inline-input inline-textarea"
-          rows={8}
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => commit(draft)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              setDraft(value);
-              setEditing(false);
-            }
-            // A newline is the whole point of this field, so Enter alone types
-            // one and committing takes a modifier.
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              commit(draft);
-            }
-          }}
-        />
-      </>
+      <MarkdownEditor
+        value={value}
+        source={source ?? false}
+        onCommit={onCommit}
+        onHold={onHold}
+        onClose={() => setEditing(false)}
+      />
     );
   }
 
@@ -450,6 +396,131 @@ export function EditableMarkdown({
     >
       <Markdown source={value} onOpenLink={onOpenLink} />
     </div>
+  );
+}
+
+/**
+ * The open editor of EditableMarkdown, mounted for one edit.
+ *
+ * Its text is its own from the moment it opens. Unlike the other fields here it
+ * does not take a new `value` while it is open, in either form: that would
+ * throw away what was typed, or swap the editor under the caret. A new value is
+ * shown beside the text instead, and compared when the editor closes.
+ */
+function MarkdownEditor({
+  value,
+  source,
+  onCommit,
+  onHold,
+  onClose,
+}: {
+  value: string;
+  source: boolean;
+  onCommit: (next: string, base: string) => void;
+  onHold: (text: string, base: string) => void;
+  onClose: () => void;
+}): React.JSX.Element {
+  const [base] = useState(value);
+  const [draft, setDraft] = useState(value);
+  // What the box on screen was opened with. The source toggle opens the other
+  // one on the text so far.
+  const [opened, setOpened] = useState({ text: value, source, altered: false });
+  if (opened.source !== source) setOpened({ text: draft, source, altered: false });
+
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+  const rich = !opened.source && !opened.altered && isLosslessDescription(opened.text);
+
+  // In the commit that shows the box, so no key lands on the page in between,
+  // where a bare letter is a shortcut.
+  useLayoutEffect(() => {
+    const box = ref.current;
+    if (rich || !box) return;
+    box.focus();
+    // Typing goes on where the rich editor's text ended.
+    if (draft !== base) box.setSelectionRange(box.value.length, box.value.length);
+    // Only as the box opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rich]);
+
+  const newer = leavingDescription({ text: draft, base, now: value }) === "hold" ? value : null;
+
+  const leave = (text: string): void => {
+    onClose();
+    const trimmed = text.trim();
+    const next = leavingDescription({ text, base, now: value });
+    if (next === "save") onCommit(trimmed, base);
+    // An emptied description has no text to keep.
+    else if (next === "hold" && trimmed) onHold(trimmed, base);
+  };
+
+  // Escape throws the typing away, but not once there is a newer text: a slip
+  // of the key must not lose it, as in a scratch note.
+  const cancel = (): void => {
+    if (newer === null) onClose();
+    else leave(draft);
+  };
+
+  return (
+    <>
+      {rich ? (
+        <RichEditor
+          value={opened.text}
+          takeFocus
+          hint={newer === null ? undefined : "Ctrl+Enter or Esc leaves"}
+          onChange={setDraft}
+          onCommit={leave}
+          onCancel={cancel}
+          onAltered={() => setOpened((now) => ({ ...now, altered: true }))}
+        />
+      ) : (
+        <>
+          {!source && (
+            <div className="field-note">
+              Editing as markdown: this description uses formatting the rich editor
+              would rewrite.
+            </div>
+          )}
+          <textarea
+            ref={ref}
+            className="inline-input inline-textarea"
+            rows={8}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onBlur={() => leave(draft)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                cancel();
+              }
+              // A newline is the whole point of this field, so Enter alone types
+              // one and committing takes a modifier.
+              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                leave(draft);
+              }
+            }}
+          />
+        </>
+      )}
+      {newer !== null && (
+        // A press here does not leave the editor: the kept text's buttons would
+        // come up under the pointer, and a double-click's second press hit one.
+        // The cost is that this text cannot be selected with the mouse.
+        <div className="description-newer" role="status" onMouseDown={(e) => e.preventDefault()}>
+          <div className="field-note">
+            This description was changed while you were editing it.{" "}
+            {newer.trim() ? "It now says:" : "It is now empty."}
+          </div>
+          {newer.trim() && <pre>{newer}</pre>}
+          <div className="field-note">
+            {draft.trim()
+              ? "Leaving saves nothing: your text is kept below the new one, and you choose."
+              : "Leaving saves nothing: the new text stays."}
+          </div>
+        </div>
+      )}
+    </>
   );
 }
 

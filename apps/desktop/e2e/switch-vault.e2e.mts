@@ -621,7 +621,7 @@ describe("a vault switch", { concurrency: 1 }, () => {
     assert.equal(await commentText(), "");
   });
 
-  test("a description changed while its editor was open says so when the save is refused", async () => {
+  test("a description changed before its save was refused says so", async () => {
     const { page } = harness;
     await (await Vault.open(a, { git: true })).updateItem("SW-1", { description: "D zero", summary: "Before" });
     await itemRow(page, "SW-1").filter({ hasText: "Before" }).waitFor();
@@ -630,10 +630,10 @@ describe("a vault switch", { concurrency: 1 }, () => {
     const surface = descriptionSection(page).locator(".rich-surface[contenteditable]");
     await surface.press("Control+End");
     await surface.pressSequentially(" and mine");
-    await (await Vault.open(a, { git: true })).updateItem("SW-1", { description: "D one", summary: "After" });
-    await itemRow(page, "SW-1").filter({ hasText: "After" }).waitFor();
     await hold("vault:update-item", "before", { refuse: "The vault is locked." });
     await surface.press("Control+Enter");
+    await (await Vault.open(a, { git: true })).updateItem("SW-1", { description: "D one", summary: "After" });
+    await itemRow(page, "SW-1").filter({ hasText: "After" }).waitFor();
     await release();
 
     const kept = panel(page).locator(".description-refused");
@@ -642,6 +642,50 @@ describe("a vault switch", { concurrency: 1 }, () => {
     assert.equal(await kept.locator("pre").innerText(), "D zero and mine");
     assert.equal(await descriptionOf(a, "SW-1"), "D one");
   });
+
+  for (const source of [false, true]) {
+    test(`a switch does not save an open ${source ? "markdown box" : "rich editor"} over a change`, async () => {
+      const { page } = harness;
+      const change = async (key: string, description: string, summary: string) => {
+        await (await Vault.open(a, { git: true })).updateItem(key, { description, summary });
+        await itemRow(page, key).filter({ hasText: summary }).waitFor();
+      };
+      const openEditor = async (key: string): Promise<void> => {
+        await openItem(page, key);
+        if (source) await descriptionSection(page).getByRole("button", { name: "source", exact: true }).click();
+        await descriptionSection(page).getByRole("button", { name: "edit", exact: true }).click();
+        await descriptionSection(page).locator(source ? "textarea" : ".rich-surface[contenteditable]").click();
+        await page.keyboard.press("Control+End");
+        await page.waitForTimeout(150);
+      };
+      await change("SW-1", "D zero", "Typed in");
+      await change("SW-2", "D zero", "Only opened");
+
+      // Nothing typed: nothing to write, and nothing to say.
+      await openEditor("SW-2");
+      await change("SW-2", "D one", "Changed, two");
+      await switchTo(b);
+      assert.equal(await descriptionOf(a, "SW-2"), "D one");
+      assert.equal(await toast(page).getByText("is kept with").count(), 0);
+
+      await switchTo(a);
+      await openEditor("SW-1");
+      await page.keyboard.type(" and mine");
+      await change("SW-1", "D one", "Changed, one");
+      await switchTo(b);
+      await toast(page).getByText("Your unsaved description of SW-1 is kept with").waitFor();
+      await openItem(page, "SW-1");
+      assert.equal(await panel(page).locator(".description-refused").count(), 0);
+      assert.equal(await descriptionOf(b, "SW-1"), "");
+
+      await switchTo(a);
+      await openItem(page, "SW-1");
+      const kept = panel(page).locator(".description-refused");
+      await kept.getByText("the description above has changed since").waitFor();
+      assert.equal(await kept.locator("pre").innerText(), "D zero and mine");
+      assert.equal(await descriptionOf(a, "SW-1"), "D one");
+    });
+  }
 
   test("what is typed while a comment is being posted is the next comment", async () => {
     const { page } = harness;
