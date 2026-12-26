@@ -144,6 +144,35 @@ test("renaming a project that never had an item leaves the counters alone", asyn
   assert.equal(await fs.readFile(countersPath(vault), "utf8"), before);
 });
 
+for (const createFirst of [false, true]) {
+  const when = createFirst ? ", after a create has stored such a mark" : "";
+  test(`an item number too large to be exact does not stop any rename${when}`, async () => {
+    const vault = await twoProjects();
+    const big = "20261224123456789";
+    assert.ok(Number(big) > Number.MAX_SAFE_INTEGER);
+    const text = await fs.readFile(path.join(vault.root, "items", "ACME-2.md"), "utf8");
+    await fs.writeFile(
+      path.join(vault.root, "items", `ACME-${big}.md`),
+      text.replace("key: ACME-2", `key: ACME-${big}`).replace(/^id: .*$/m, "id: 7c1f0000-0000-4000-8000-0000000000e2"),
+    );
+    await vault.load();
+    assert.equal(vault.getItem(`ACME-${big}`).summary, "Two");
+    if (createFirst) {
+      await vault.createItem({ project: "ACME", summary: "Next" });
+      const { ACME } = (await counters(vault)) as { ACME: number };
+      assert.ok(ACME > Number.MAX_SAFE_INTEGER, "the create stored a mark that is not exact");
+    }
+
+    await vault.renameProject("ACME", "NEW");
+    assert.equal(vault.getItem(`NEW-${big}`).summary, "Two");
+    if (!createFirst) assert.deepEqual(await counters(vault), { ACME: 2, NEW: 2, OPS: 1 });
+    await vault.renameProject("NEW", "ACME");
+    assert.equal(vault.getItem(`ACME-${big}`).summary, "Two");
+    await vault.renameProject("OPS", "OPT");
+    assert.equal(vault.getItem("OPT-1").summary, "Outside");
+  });
+}
+
 const damaged: Array<[string, string, RegExp]> = [
   ["cut short", '{ "ACME": 2, "OP', /\.counters\.json is not valid JSON \(.+\)/],
   ["empty", "", /\.counters\.json is not valid JSON/],
@@ -151,6 +180,7 @@ const damaged: Array<[string, string, RegExp]> = [
   ["null", "null", /\.counters\.json is not an object of project keys and numbers/],
   ["text for a mark", '{ "ACME": 2, "OPS": "1" }', /\.counters\.json has "1" for OPS, which is not a whole number/],
   ["null for a mark", '{ "ACME": null, "OPS": 1 }', /\.counters\.json has null for ACME, which/],
+  ["a negative mark", '{ "ACME": 2, "OPS": -1 }', /\.counters\.json has -1 for OPS, which/],
   ["a fraction for a mark", '{ "ACME": 2.5, "OPS": 1 }', /\.counters\.json has 2\.5 for ACME, which/],
 ];
 

@@ -3095,7 +3095,9 @@ export class Vault {
         if (item.project === oldKey) {
           const number = item.key.split("-")[1];
           mapping.set(item.key, `${newKey}-${number}`);
-          highest = Math.max(highest, Number(number));
+          // A key may have any number of digits. One past what a number holds
+          // exactly is no mark to count from.
+          if (Number.isSafeInteger(Number(number))) highest = Math.max(highest, Number(number));
         }
       }
       const refused = `Project ${oldKey} was not renamed`;
@@ -4779,7 +4781,8 @@ export class Vault {
    * The counters, or a `VaultError` starting with `refused` if the file is there
    * but does not hold them. For a caller that writes the whole file back, where
    * taking an unread one for empty would lose the other projects' marks. A file
-   * another program holds for a moment is waited for.
+   * another program holds for a moment is waited for. A mark too large to be
+   * exact is accepted, since a create after a hand-made key can store one.
    */
   private async readCountersOrRefuse(refused: string): Promise<Counters> {
     const refuse = (why: string) =>
@@ -4804,7 +4807,7 @@ export class Vault {
       throw refuse("is not an object of project keys and numbers");
     }
     for (const [key, mark] of Object.entries(parsed)) {
-      if (!Number.isSafeInteger(mark) || (mark as number) < 0) {
+      if (!Number.isInteger(mark) || (mark as number) < 0) {
         throw refuse(`has ${JSON.stringify(mark)} for ${key}, which is not a whole number`);
       }
     }

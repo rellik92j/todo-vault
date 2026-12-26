@@ -520,8 +520,10 @@ issued. This is not refused, since the marks cannot tell it from renaming back.
 
 A rename by a build older than this drops the old key's mark, and a project then
 created under that key starts at 1. To restore it, add `"ACME": <last number used>`
-to `.counters.json` while nothing else is writing to the vault. In a vault with
-git, `git show <rename commit>^:.counters.json` has the number.
+to `.counters.json` while nothing else is writing to the vault, and save it as
+UTF-8 without a BOM: with one, the next create takes the file for empty and drops
+the other marks. In a vault with git, `git show <rename commit>^:.counters.json`
+has the number.
 
 The rename refuses, before changing anything, while `.counters.json` is there but
 is not a readable object of whole numbers, because writing it back would lose the
