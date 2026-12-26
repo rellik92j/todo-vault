@@ -77,7 +77,7 @@ not a git repository yet, a banner offers **Turn on history**. Deletes go to
 | | |
 |---|---|
 | **Node.js 22+** | Developed against 24; CI runs both. |
-| **Git** *(recommended)* | Without it the vault keeps no history. |
+| **Git 2.25+** *(recommended)* | Without it the vault keeps no history. |
 | **~350 MB disk** | Electron's runtime, downloaded on first build and cached. |
 | **An Anthropic API key** *(optional)* | Only for in-app AI drafting. |
 | **A Jira Cloud API token** *(optional)* | Only for pushing to Jira. |
@@ -258,7 +258,7 @@ for the complete list**, including every field flag.
 | Global flag | |
 |---|---|
 | `--vault <dir>` | Vault location. Defaults to `$VAULT_DIR`, then `./vault`. |
-| `--git` | Auto-commit every write. Also on when `VAULT_GIT=1`, the same switch the MCP server reads; `--git=false` turns it off. The desktop app always commits. |
+| `--git` | Auto-commit every write, with only the files it touched. Also on when `VAULT_GIT=1`, the same switch the MCP server reads; `--git=false` turns it off. The desktop app always commits. |
 | `--json` | Machine-readable output. |
 
 **Agenda scopes:** `today` (the default), `week`, `nextWeek`, `twoWeeks`,

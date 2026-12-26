@@ -4,6 +4,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
 
+import { assertCanCommitPart, AutoCommit } from "./auto-commit.js";
 import {
   HISTORY_LOG_FORMAT,
   HISTORY_RAW_FORMAT,
@@ -359,6 +360,9 @@ export type TurnOnHistoryResult =
 /** The subject of the commit that proves history works. */
 export const TURN_ON_HISTORY_SUBJECT = "Turn on history";
 
+/** The subject for what a write had changed when it failed partway. */
+export const UNFINISHED_SUBJECT = "Record a write that did not finish";
+
 export interface HistoryQuery {
   /**
    * One item's own changes, back to its creation. It is followed by its `id`
@@ -456,7 +460,13 @@ export class Vault {
    */
   private keptItems: ReadonlyMap<string, Kept<ParsedFile<Item>>> = new Map();
   private keptProjects: ReadonlyMap<string, Kept<ParsedFile<Project>>> = new Map();
-  private lastCommitError?: string;
+  private readonly autoCommit: AutoCommit;
+  /**
+   * What the running write has changed and not committed yet, as absolute
+   * paths. Kept apart from `writing` because a create, a scratch add and an
+   * attachment's copy touch files without taking the write lock.
+   */
+  private readonly touched = new AsyncLocalStorage<Set<string>>();
   /** Set inside freshWrite, so a nested write knows the lock is already held, and what could not be read under it. */
   private readonly writing = new AsyncLocalStorage<WriteScope>();
   /**
@@ -473,6 +483,7 @@ export class Vault {
   constructor(root: string, options: VaultOptions = {}) {
     this.root = path.resolve(root);
     this.options = options;
+    this.autoCommit = new AutoCommit(this.root);
   }
 
   // ---------------------------------------------------------------- paths
@@ -877,7 +888,7 @@ export class Vault {
           // Swapped and then fn started with no await between, as below.
           if (keys === "all") this.swapIndex(read);
           else this.projects = read.projects;
-          return await fn();
+          return await this.recorded(fn);
         }
         const fresh = await this.readItemFiles(typeof keys === "function" ? await keys() : keys);
         // Applied and then fn started with no await between, so a load()
@@ -887,7 +898,7 @@ export class Vault {
           else if (item) this.items.set(key, item);
           else this.items.delete(key);
         }
-        return await fn();
+        return await this.recorded(fn);
       } finally {
         try {
           await release();
@@ -896,6 +907,59 @@ export class Vault {
         }
       }
     });
+  }
+
+  /**
+   * Run a write so that its commit holds the files it touched and no others
+   * (TV-95). Every public method that changes a file runs in one, through
+   * `freshWrite` or directly, and changes files only through the helpers that
+   * record it: `writeItem`, `writeProject`, `writeCounters`, `moveFile`,
+   * `removeFile`, or `touch` beside the change. A path that is not recorded
+   * stays uncommitted, since nothing sweeps it up later.
+   *
+   * If `fn` throws with changes left on disk, they are committed as an
+   * unfinished write. `commit` never throws, so the caller still gets the
+   * error `fn` threw. A key counter on its own waits for the next commit
+   * instead: a write that was refused or undone has nothing else to show.
+   *
+   * Nested calls record in the outermost one.
+   */
+  private async recorded<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.touched.getStore()) return fn();
+    const touched = new Set<string>();
+    return this.touched.run(touched, async () => {
+      try {
+        return await fn();
+      } catch (err) {
+        if ([...touched].every((p) => p === this.countersPath)) {
+          if (this.options.git) this.autoCommit.putOff(touched);
+        } else {
+          await this.commit(UNFINISHED_SUBJECT);
+        }
+        throw err;
+      }
+    });
+  }
+
+  /**
+   * Record paths as changed by the running write. After the change rather than
+   * before it: a hand edit in a file that could not be written is not this
+   * write's to commit.
+   */
+  private touch(...paths: string[]): void {
+    const touched = this.touched.getStore();
+    for (const p of paths) touched?.add(p);
+  }
+
+  /** Rename a file or a folder. A folder's path stands for everything in it. */
+  private async moveFile(from: string, to: string): Promise<void> {
+    await fs.rename(from, to);
+    this.touch(from, to);
+  }
+
+  private async removeFile(filePath: string): Promise<void> {
+    await fs.rm(filePath, { force: true });
+    this.touch(filePath);
   }
 
   private writeStarted(): void {
@@ -1423,6 +1487,9 @@ export class Vault {
         if (hasErrorCode(err, "EEXIST")) throw await this.projectFileTaken(input.key);
         throw err;
       }
+      // `init` made this one and committed nothing. A vault's first project is
+      // the first write after it, often from another process.
+      this.touch(this.countersPath);
       await this.commit(`Add project ${frontmatter.key}`);
       return project;
     });
@@ -1459,9 +1526,11 @@ export class Vault {
   }
 
   async createItem(rawInput: unknown): Promise<Item> {
-    const item = await this.writeNewItem(rawInput);
-    await this.commit(`Add ${item.key}: ${item.summary}`);
-    return item;
+    return this.recorded(async () => {
+      const item = await this.writeNewItem(rawInput);
+      await this.commit(`Add ${item.key}: ${item.summary}`);
+      return item;
+    });
   }
 
   /**
@@ -2244,6 +2313,14 @@ export class Vault {
     sourcePath: string,
     opts: { copy?: boolean; title?: string } = {},
   ): Promise<Item> {
+    return this.recorded(() => this.attach(key, sourcePath, opts));
+  }
+
+  private async attach(
+    key: string,
+    sourcePath: string,
+    opts: { copy?: boolean; title?: string },
+  ): Promise<Item> {
     // Before the copy, so that a refusal leaves no file behind and replaces none.
     const own = (await this.readItemFiles([key])).get(key);
     if (own instanceof UnreadFile) throw notWritable(key, own);
@@ -2292,6 +2369,9 @@ export class Vault {
     const destDir = this.attachmentDir(key);
     await fs.mkdir(destDir, { recursive: true });
     const destPath = path.join(destDir, path.basename(absSource));
+    // Before the copy, unlike the rest: one that fails partway has still
+    // replaced what was there.
+    this.touch(destPath);
     await fs.copyFile(absSource, destPath);
     // Stored POSIX-style so the vault survives being opened on another OS.
     const relative = toPosixPath(path.relative(this.root, destPath));
@@ -2498,13 +2578,13 @@ export class Vault {
     const danglingBacklinks = this.backlinks(item.key).map((i) => i.key);
 
     const trashName = `${item.key}-${stamp}.md`;
-    await fs.rename(this.itemPath(item.key), path.join(this.itemTrashDir, trashName));
+    await this.moveFile(this.itemPath(item.key), path.join(this.itemTrashDir, trashName));
 
     let attachmentsTrashedTo: string | undefined;
     const attachDir = this.attachmentDir(item.key);
     if (await pathExists(attachDir)) {
       const dirName = `${item.key}-${stamp}-attachments`;
-      await fs.rename(attachDir, path.join(this.itemTrashDir, dirName));
+      await this.moveFile(attachDir, path.join(this.itemTrashDir, dirName));
       attachmentsTrashedTo = `.trash/items/${dirName}`;
     }
 
@@ -2608,12 +2688,12 @@ export class Vault {
         );
       }
 
-      await fs.rename(source, this.itemPath(frontmatter.key));
+      await this.moveFile(source, this.itemPath(frontmatter.key));
 
       const stamp = file.slice(frontmatter.key.length + 1, -3);
       const attachSource = path.join(this.itemTrashDir, `${frontmatter.key}-${stamp}-attachments`);
       if (await pathExists(attachSource)) {
-        await fs.rename(attachSource, this.attachmentDir(frontmatter.key));
+        await this.moveFile(attachSource, this.attachmentDir(frontmatter.key));
       }
 
       const item: Item = { ...frontmatter, description: body };
@@ -2688,9 +2768,13 @@ export class Vault {
     const note: ScratchNote = { id: randomUUID(), created: nowIso(), text };
     // Exclusive, though a UUID collision is not a real risk: the point is that
     // this write can never replace a file, whatever is already there.
-    await createFileExclusive(this.scratchPath(note.id), serializeScratch(note));
-    await this.commit("Add scratch note");
-    return note;
+    return this.recorded(async () => {
+      const filePath = this.scratchPath(note.id);
+      await createFileExclusive(filePath, serializeScratch(note));
+      this.touch(filePath);
+      await this.commit("Add scratch note");
+      return note;
+    });
   }
 
   /**
@@ -2702,7 +2786,7 @@ export class Vault {
    *
    * Committed as `Edit scratch note`, once per call: the caller saves when the
    * person is done, not per keystroke. An edit cannot skip the commit, since
-   * `commit()` stages everything and the change would land in the next one.
+   * no later one would take it: the note would stay changed and uncommitted.
    * Saving unchanged text writes and commits nothing.
    *
    * Runs under the write lock, as remove, restore and promote do, so on this
@@ -2736,6 +2820,7 @@ export class Vault {
       const normalized = raw.replace(/^﻿/, "").replace(/\r\n/g, "\n");
       const head = normalized.slice(0, normalized.indexOf("\n---", 3) + 4);
       await writeFileAtomic(filePath, `${head}\n\n${text}\n`);
+      this.touch(filePath);
       await this.commit("Edit scratch note");
       return { ...note, text };
     });
@@ -2790,9 +2875,8 @@ export class Vault {
           trashFailure = err;
         }
       }
-      // Committed even when the trash step failed: the item exists either way,
-      // and leaving it uncommitted would fold it silently into whatever write
-      // comes next.
+      // Committed under its own subject even when the trash step failed, since
+      // the item exists either way.
       await this.commit(`Promote scratch note to ${item.key}`);
       if (trashFailure !== undefined) {
         // Said plainly, because a caller that took this for "nothing happened"
@@ -2812,7 +2896,7 @@ export class Vault {
     const file = `${id}-${stamp}.md`;
     await fs.mkdir(this.scratchTrashDir, { recursive: true });
     try {
-      await fs.rename(this.scratchPath(id), path.join(this.scratchTrashDir, file));
+      await this.moveFile(this.scratchPath(id), path.join(this.scratchTrashDir, file));
     } catch (err) {
       if (hasErrorCode(err, "ENOENT")) return undefined;
       throw err;
@@ -2869,7 +2953,7 @@ export class Vault {
         throw new VaultError(`Scratch note ${note.id} is already on the pad`);
       }
       await fs.mkdir(this.scratchDir, { recursive: true });
-      await fs.rename(source, target);
+      await this.moveFile(source, target);
       await this.commit("Restore scratch note from trash");
       return note;
     });
@@ -3147,7 +3231,7 @@ export class Vault {
         // Everything is under the new key by now. If a failure after this
         // cannot bring the old project back, the items stay where they are,
         // rather than go back to a project that no longer exists.
-        await undo.change(oldPath, () => fs.rm(oldPath, { force: true }), {
+        await undo.change(oldPath, () => this.removeFile(oldPath), {
           stop: true,
           stuck: (_left, edited) =>
             edited
@@ -3503,7 +3587,7 @@ export class Vault {
       await fs.mkdir(this.projectTrashDir, { recursive: true });
       const stamp = nowIso().replace(/[:.]/g, "-");
       const trashName = `${key}-${stamp}.md`;
-      await fs.rename(this.projectPath(key), path.join(this.projectTrashDir, trashName));
+      await this.moveFile(this.projectPath(key), path.join(this.projectTrashDir, trashName));
       this.projects.delete(key);
 
       await this.commit(
@@ -3590,7 +3674,7 @@ export class Vault {
         throw new VaultError(`${file} was not restored, and nothing was changed. ${taken.message}`);
       }
 
-      await fs.rename(source, target);
+      await this.moveFile(source, target);
       const project: Project = { ...frontmatter, description: body };
       this.projects.set(project.key, project);
       await this.commit(`Restore project ${project.key} from trash`);
@@ -3644,8 +3728,9 @@ export class Vault {
    * file is the rest still undone, as there is a project for the items then.
    *
    * No item or attachment is lost in any of these. The index is read again
-   * from disk, so it shows what is there. The next write in the vault commits
-   * whatever was left.
+   * from disk, so it shows what is there. What is left is committed as an
+   * unfinished write (`recorded`). A change that was undone completely leaves
+   * nothing to commit.
    *
    * A process killed partway undoes nothing. `rekeyItems` removes old files
    * only after every new one is written, so that leaves duplicates at worst.
@@ -3653,6 +3738,7 @@ export class Vault {
   private async allOrNothing(fn: (undo: UndoLog) => Promise<void>): Promise<void> {
     const items = new Map(this.items);
     const projects = new Map(this.projects);
+    const touched = [...(this.touched.getStore() ?? [])];
     const undo = new UndoLog(this.root);
     try {
       await fn(undo);
@@ -3661,6 +3747,8 @@ export class Vault {
       if (!left.length) {
         this.items = items;
         this.projects = projects;
+        this.touched.getStore()?.clear();
+        this.touch(...touched);
         throw err;
       }
       this.swapIndex(await this.readIndex());
@@ -3837,7 +3925,7 @@ export class Vault {
     for (const move of attachMoves) {
       if (await pathExists(move.from)) {
         await fs.mkdir(path.dirname(move.to), { recursive: true });
-        await fs.rename(move.from, move.to);
+        await this.moveFile(move.from, move.to);
         // The folder stays with whichever copy of the item is kept.
         undo.moved(move.from, move.to, {
           keepIfLeft: [move.oldPath],
@@ -3852,7 +3940,7 @@ export class Vault {
     const live = new Set(rewritten.map((i) => this.itemPath(i.key)));
     for (const filePath of vacated) {
       if (live.has(filePath)) continue;
-      await undo.change(filePath, () => fs.rm(filePath, { force: true }), { check: check(filePath) });
+      await undo.change(filePath, () => this.removeFile(filePath), { check: check(filePath) });
     }
     for (const from of mapping.keys()) {
       if (!rewritten.some((i) => i.key === from)) this.items.delete(from);
@@ -3925,8 +4013,8 @@ export class Vault {
       repoRoot,
       ignored,
       lastCommit,
-      lastError: this.lastCommitError,
-      healthy: enabled && gitAvailable && isRepo && !ignored && !this.lastCommitError,
+      lastError: this.autoCommit.lastError,
+      healthy: enabled && gitAvailable && isRepo && !ignored && !this.autoCommit.lastError,
     };
   }
 
@@ -3950,9 +4038,14 @@ export class Vault {
    *    can land. The initial commit is `--allow-empty` so that the same proof
    *    works for a repo that exists, has nothing to stage, and was failing to
    *    commit. It is read back from `git log` before `done` is returned.
+   *
+   * It is a snapshot, so unlike a write's commit it takes everything in the
+   * vault's folder, hand edits included. In a repo that holds more than the
+   * vault it takes nothing outside that folder (TV-95).
    */
   async turnOnHistory(options: TurnOnHistoryOptions = {}): Promise<TurnOnHistoryResult> {
-    const git = (args: string[]) => execFileAsync("git", args, { cwd: this.root });
+    const git = (args: string[]) =>
+      execFileAsync("git", args, { cwd: this.root, maxBuffer: Number.POSITIVE_INFINITY });
 
     try {
       await execFileAsync("git", ["--version"]);
@@ -3991,19 +4084,26 @@ export class Vault {
         await git(["config", "user.email", identity.email]);
       }
 
-      await git(["add", "-A"]);
-      await git(["commit", "--allow-empty", "-q", "-m", TURN_ON_HISTORY_SUBJECT, "--no-verify"]);
+      await assertCanCommitPart(this.root);
+      await git(["add", "-A", "--", "."]);
+      // Where git ignores every file here, "." matches nothing and is refused.
+      // `--only` with no path then makes the empty commit, and still leaves
+      // what is staged elsewhere in the repo out of it.
+      const { stdout: tracked } = await git(["ls-files", "--", "."]);
+      await git([
+        ...["commit", "--allow-empty", "--only", "-q", "-m", TURN_ON_HISTORY_SUBJECT, "--no-verify"],
+        ...(tracked ? ["--", "."] : []),
+      ]);
       const { stdout } = await git(["log", "-1", "--format=%h%x00%s"]);
       const [hash = "", subject = ""] = stdout.trim().split("\0");
       if (subject !== TURN_ON_HISTORY_SUBJECT) {
         throw new Error(`the newest commit is "${subject}", not the one just made`);
       }
 
-      this.lastCommitError = undefined;
+      this.autoCommit.caughtUp();
       return { outcome: "done", commit: { hash, subject } };
     } catch (err) {
-      const stderr = (err as { stderr?: string }).stderr?.trim();
-      const detail = stderr || (err instanceof Error ? err.message : String(err));
+      const detail = gitStderr(err).trim() || (err instanceof Error ? err.message : String(err));
       throw new VaultError(`History could not be turned on: ${detail.split("\n")[0]}`);
     }
   }
@@ -4779,6 +4879,7 @@ export class Vault {
     const text = itemText(item);
     const target = this.itemPath(item.key);
     await (exclusive ? createFileExclusive(target, text) : writeFileAtomic(target, text));
+    this.touch(target);
   }
 
   /** `exclusive` refuses to replace a file already there, as for `writeItem`. */
@@ -4786,6 +4887,7 @@ export class Vault {
     const text = projectText(project);
     const target = this.projectPath(project.key);
     await (exclusive ? createFileExclusive(target, text) : writeFileAtomic(target, text));
+    this.touch(target);
   }
 
   /**
@@ -4840,6 +4942,7 @@ export class Vault {
 
   private async writeCounters(counters: Counters): Promise<void> {
     await writeFileAtomic(this.countersPath, `${JSON.stringify(counters, null, 2)}\n`);
+    this.touch(this.countersPath);
   }
 
   /**
@@ -4899,39 +5002,30 @@ export class Vault {
   }
 
   /**
-   * Commit a file the vault keeps but does not write itself — `jira-map.yaml`,
-   * written by `writeJiraMap` — so a change made in Settings → Jira lands in
-   * history like every other write, and can be taken back the same way.
+   * Commit files the vault keeps but does not write itself, named by their
+   * path from its root: `jira-map.yaml`, written by `writeJiraMap`. A change
+   * made in Settings → Jira then lands in history like every other write, and
+   * can be taken back the same way. Nothing else that is changed goes with it.
    * Best-effort, exactly as the vault's own commits are.
    */
-  async commitChange(message: string): Promise<void> {
-    await this.commit(message);
+  async commitChange(message: string, files: readonly string[]): Promise<void> {
+    await this.recorded(async () => {
+      this.touch(...files.map((file) => path.resolve(this.root, file)));
+      await this.commit(message);
+    });
   }
 
   /**
-   * Best-effort git commit. Never throws — version history is a bonus, not a
-   * dependency — but the reason for a failure is kept so `gitStatus()` can
-   * report it. Silently doing nothing is the failure that loses work.
+   * Best-effort git commit of what the running write has touched so far. Never
+   * throws — version history is a bonus, not a dependency — but the reason for
+   * a failure is kept so `gitStatus()` can report it. Silently doing nothing
+   * is the failure that loses work.
    */
   private async commit(message: string): Promise<void> {
-    if (!this.options.git) return;
-    try {
-      await execFileAsync("git", ["add", "-A"], { cwd: this.root });
-      await execFileAsync("git", ["commit", "-m", message, "--no-verify"], { cwd: this.root });
-      this.lastCommitError = undefined;
-    } catch (err) {
-      const text = [
-        err instanceof Error ? err.message : String(err),
-        (err as { stdout?: string }).stdout ?? "",
-        (err as { stderr?: string }).stderr ?? "",
-      ].join("\n");
-
-      // An empty commit is not a problem — it means an identical write landed
-      // twice, which happens whenever a no-op update is saved.
-      this.lastCommitError = /nothing to commit|nothing added to commit/i.test(text)
-        ? undefined
-        : text.trim().split("\n")[0];
-    }
+    const touched = this.touched.getStore();
+    const files = [...(touched ?? [])];
+    touched?.clear();
+    if (this.options.git) await this.autoCommit.commit(message, files);
   }
 }
 
