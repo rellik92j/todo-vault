@@ -303,9 +303,10 @@ Quit Desktop fully and reopen it after editing the file. Closing it to the tray
 is not quitting.
 
 The tools cover:
-- **Reading:** filtered lists, a full item with children and backlinks, the
-  agenda, the project list, and the vault's own rules for agents
-  (`vault_get_protocol`, which returns a `PROTOCOL.md` at the top of the vault).
+- **Reading:** filtered lists, a full item with children and backlinks, what
+  changed on an item and when (`vault_get_history`), the agenda, the project
+  list, and the vault's own rules for agents (`vault_get_protocol`, which returns
+  a `PROTOCOL.md` at the top of the vault).
 - **Writing:** create, update, move through the workflow, tick recurring work,
   reorder, comment, link and attach.
 - **Projects:** create, rename (which re-keys every item), reorder, hide, and
@@ -320,7 +321,8 @@ children returns the list of what is in the way.
 
 Some operations exist on only one surface:
 - `doctor`, `git-status`, `jira csv` and `jira record` are CLI-only.
-- `history` is in the CLI and the app.
+- The history of the whole vault or a project is in the CLI and the app. Claude
+  reads one item's at a time.
 - Bulk edit and sending to Jira are app-only.
 
 ---

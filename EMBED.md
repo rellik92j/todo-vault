@@ -338,6 +338,18 @@ both:
   keeps no reflogs or has lost that one too. With the reflog there, as it is by
   default, the read rejects.
 
+What a page holds is fuller from the same release (TV-97):
+
+- **A description change too large to diff line by line** (`body.truncated`) has
+  its old and new text in `body.before` and `body.after`, without the lines at
+  the start and the end that both share. `body.lines` is still empty.
+- **The first entry of a list, or the last one removed,** is in `items` like any
+  other. `before` or `after` is still absent on the side without a list, and the
+  other is still the count, or the joined values of a list like `labels`.
+- **A change to a file of over 1,000 lines** says what changed. Before, it could
+  come back as `unparsed`. On a page whose patches are over 32 MB it still can,
+  so ask for fewer changes at a time there.
+
 **Before that release, an empty page can be a failed read.** `getHistory` in
 v0.15.0 and earlier gives `{ entries: [], hasMore: false }` for every one of the
 cases above, failures included, and never sets `noHistory`. An app that pins an

@@ -406,6 +406,14 @@ const HISTORY_CONFIG = [
 /** The most that is read of one page's patches. */
 const PATCH_LIMIT_MB = 32;
 
+/**
+ * Lines of context in a patch: more than any item file has, so that each patch
+ * holds its whole file. The second is for a page that is over PATCH_LIMIT_MB
+ * with the first, which takes a file of some thousand lines changed in most of
+ * its commits. Files of up to 1,000 lines are still whole then.
+ */
+const PATCH_CONTEXT = [1_000_000, 1000];
+
 /** What a failed git run printed on stderr, or "" when it never ran. */
 function gitStderr(err: unknown): string {
   const { stderr } = (err ?? {}) as { stderr?: Buffer | string };
@@ -4445,7 +4453,7 @@ export class Vault {
   }
 
   /** Run `git log --patch` with these arguments, for `parseGitLog` to read. */
-  private async readPatches(args: string[]): Promise<string> {
+  private async readPatches(args: string[], [context, ...less] = PATCH_CONTEXT): Promise<string> {
     const read = [
       "log",
       "--no-color",
@@ -4458,15 +4466,21 @@ export class Vault {
       // With this much context the single hunk spans the whole file, so
       // history.ts can rebuild both sides byte-for-byte and run the real
       // frontmatter parser over them. Exact for multi-line YAML and the nested
-      // sync block, where no hunk heuristic can be. The largest patch in a real
-      // 110-commit vault is 18 KB, so it costs nothing.
+      // sync block, where no hunk heuristic can be. A file longer than this
+      // loses what changed in it, and long comment threads do pass 1,000 lines.
       "--patch",
-      "--unified=1000",
+      `--unified=${context}`,
       `--format=${HISTORY_LOG_FORMAT}`,
       ...args,
     ];
-    // Cheap insurance the measurements say we will not need.
-    return (await this.readGit(read, { maxBuffer: PATCH_LIMIT_MB * 1024 * 1024 })).toString("utf8");
+    try {
+      const maxBuffer = PATCH_LIMIT_MB * 1024 * 1024;
+      return (await this.readGit(read, { maxBuffer })).toString("utf8");
+    } catch (err) {
+      // A page that says less about its longest files, rather than no page.
+      if (less.length === 0 || !hasErrorCode(err, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")) throw err;
+      return this.readPatches(args, less);
+    }
   }
 
   /**
