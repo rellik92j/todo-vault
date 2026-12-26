@@ -573,8 +573,9 @@ refuses while an item that moves has a second file.
 Both also refuse, before changing anything, when an item whose references need
 updating was loaded from a file that is not named for it (`Copy of OPS-1.md`
 declaring `OPS-1`), since the update would be written over `OPS-1.md`. Where case
-counts in filenames, `ops-1.md` beside `OPS-1.md` is such a file. On its own it is
-the item's file, and is replaced by one named for the key in upper case. And both
+counts in filenames, `ops-1.md` beside `OPS-1.md`, readable or not, is such a
+file. On its own it is the item's file, and is replaced by one named for the key in
+upper case. And both
 compare each file they replace or remove with what they read under the lock. If
 one was edited in between, the edit is kept, everything else is undone, and the
 error says to try again. Undoing, for this or any other failure, also leaves a
@@ -591,8 +592,11 @@ well-formed `key` or `project` in it, when the vault has that project.
 
 `deleteItem` refuses by the rule a move uses for a child that cannot be read, with
 `cascade` or without: trashing its parent would leave it naming an item that is
-gone (TV-122). Other unreadable files that may be a child, since they do not say
-clearly whether they have a parent, are given to its `onPassedOver`.
+gone (TV-122). A `parent` that is not a string, such as a list, does not tell the
+parent, for either. Other unreadable files that may be a child are given to its
+`onPassedOver`: the ones that do not say clearly whether they have a parent, and
+the ones whose YAML will not parse and that mention a trashed key or show no
+project.
 
 Both preserve every `id`, which is the point of having one: identity survives
 even though the human-facing key does not. `sync.jiraKey` is left alone, because

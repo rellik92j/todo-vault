@@ -3553,7 +3553,9 @@ export class Vault {
   /**
    * The same check for trashing `subtree` (TV-122), but only for children: a
    * copy of an item is not trashed with it, readable or not. Returned are the
-   * files that do not stop it and cannot show that they are not a child.
+   * files that do not stop it and cannot show that they are not a child. One
+   * whose YAML will not parse is among them if it mentions a trashed item at
+   * all, since its `parent` line may not be recognised as one.
    *
    * The message must not say "beneath it", which the desktop app takes as the
    * refusal that `cascade` answers.
@@ -3572,7 +3574,8 @@ export class Vault {
       );
     }
     if (subtree[0].type === "subtask") return [];
-    return unread.filter((u) => !u.whole || u.parentUnclear || (!u.data && isUnplaced(u, this.projects)));
+    const keys = subtree.map((i) => i.key);
+    return unread.filter((u) => (u.data ? u.parentUnclear : mayName(u, keys, this.projects)));
   }
 
   /**
@@ -3582,7 +3585,8 @@ export class Vault {
    *
    * An item loaded from `Copy of OPS-1.md` is written to OPS-1.md, so a file
    * there that could not be read would lose its text to the copy's. The same
-   * goes for `ops-1.md` beside OPS-1.md, where case counts in filenames.
+   * goes for `ops-1.md` beside OPS-1.md, readable or not, where case counts in
+   * filenames.
    */
   private assertReferencesWritable(
     refused: string,
@@ -3599,7 +3603,8 @@ export class Vault {
       const names = this.itemFiles.declaring.get(item.key) ?? [];
       const source = names.at(-1);
       if (!refers || source === undefined || source === `${item.key}.md`) continue;
-      if (fileKey(source) === item.key && names.filter((name) => fileKey(name) === item.key).length === 1) continue;
+      const sameName = [...names, ...unread.map((u) => u.name)].filter((name) => fileKey(name) === item.key);
+      if (fileKey(source) === item.key && sameName.length === 1) continue;
       left.push(`items/${source}: it declares key: ${item.key}, so rename it to ${item.key}.md, or delete it if items/${item.key}.md is the one to keep`);
       left.push(...unread.filter((u) => fileKey(u.name) === item.key).map((u) => u.line));
     }
@@ -5440,7 +5445,8 @@ function couldBeChild(subtree: readonly Item[], unread: UnreadItem): boolean {
 /** Frontmatter that does not say whether the item has a parent, or which. */
 function leavesParentUnclear(data: Record<string, unknown>): boolean {
   if (data.parent === undefined || data.parent === null) return data.type === "subtask";
-  return !ITEM_KEY_RE.test(String(data.parent));
+  // A list of one key would pass as that key, if it were made a string.
+  return typeof data.parent !== "string" || !ITEM_KEY_RE.test(data.parent);
 }
 
 /**

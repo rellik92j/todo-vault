@@ -283,6 +283,23 @@ test("where case counts, a move or rename names the second file of an item it ha
   assert.deepEqual(await filesOf(vault), before);
 });
 
+test("where case counts, so does one beside an upper-case file that cannot be read", async (t) => {
+  const { vault, items } = (await caseCounts(t)) ?? {};
+  if (!vault || !items) return;
+  await fs.rename(path.join(items, "OPS-1.md"), path.join(items, "ops-1.md"));
+  await fs.writeFile(path.join(items, "OPS-1.md"), BROKEN);
+  const before = await filesOf(vault);
+  for (const op of [() => vault.renameProject("ACME", "NEW"), () => vault.moveItemsToProject("ACME-1", "OPS")]) {
+    await assert.rejects(op(), (err: Error) => {
+      assert.match(err.message, /and nothing was changed\. 2 file\(s\)/);
+      assert.match(err.message, /^items\/OPS-1\.md: Frontmatter is not valid YAML/m);
+      assert.match(err.message, /^items\/ops-1\.md: it declares key: OPS-1, so rename it to OPS-1\.md/m);
+      return true;
+    });
+    assert.deepEqual(await filesOf(vault), before);
+  }
+});
+
 test("a refused rename gives each file one line, and names at most ten", async () => {
   const vault = await twoProjects();
   for (let n = 10; n < 22; n++) {

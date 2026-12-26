@@ -157,6 +157,37 @@ test("a broken file elsewhere stops a delete only if it names the item as its pa
   assert.deepEqual(names(files), ["items/OPS-7.md", "items/OPS-8.md", "items/my note.md"]);
 });
 
+test("a parent given as a list is not clear, so it stops a delete and a move in its project", async () => {
+  for (const list of ["parent: [ACME-1]", "parent:\n  - ACME-1"]) {
+    const vault = await twoProjects();
+    await edit(vault, "ACME-2.md", "parent: ACME-1", list);
+    for (const cascade of [false, true]) {
+      await refuses(vault, () => vault.deleteItem("ACME-1", { cascade }), /^items\/ACME-2\.md: parent: /m);
+    }
+    await assert.rejects(vault.moveItemsToProject("ACME-1", "OPS"), /^items\/ACME-2\.md: parent: /m);
+  }
+});
+
+test("a delete names a broken file elsewhere whose parent line is not recognised", async () => {
+  const shapes: Array<[string, boolean]> = [
+    ["parent: [ACME-3]\nstatus: todo", true],
+    ["  parent: ACME-3\nthis: [is not valid", true],
+    ['"parent": ACME-3\nthis: [is not valid', true],
+    ["parent:\n  ACME-3\nthis: [is not valid", true],
+    // Another item, though its key starts the same.
+    ["  parent: ACME-33\nthis: [is not valid", false],
+    // Readable enough to show that it is only a dependency.
+    ["dependsOn: [ACME-3]\nstatus: todo", false],
+  ];
+  for (const [lines, named] of shapes) {
+    const vault = await twoProjects();
+    await fs.writeFile(itemFile(vault, "OPS-9.md"), `---\nkey: OPS-9\n${lines}\n---\n`);
+    let files: string[] | undefined;
+    await vault.deleteItem("ACME-3", { onPassedOver: (f) => (files = f) });
+    assert.deepEqual(names(files), named ? ["items/OPS-9.md"] : undefined, lines);
+  }
+});
+
 // -------------------------------------------------------- hiding a project
 
 test("hiding a project refuses while it has an unreadable item that may be open", async (t) => {
