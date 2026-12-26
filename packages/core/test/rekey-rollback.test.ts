@@ -280,3 +280,133 @@ test("a create or rename onto a project file that declares another key names bot
   await assert.rejects(vault.renameProject("ACME", "NEW"), expected);
   assert.equal(await fs.readFile(file, "utf8"), text);
 });
+
+type ReadIndex = (options?: { from?: string }) => Promise<{ items: Map<string, unknown>; projects: Map<string, unknown> }>;
+
+/**
+ * load() on `vault` with something done inside each of its reads, so that it
+ * gets to its last attempt: `overlap(n, read)` runs in place of read `n` and
+ * returns what the load is to go on with. Only load()'s own reads count, and
+ * `whole` is how many times the vault was read in full for any reason.
+ */
+async function loadOverlapped(
+  vault: Vault,
+  overlap: (n: number, read: () => ReturnType<ReadIndex>) => ReturnType<ReadIndex>,
+): Promise<{ reads: number; whole: number; result: Awaited<ReturnType<Vault["load"]>> }> {
+  const patched = vault as unknown as { readIndex: ReadIndex };
+  const readIndex = patched.readIndex.bind(vault);
+  let reads = 0;
+  let whole = 0;
+  patched.readIndex = async (options) => {
+    if (!(options as { projectsOnly?: boolean } | undefined)?.projectsOnly) whole++;
+    return options?.from === "changed" ? overlap(++reads, () => readIndex(options)) : readIndex(options);
+  };
+  try {
+    const result = await vault.load();
+    return { reads, whole, result };
+  } finally {
+    patched.readIndex = readIndex;
+  }
+}
+
+/**
+ * load() whose last read sees a rename of ACME to NEW with every item already
+ * under its new key, just before the rename fails and is undone (TV-103).
+ */
+async function loadDuringUndoneRename(t: TestContext, vault: Vault, beforeReread = () => {}) {
+  const target = path.join(vault.root, "projects/ACME.md");
+  const realRm = fs.rm.bind(fs) as (...args: unknown[]) => Promise<void>;
+  let atFailure: (() => Promise<void>) | undefined;
+  const rm = mock.method(fs, "rm", async (...args: unknown[]) => {
+    if (!atFailure || String(args[0]) !== target) return realRm(...args);
+    await atFailure();
+    throw Object.assign(new Error(`EPERM: operation not permitted, rm '${target}'`), { code: "EPERM" });
+  });
+  t.after(() => rm.mock.restore());
+
+  const loaded = await loadOverlapped(vault, async (n, read) => {
+    if (n < 3) {
+      const seen = await read();
+      await vault.updateItem("OPS-1", { summary: `Written during read ${n}` });
+      return seen;
+    }
+    let seen: Awaited<ReturnType<ReadIndex>> | undefined;
+    atFailure = async () => void (seen = await read());
+    await assert.rejects(vault.renameProject("ACME", "NEW"), /EPERM/);
+    atFailure = undefined;
+    beforeReread();
+    assert.ok(seen?.items.has("NEW-1") && seen.projects.has("NEW"), "the last read saw the new keys");
+    return seen;
+  });
+  assert.equal(loaded.reads, 3, "the load was on its last attempt");
+  return loaded;
+}
+
+test("a rename undone during load()'s last read leaves none of its new keys in the index (TV-103)", async (t) => {
+  const vault = await vaultToRekey();
+  const { result } = await loadDuringUndoneRename(t, vault);
+
+  assert.deepEqual(indexed(vault), indexed(await Vault.open(vault.root)), "the index is what is on disk");
+  assert.deepEqual(vault.listItems({ limit: 500 }).items.map((i) => i.key).sort(), ["ACME-1", "ACME-2", "ACME-3", "OPS-1"]);
+  assert.deepEqual(result, { items: 4, projects: 2, errors: [], notices: [] });
+});
+
+test("a load that cannot take the lock after an undone rename says so, and the next one is right (TV-103)", async (t) => {
+  const vault = await vaultToRekey();
+  const lock = path.join(vault.root, ".write-lock");
+  const realMkdir = fs.mkdir.bind(fs) as (...args: unknown[]) => Promise<unknown>;
+  let refuse = false;
+  const mkdir = mock.method(fs, "mkdir", async (...args: unknown[]) => {
+    if (refuse && args[0] === lock) throw Object.assign(new Error("EROFS: mkdir"), { code: "EROFS" });
+    return realMkdir(...args);
+  });
+  t.after(() => mkdir.mock.restore());
+
+  const { result } = await loadDuringUndoneRename(t, vault, () => void (refuse = true));
+  assert.equal(result.notices.length, 1);
+  assert.match(result.notices[0], /could not be created: EROFS\), so the items and the projects written during this load/);
+
+  await vault.load();
+  assert.deepEqual(indexed(vault), indexed(await Vault.open(vault.root)));
+});
+
+/** OPS-2, made by another process, in a file not named after its key. Nothing else refers to it, so a rename goes ahead. */
+async function addMisnamed(vault: Vault): Promise<void> {
+  const other = await Vault.open(vault.root);
+  const { key } = await other.createItem({ project: "OPS", summary: "Misnamed" });
+  assert.equal(key, "OPS-2");
+  await fs.rename(path.join(vault.root, "items/OPS-2.md"), path.join(vault.root, "items/copy.md"));
+}
+
+for (const when of ["before", "since"]) {
+  test(`an item in a file not named after its key, there ${when} the last load, stays listed through an undone rename (TV-103)`, async (t) => {
+    const vault = await vaultToRekey();
+    await addMisnamed(vault);
+    if (when === "before") await vault.load();
+    await loadDuringUndoneRename(t, vault);
+    assert.ok(vault.hasItem("OPS-2"));
+    assert.deepEqual(indexed(vault), indexed(await Vault.open(vault.root)));
+  });
+}
+
+test("an item in a file not named after its key stays listed when item writes overlap every read of a load", async () => {
+  const vault = await vaultToRekey();
+  await addMisnamed(vault);
+  const { reads, whole } = await loadOverlapped(vault, async (n, read) => {
+    const seen = await read();
+    await vault.updateItem("OPS-1", { summary: `Written during read ${n}` });
+    return seen;
+  });
+  assert.ok(vault.hasItem("OPS-2"));
+  assert.equal(vault.getItem("OPS-1").summary, "Written during read 3");
+  assert.deepEqual([reads, whole], [3, 3], "only the item written is read again, not the whole vault");
+});
+
+test("a load that no write overlaps reads the vault once and takes no lock", async (t) => {
+  const vault = await vaultToRekey();
+  const mkdir = mock.method(fs, "mkdir");
+  t.after(() => mkdir.mock.restore());
+  const { reads, whole } = await loadOverlapped(vault, (_n, read) => read());
+  assert.deepEqual([reads, whole], [1, 1]);
+  assert.equal(mkdir.mock.callCount(), 0);
+});
