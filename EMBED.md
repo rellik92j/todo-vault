@@ -197,7 +197,7 @@ resolves.
 `refresh(): Promise<RefreshResult>` brings the vault in memory up to date with
 the disk, and does nothing else (TV-105). Use it to check an item just before a write,
 then read the item with `read(fn)`. `snapshot()` also gives a fresh read, but
-it runs four `git` commands and lists the trash and the scratch pad as well.
+it starts `git`, usually one to three times, and lists the trash and the scratch pad too.
 
 ```ts
 await service.refresh();
