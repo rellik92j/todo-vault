@@ -6471,3 +6471,53 @@ desktop board does not pass one yet (TV-151).
 **Tests.** `expected-status.test.ts` in core for the rules, and in host for the
 gap itself: it holds the lock, lets the write reach it, and changes the status
 then. `mcp-expected-status.test.ts` goes over stdio.
+
+## A snapshot starts one git, not four ✅ built
+
+TV-120. `gitStatus()` ran four git processes in turn for every snapshot, and an
+edit in the app takes two: the reply, and the watcher's reload. Once a load read
+only what had changed (TV-105), that was most of what an edit waited for.
+
+**One question first, then only what its answer calls for.** One `rev-parse` gives
+the repository's root, whether the vault is that root, and the full hash of the
+newest commit. `check-ignore` runs only for a vault inside a larger repository,
+since git never ignores a root. `log -1` runs only for a hash not seen the time
+before. `git --version` runs only when git gave no answer at all. So an unchanged
+vault costs one process, and an edit three where it was eight.
+
+**Only a commit is remembered, by its full hash.** Remembering git's version and the
+root while the vault is open was the first idea. It saves no more, and it would
+have missed a repository that was removed or replaced. The root, the ignore rules and
+the newest commit's hash are asked for each time, so `git init`, a new ignore rule, an
+amend or a reset show at the next snapshot. The hash is of `HEAD^{commit}`, because
+plain `HEAD` gives one even when that commit is damaged, and what was remembered would
+then hide it.
+
+**Three rare changes are seen late, and that was accepted.** They leave the hash as it
+is, so they show only after the next commit, or once the vault is opened again.
+`git replace` can give the newest commit another subject or date. The length of a
+short hash can change, by `core.abbrev` or as the repository grows; the old one still
+names the same commit. And the newest commit's parent or tree can go missing after it
+was remembered: `log -1` would fail and report no last commit, but does not run, so
+`HEAD^{commit}` shows only damage to that commit itself. Asking for the replace refs
+and the short hash in the first read would catch the first two, still in one process,
+but would make every snapshot's answer longer and harder to parse for cases a vault
+is unlikely to meet.
+
+**After its own commit it starts both reads at once.** The vault knows that a commit is
+likely, and that only decides when the `log` starts. If what it read is not the hash
+`rev-parse` gives, it is read again.
+
+**A git that was killed is not an answer.** Only 128, git's own code for a fatal
+error, means that there is no repository. After any other failure `--version` tells
+whether git is there at all, and if so the question is put once more. Before, a
+`rev-parse` that was killed made one snapshot say "not a repository".
+
+**Considered and not done.** All four at once is as quick to wait for and starts as
+many. Reading `.git` directly would miss worktrees, packed refs and a repository
+that git refuses. Taking the last commit from the app's own would miss everyone
+else's.
+
+**Tests.** `git-status.test.ts` lets git log its own starts (`GIT_TRACE2_EVENT`) and
+compares every answer with the four old commands. `git-processes.test.ts` in host
+counts a whole edit.

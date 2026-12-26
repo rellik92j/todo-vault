@@ -148,6 +148,10 @@ From the release after v0.13.1 (TV-105):
   changed**, going by each file's stat ([SCHEMA.md](SCHEMA.md#concurrency) has
   the rules). `reload()` reads every file, so use it for a refresh the user
   asks for.
+- **`git.lastCommit` is remembered while the newest commit's full hash stays the
+  same**, from the release after v0.16.0 (TV-120), so a `git replace` of that commit,
+  a change in the length of short hashes, or its parent or tree going missing shows
+  only after the next commit or once the vault is opened again.
 
 #### Opening another vault
 
@@ -197,7 +201,7 @@ resolves.
 `refresh(): Promise<RefreshResult>` brings the vault in memory up to date with
 the disk, and does nothing else (TV-105). Use it to check an item just before a write,
 then read the item with `read(fn)`. `snapshot()` also gives a fresh read, but
-it runs four `git` commands and lists the trash and the scratch pad as well.
+it starts `git`, usually one to three times, and lists the trash and the scratch pad too.
 
 ```ts
 await service.refresh();
