@@ -6,7 +6,7 @@
  * vault clean" is the guard against it, so a new write method belongs in it.
  */
 import { strict as assert } from "node:assert";
-import { execFile } from "node:child_process";
+import { ChildProcess, execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -641,6 +641,47 @@ test("a removed item file that can't be read stays uncommitted and stops no comm
   assert.equal((await vault.gitStatus()).lastError, undefined);
   assert.deepEqual(await uncommitted(vault.root), [" D items/ACME-1.md", " D items/ACME-2.md"]);
 });
+
+/** Run a write while each `git cat-file` either does not start or is killed at once. Returns how many there were. */
+async function withoutCatFile(how: "not started" | "killed", write: () => Promise<unknown>): Promise<number> {
+  type Spawn = (this: ChildProcess, options: { file: string; args: string[] }) => number;
+  const proto = ChildProcess.prototype as unknown as { spawn: Spawn };
+  const real = proto.spawn;
+  let failed = 0;
+  const spawn = mock.method(proto, "spawn", function (this: ChildProcess, options: Parameters<Spawn>[0]) {
+    if (!options.args.includes("cat-file")) return real.call(this, options);
+    failed += 1;
+    if (how === "not started") return real.call(this, { ...options, file: "git-that-is-not-here" });
+    const started = real.call(this, options);
+    this.kill();
+    return started;
+  });
+  try {
+    await write();
+  } finally {
+    spawn.mock.restore();
+  }
+  return failed;
+}
+
+for (const how of ["not started", "killed"] as const) {
+  test(`a git ${how} while it reads the removed file fails the commit, not half of the move`, async () => {
+    const vault = await gitVault();
+    await vault.createItem({ project: "ACME", summary: "One" });
+    const off = await Vault.open(vault.root);
+    await off.moveItemsToProject("ACME-1", "OPS");
+    await vault.load();
+
+    assert.equal(await withoutCatFile(how, () => vault.addComment("OPS-1", "Said")), 1);
+    assert.match((await vault.gitStatus()).lastError ?? "", /git/);
+    assert.equal((await subjects(vault.root))[0], "Add ACME-1: One");
+
+    await vault.addComment("OPS-1", "Said again");
+    assert.equal((await vault.gitStatus()).lastError, undefined);
+    assert.deepEqual(await committed(vault.root), ["items/ACME-1.md", "items/OPS-1.md"]);
+    assert.deepEqual(await historyOf(vault, "OPS-1"), ["Comment on OPS-1", "Add ACME-1: One"]);
+  });
+}
 
 test("an item file deleted by hand stays uncommitted when another item's file is new", async () => {
   const vault = await gitVault();

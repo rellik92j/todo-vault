@@ -6405,6 +6405,17 @@ found. Two items share an `id` once a file has been copied by hand, and picking
 one here gave each of them the other's past. The reader tells them apart by key,
 so it has to find them all.
 
+**Items that share an `id` can still show each other's past,** when the commit
+already has one half of each and so looks whole. Taking the rest whenever the
+numbers of new and removed files differ was tried. It repaired a moved item whose
+project was then renamed, but the hand-made copy lost its own past if it had the
+original's number, which it keeps without that. So it was left out, and
+`SCHEMA.md` names the limit.
+
+**A git that did not start or was killed fails the commit.** Only one that exits
+with a code is taken to have met a damaged file. Otherwise one bad moment would
+commit half of a move, and the item's history could not be put right later.
+
 **Two commits still take the whole vault folder:** turning on history, which is a
 snapshot, and the first commit in an empty repository. Without the second, someone
 who ran `git init` by hand would have had none of the existing items in history.

@@ -984,10 +984,14 @@ extension, and the CLI. The defences:
   hand, with its `id` left in, can go in as well. Any other item file removed
   by hand stays uncommitted, and so do the item's attachments.
 
-  One case still loses that history: a process killed in the middle of a move,
-  with the new file written and the old one not yet removed, and then a delete
-  of the item under its old key. The delete is whole by itself, so the new file
-  stays out of its commit.
+  Two cases still get that history wrong. One is a process killed in the middle
+  of a move, with the new file written and the old one not yet removed, and then
+  a delete of the item under its old key. The delete is whole by itself, so the
+  new file stays out of its commit, and the item loses its history from before
+  the move. The other is two items that share an `id`, because one was copied by
+  hand with its `id` left in. After a move of either that was not committed at
+  the time, one can show the other's past, for instance once the project it went
+  to is renamed, or it is moved again.
 
   Two commits take the whole vault folder, though nothing outside it. One is
   **turning on history**, which is a snapshot. The other is the **first commit in a

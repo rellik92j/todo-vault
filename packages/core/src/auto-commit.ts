@@ -301,11 +301,16 @@ async function itemIds(root: string, files: Change[]): Promise<Map<Change, strin
 /**
  * The contents of these blobs, without those git cannot read. It stops at a
  * damaged one, so what it was given is then split until that one is on its own.
+ *
+ * Only git exiting with a code says that about a blob. A git that did not start
+ * or was killed says nothing, and taking it for a damaged blob would commit half
+ * of a move. So that fails the commit, and a later one has both halves.
  */
 async function readBlobs(root: string, blobs: string[]): Promise<Map<string, Uint8Array>> {
   try {
     return parseBlobBatch(await gitBytes(root, ["cat-file", "--batch"], `${blobs.join("\n")}\n`));
-  } catch {
+  } catch (err) {
+    if (typeof (err as { code?: unknown }).code !== "number") throw err;
     if (blobs.length === 1) return new Map();
     const half = blobs.length >> 1;
     return new Map([...(await readBlobs(root, blobs.slice(0, half))), ...(await readBlobs(root, blobs.slice(half)))]);
