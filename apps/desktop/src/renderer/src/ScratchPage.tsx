@@ -73,8 +73,9 @@ export function ScratchPage({
 
   const startEdit = (note: ScratchNote): void => {
     onSelect(note.id);
-    // Leaving the box did not save this one, so opening another would lose it.
-    if (editing && editing.id !== note.id && (gone || (changed && typed))) {
+    // This note is open already, or another is that leaving the box did not
+    // save. Either would lose its text to a fresh edit.
+    if (editing && (editing.id === note.id || gone || (changed && typed))) {
       const box = pageRef.current?.querySelector<HTMLTextAreaElement>(".scratch-edit textarea");
       box?.focus();
       return;
@@ -237,9 +238,7 @@ export function ScratchPage({
               aria-selected={note.id === selectedId}
               data-note-id={note.id}
               onClick={() => onSelect(note.id)}
-              onDoubleClick={() => {
-                if (editing?.id !== note.id) startEdit(note);
-              }}
+              onDoubleClick={() => startEdit(note)}
             >
               <div>
                 {editing?.id === note.id ? (
@@ -312,7 +311,11 @@ function NoteEditor({
   }, [edit.draft]);
 
   return (
-    <div className="scratch-edit" onClick={(e) => e.stopPropagation()}>
+    <div
+      className="scratch-edit"
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
       <textarea
         aria-label="Edit scratch note"
         value={edit.draft}

@@ -37,7 +37,7 @@ export interface NoteEdit {
 /** A description whose save was refused. */
 export interface RefusedDescription {
   text: string;
-  /** What the item's description was when that save was made. */
+  /** What the item's description was when its editor opened. */
   base: string;
 }
 

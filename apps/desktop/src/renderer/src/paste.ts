@@ -25,14 +25,17 @@ export function remainingAfter(lines: string[], saved: number): string[] {
 
 /**
  * The pasted text without the lines that were saved, for the box it sits in: the
- * same lines `remainingAfter` leaves, as they were pasted.
+ * same lines `remainingAfter` leaves, as they were pasted. If the paste ended in
+ * a line break so does what is left, since what was typed below it follows.
  */
 export function textRemainingAfter(text: string, saved: number): string {
   const raw = text.split("\n");
+  const endsLine = raw[raw.length - 1].trim() === "";
   for (let left = saved; left > 0 && raw.length > 0; ) {
     if (raw.pop()!.trim() !== "") left -= 1;
   }
-  return raw.join("\n");
+  const left = raw.join("\n");
+  return endsLine && left !== "" && !left.endsWith("\n") ? `${left}\n` : left;
 }
 
 /**

@@ -97,12 +97,13 @@ describe("a vault switch", { concurrency: 1 }, () => {
 
   /**
    * Hold the next call to a channel until `release`: before it is handled, or
-   * after, with only its reply held. `skip` lets that many through first.
+   * after, with only its reply held. With `refuse` the reply is that refusal,
+   * and the call is never made. `skip` lets that many through first.
    * Electron has no public way to wrap a handler.
    */
-  const hold = (channel: string, when: "before" | "after", skip = 0): Promise<void> =>
+  const hold = (channel: string, when: "before" | "after", { skip = 0, refuse = "" } = {}): Promise<void> =>
     harness.app.evaluate(
-      ({ ipcMain }, { channel, when, skip }) => {
+      ({ ipcMain }, { channel, when, skip, refuse }) => {
         type Handler = (...args: unknown[]) => unknown;
         const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })._invokeHandlers;
         const real = handlers.get(channel)!;
@@ -116,13 +117,17 @@ describe("a vault switch", { concurrency: 1 }, () => {
             return real(...args);
           }
           handlers.set(channel, real);
+          if (refuse) {
+            await gate;
+            return { ok: false, message: refuse };
+          }
           if (when === "before") await gate;
           const reply = await real(...args);
           if (when === "after") await gate;
           return reply;
         });
       },
-      { channel, when, skip },
+      { channel, when, skip, refuse },
     );
 
   const release = (): Promise<void> => harness.app.evaluate(() => (globalThis as MainSide).release!());
@@ -483,9 +488,9 @@ describe("a vault switch", { concurrency: 1 }, () => {
       const data = new DataTransfer();
       data.setData("text/plain", text);
       el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true }));
-    }, lines.join("\n"));
-    await box.fill(lines.join("\n"));
-    await hold("scratch:add", "before", 2);
+    }, `${lines.join("\n")}\n`);
+    await box.fill(`${lines.join("\n")}\nmy own words`);
+    await hold("scratch:add", "before", { skip: 2 });
     await page.getByRole("button", { name: "Add as 6 notes" }).click();
     await eventually("the first two", () => notesIn(a), (notes) => notes.length === 2);
     await switchTo(b);
@@ -497,12 +502,12 @@ describe("a vault switch", { concurrency: 1 }, () => {
     assert.doesNotMatch(await banner(page).innerText(), /Nothing was changed/);
     assert.deepEqual(await notesIn(b), []);
     await switchTo(a);
-    assert.equal(await box.inputValue(), lines.slice(0, 4).join("\n"));
+    assert.equal(await box.inputValue(), [...lines.slice(0, 4), "my own words"].join("\n"));
     assert.deepEqual(await notesIn(a), ["five", "six"]);
   });
 
-  test("when the old vault can be read again, the error no longer says it cannot", async () => {
-    const { page } = harness;
+  /** Neither vault can be read, so the window has nothing open. */
+  async function failToOpenEither(): Promise<void> {
     const breakScratch = async (root: string): Promise<void> => {
       await fs.rm(path.join(root, "scratch"), { recursive: true, force: true });
       await fs.writeFile(path.join(root, "scratch"), "not a folder");
@@ -511,15 +516,111 @@ describe("a vault switch", { concurrency: 1 }, () => {
     await pressSwitch();
     await breakScratch(a);
     await answer(b);
-    await page.locator(".welcome").getByText("could not be opened again either").waitFor();
+    await harness.page.locator(".welcome").getByText("could not be opened again either").waitFor();
+  }
 
+  /** The old one can be read again, and the window goes back to it by itself. */
+  async function mendOld(): Promise<void> {
     await fs.rm(path.join(a, "scratch"));
     await (await Vault.open(a, { git: true })).createItem({ project: "SW", summary: "From elsewhere" });
-    await untilShown(page, a);
-    await itemRow(page, "SW-4").waitFor();
-    const said = await banner(page).innerText();
+    await untilShown(harness.page, a);
+    await itemRow(harness.page, "SW-4").waitFor();
+  }
+
+  test("when the old vault can be read again, the error no longer says it cannot", async () => {
+    await failToOpenEither();
+    await mendOld();
+    const said = await banner(harness.page).innerText();
     assert.match(said, new RegExp(`${path.basename(b)} could not be opened: .*${path.basename(a)} is still open\\.`));
     assert.doesNotMatch(said, /either|Choose a folder/);
+  });
+
+  test("a refused comment is still said once the old vault can be read again", async () => {
+    const { page } = harness;
+    await openItem(page, "SW-1");
+    await typeComment("Not posted");
+    await hold("vault:add-comment", "before", { refuse: "The vault is locked." });
+    await sendComment();
+    await failToOpenEither();
+    await release();
+    await page.locator(".welcome").getByText("The vault is locked.").waitFor();
+
+    await mendOld();
+    assert.match(await banner(page).innerText(), /The vault is locked\./);
+    await openItem(page, "SW-1");
+    assert.equal(await commentText(), "Not posted");
+  });
+
+  test("typing goes on in the box when the comment before it is refused", async () => {
+    const { page } = harness;
+    await openItem(page, "SW-1");
+    await typeComment("First");
+    await hold("vault:add-comment", "before", { refuse: "The vault is locked." });
+    await sendComment();
+    await eventually("the box to empty", commentText, (text) => text === "");
+    await typeComment("abc");
+    // Where each key lands from here on, and what has the focus each time the box
+    // is rebuilt. Outside the box a bare `e` or `x` is a shortcut.
+    await page.evaluate(() => {
+      const strays: string[] = ((window as unknown as { strays: string[] }).strays = []);
+      const box = ".comment-form .rich-surface";
+      window.addEventListener(
+        "keydown",
+        (e) => {
+          if (!(e.target as Element).closest(box)) strays.push(`key ${e.key}`);
+        },
+        true,
+      );
+      // Told before the browser can deliver another key, so a box that gets its
+      // focus only on the next frame is seen without it.
+      new MutationObserver(() => {
+        if (!document.activeElement?.closest(box)) strays.push("focus");
+      }).observe(document.querySelector(".comment-form")!, { childList: true, subtree: true });
+    });
+    const typing = page.keyboard.type(" def x2 more", { delay: 60 });
+    await release();
+    await typing;
+    await banner(page).filter({ hasText: "The vault is locked." }).waitFor();
+
+    assert.deepEqual(await page.evaluate(() => (window as unknown as { strays: string[] }).strays), []);
+    assert.match(await commentText(), /^First\s+abc def x2 more$/);
+    assert.equal((await Vault.open(a)).getItem("SW-1").summary, "The first of Home");
+  });
+
+  test("a comment refused while the focus is elsewhere does not take it", async () => {
+    const { page } = harness;
+    await openItem(page, "SW-1");
+    await typeComment("First");
+    await hold("vault:add-comment", "before", { refuse: "The vault is locked." });
+    await sendComment();
+    await eventually("the box to empty", commentText, (text) => text === "");
+    const filter = page.getByPlaceholder("Filter this view… (/)");
+    await filter.focus();
+    await release();
+    await eventually("the comment to be back", commentText, (text) => text === "First");
+    assert.equal(await filter.evaluate((el) => el === document.activeElement), true);
+  });
+
+  test("a description changed while its editor was open says so when the save is refused", async () => {
+    const { page } = harness;
+    await (await Vault.open(a, { git: true })).updateItem("SW-1", { description: "D zero", summary: "Before" });
+    await itemRow(page, "SW-1").filter({ hasText: "Before" }).waitFor();
+    await openItem(page, "SW-1");
+    await descriptionSection(page).locator(".description", { hasText: "D zero" }).click();
+    const surface = descriptionSection(page).locator(".rich-surface[contenteditable]");
+    await surface.press("Control+End");
+    await surface.pressSequentially(" and mine");
+    await (await Vault.open(a, { git: true })).updateItem("SW-1", { description: "D one", summary: "After" });
+    await itemRow(page, "SW-1").filter({ hasText: "After" }).waitFor();
+    await hold("vault:update-item", "before", { refuse: "The vault is locked." });
+    await surface.press("Control+Enter");
+    await release();
+
+    const kept = panel(page).locator(".description-refused");
+    await kept.getByText("the description above has changed since").waitFor();
+    await kept.getByRole("button", { name: "Replace the description with this" }).waitFor();
+    assert.equal(await kept.locator("pre").innerText(), "D zero and mine");
+    assert.equal(await descriptionOf(a, "SW-1"), "D one");
   });
 
   test("what is typed while a comment is being posted is the next comment", async () => {

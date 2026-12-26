@@ -134,17 +134,21 @@ export function ItemDetail({
   // RichEditor takes its content once, at mount, so setComment("") alone would
   // clear the state and leave the typed text on screen. CreateDialog has the
   // same trick. The item's id is in the key beside it, for the same reason.
-  const [commentGeneration, setCommentGeneration] = useState(0);
+  const commentFormRef = useRef<HTMLFormElement | null>(null);
+  const [commentEditor, setCommentEditor] = useState({ generation: 0, takeFocus: false });
   const inEditor = useRef({ id: item.id, text: comment });
   useLayoutEffect(() => {
     const before = inEditor.current;
     if (before.id === item.id && before.text === comment) return;
     inEditor.current = { id: item.id, text: comment };
     // Another item's editor is a new one already.
-    if (before.id === item.id) setCommentGeneration((n) => n + 1);
+    if (before.id !== item.id) return;
+    // Someone may be typing in the one about to go, when a refusal arrives.
+    const takeFocus =
+      commentFormRef.current?.querySelector(".rich-editor")?.contains(document.activeElement) ?? false;
+    setCommentEditor(({ generation }) => ({ generation: generation + 1, takeFocus }));
   }, [item.id, comment]);
   const unsentComment = comment.trim() !== "";
-  const commentFormRef = useRef<HTMLFormElement | null>(null);
   const [showUnsentNotice, setShowUnsentNotice] = useState(false);
 
   useEffect(() => {
@@ -265,11 +269,12 @@ export function ItemDetail({
     void mutate(() => calls.updateItem(item.key, fields));
   };
 
-  const saveDescription = (description: string): void => {
+  /** `base` is the description this text was written over. */
+  const saveDescription = (description: string, base: string): void => {
     void mutate(() => calls.updateItem(item.key, { description })).then((err) => {
       setRefusedDescription((kept) => {
         // An emptied description has no text to keep.
-        if (err) return description ? { text: description, base: item.description } : null;
+        if (err) return description ? { text: description, base } : null;
         return kept?.text === description ? null : kept;
       });
     });
@@ -640,7 +645,7 @@ export function ItemDetail({
                   : "This text was not saved."}
               </div>
               <pre>{refusedDescription.text}</pre>
-              <button className="btn" onClick={() => saveDescription(refusedDescription.text)}>
+              <button className="btn" onClick={() => saveDescription(refusedDescription.text, item.description)}>
                 {descriptionMovedOn ? "Replace the description with this" : "Save it now"}
               </button>{" "}
               <button className="btn" onClick={() => setRefusedDescription(null)}>
@@ -924,7 +929,8 @@ export function ItemDetail({
                 there is no file to protect, and Comment posts the draft as it
                 was typed, not as the editor would write it back. */}
             <RichEditor
-              key={`${item.id}:${commentGeneration}`}
+              key={`${item.id}:${commentEditor.generation}`}
+              takeFocus={commentEditor.takeFocus}
               value={comment}
               onChange={(next) => {
                 inEditor.current = { id: item.id, text: next };

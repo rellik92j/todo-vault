@@ -160,4 +160,27 @@ describe("editing a scratch note in place", { concurrency: 1 }, () => {
     const texts = (await (await Vault.open(harness.vaultRoot)).listScratch()).notes.map((n) => n.text);
     assert.ok(texts.includes("third note, rescued"));
   });
+
+  test("e and a double-click on a note being edited go back to that edit", async () => {
+    const vault = await Vault.open(harness.vaultRoot, { git: true });
+    const { id } = await vault.addScratch("as it was");
+    await card(id).dblclick();
+    await editor().waitFor({ state: "visible" });
+    await page.keyboard.type(", typed");
+    await vault.updateScratch(id, "newer, from elsewhere");
+    await page.locator(".scratch-gone pre", { hasText: "newer, from elsewhere" }).waitFor();
+
+    const focused = () => editor().evaluate((el) => el === document.activeElement);
+    await page.keyboard.press("Escape");
+    assert.equal(await focused(), false, "Esc left the box");
+    await page.keyboard.press("e");
+    await eventually("the box to have the focus", focused, Boolean);
+    assert.equal(await editor().inputValue(), "as it was, typed");
+
+    await page.keyboard.press("Escape");
+    await card(id).locator(".scratch-meta").dblclick();
+    await eventually("the box to have the focus", focused, Boolean);
+    assert.equal(await editor().inputValue(), "as it was, typed");
+    assert.equal(await textOf(id), "newer, from elsewhere", "nothing was saved over it");
+  });
 });

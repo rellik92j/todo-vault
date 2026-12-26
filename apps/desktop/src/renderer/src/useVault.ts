@@ -151,6 +151,16 @@ export interface VaultState {
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+/**
+ * What the banner says. `opening`: it came from opening or reading a vault, so it
+ * can stop being true by itself, once that vault is on screen. A write that was
+ * refused stays refused.
+ */
+interface Failure {
+  message: string;
+  opening: boolean;
+}
+
 type Attempt<T> =
   /** `here`: the vault the call was for is still the one on screen. */
   { ok: true; value: T; here: boolean } | { ok: false; message: string };
@@ -167,7 +177,7 @@ export function useVault(): VaultState {
   const [loading, setLoading] = useState(true);
   const [switching, setSwitching] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<Failure | null>(null);
   const [undo, setUndo] = useState<UndoOffer | null>(null);
   const [lastCreated, setLastCreated] = useState<string | null>(null);
 
@@ -200,13 +210,13 @@ export function useVault(): VaultState {
         const result = await call();
         if (mine !== generation.current) return;
         if (result.ok) {
-          setError(null);
+          setFailure(null);
           if (result.value) show(result.value);
         } else {
-          setError(result.message);
+          setFailure({ message: result.message, opening: true });
         }
       } catch (err) {
-        if (mine === generation.current) setError(messageOf(err));
+        if (mine === generation.current) setFailure({ message: messageOf(err), opening: true });
       } finally {
         if (mine === generation.current) setLoading(false);
       }
@@ -234,7 +244,13 @@ export function useVault(): VaultState {
       const hadNone = shown.current === null;
       show(incoming);
       // The window had nothing to show and said why. That has changed.
-      if (hadNone) setError((message) => message && onceReadable(message, incoming.root));
+      if (hadNone) {
+        setFailure((current) => {
+          if (!current?.opening) return current;
+          const message = onceReadable(current.message, incoming.root);
+          return message === null ? null : { message, opening: true };
+        });
+      }
       // The other vault is on screen, so if the reply that should say so never
       // comes, the window must not stay inert for it.
       const pending = inSwitch.current;
@@ -259,9 +275,10 @@ export function useVault(): VaultState {
       setSwitching(true);
       // Cleared now and not on success: a save that is refused because the
       // other vault has opened must still be readable once that one shows.
-      setError(null);
+      setFailure(null);
       const failed = async (message: string): Promise<void> => {
-        setError(message);
+        const said: Failure = { message, opening: true };
+        setFailure(said);
         // Whatever is open now is what the window has to show, if that is
         // nothing then nothing.
         const now = await window.vault.getSnapshot().catch(() => null);
@@ -269,7 +286,13 @@ export function useVault(): VaultState {
         show(open);
         // It can be read after all. With one open before, most failures are
         // about the other vault and still hold.
-        if (open) setError(onceReadable(message, open.root) ?? (mine.before ? message : null));
+        // Not if something else has been said meanwhile.
+        if (open) {
+          const left = onceReadable(message, open.root) ?? (mine.before ? message : null);
+          setFailure((current) =>
+            current !== said ? current : left === null ? null : { message: left, opening: true },
+          );
+        }
       };
       try {
         const result = await call();
@@ -309,7 +332,7 @@ export function useVault(): VaultState {
       setBusy(true);
       const here = (): boolean => (shown.current?.root ?? "") === root;
       const refused = (message: string, always: boolean, otherVault = false): Attempt<T> => {
-        if (always || !here()) setError(inBanner(message, otherVault));
+        if (always || !here()) setFailure({ message: inBanner(message, otherVault), opening: false });
         return { ok: false, message };
       };
       try {
@@ -320,7 +343,7 @@ export function useVault(): VaultState {
         }
         if (here()) {
           generation.current += 1;
-          setError(null);
+          setFailure(null);
         }
         const next = snapshotOf(result.value);
         if (next) show(next);
@@ -518,9 +541,9 @@ export function useVault(): VaultState {
       switching,
       loading,
       busy,
-      error,
+      error: failure?.message ?? null,
       undo,
-      dismissError: () => setError(null),
+      dismissError: () => setFailure(null),
       dismissUndo: () => setUndo(null),
       chooseVault: () => switchTo(() => window.vault.chooseVault()),
       openVault: (target: string) => switchTo(() => window.vault.openVault(target)),
@@ -548,7 +571,7 @@ export function useVault(): VaultState {
       switching,
       loading,
       busy,
-      error,
+      failure,
       undo,
       lastCreated,
       run,

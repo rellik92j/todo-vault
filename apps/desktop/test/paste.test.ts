@@ -84,7 +84,10 @@ test("the box keeps the same lines the question does, as they were pasted", () =
     );
   }
   assert.equal(textRemainingAfter(text, 0), text);
-  assert.equal(textRemainingAfter(text, 2), "a\n\n  b");
+  assert.equal(textRemainingAfter(text, 2), "a\n\n  b\n");
+  assert.equal(textRemainingAfter(text, 3), "a\n", "one line break, not the blank line too");
+  assert.equal(textRemainingAfter("a\nb", 1), "a", "none was pasted after the last line");
+  assert.equal(textRemainingAfter("a\nb\n  ", 1), "a\n");
   assert.equal(textRemainingAfter(text, 9), "");
 });
 

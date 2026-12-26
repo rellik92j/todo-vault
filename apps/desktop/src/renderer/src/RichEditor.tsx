@@ -32,6 +32,7 @@ export function RichEditor({
   onCancel,
   onSubmit,
   onAltered,
+  takeFocus = false,
 }: {
   value: string;
   /**
@@ -59,6 +60,12 @@ export function RichEditor({
    * Omitted where there is no text of anyone's to protect.
    */
   onAltered?: () => void;
+  /**
+   * Open with the caret at the end of the text: for an editor that replaces one
+   * being typed in. Focused in the commit that removes the old one, so no key
+   * can land on the page in between, where a bare letter is a shortcut.
+   */
+  takeFocus?: boolean;
 }): React.JSX.Element {
   const [linkForm, setLinkForm] = useState<{ href: string; error: string | null } | null>(null);
   const linkRef = useRef<HTMLInputElement | null>(null);
@@ -89,6 +96,15 @@ export function RichEditor({
   const opened = useRef(value);
   useLayoutEffect(() => {
     if (editor && !opensUnchanged(editor, opened.current)) onAltered?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editor]);
+
+  useLayoutEffect(() => {
+    if (!editor || !takeFocus) return;
+    editor.commands.setTextSelection(editor.state.doc.content.size);
+    // Not the focus command, which waits for the next frame.
+    editor.view.focus();
+    // Only as it opens.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor]);
 
