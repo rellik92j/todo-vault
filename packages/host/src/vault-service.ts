@@ -821,10 +821,8 @@ export class VaultService extends EventEmitter {
   }
 
   /**
-   * Write `jira-map.yaml` and commit it, as one queued write. It is a file in
-   * the vault like any other, and the commit is a `git add -A`. Unqueued, it
-   * could race an item write's own commit for `index.lock`, or be swept into
-   * that commit under the item's message.
+   * Write `jira-map.yaml` and commit it, as one queued write. Queued so
+   * that it cannot race an item write's own commit for `index.lock`.
    *
    * The edits are built from the map as it is inside the queue, because a
    * Save removes the extra fields and people it no longer names. Read outside
@@ -839,7 +837,7 @@ export class VaultService extends EventEmitter {
         () => null,
       );
       const map = await writeJiraMap(file, editsFor(current));
-      await v.commitChange("Update Jira mapping");
+      await v.commitChange("Update Jira mapping", [file]);
       return map;
     });
   }
@@ -915,7 +913,7 @@ export class VaultService extends EventEmitter {
   }
 
   /**
-   * Queued like a write, because it is one: `git add -A` and a commit, racing
+   * Queued like a write, because it is one: a `git add` and a commit, racing
    * an auto-commit from a write in flight, would fight it for `index.lock`.
    */
   turnOnHistory(options: TurnOnHistoryOptions): Promise<TurnOnHistoryResult> {
