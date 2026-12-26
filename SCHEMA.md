@@ -28,7 +28,7 @@ vault/
 │       └── 7c1f…e2-2026-10-01T14-02-11-123Z.md
 ├── jira-map.yaml            how this vault maps onto a Jira instance
 ├── PROTOCOL.md              optional: this vault's own rules for agents
-├── .counters.json           highest key issued per project
+├── .counters.json           highest number used per project key
 └── .write-lock/             empty; exists only while a write holds it (see Concurrency)
 ```
 
@@ -90,7 +90,7 @@ Legal needs to review sections 4 and 7 before this goes out.
 | Field | Type | Notes |
 |---|---|---|
 | `id` | uuid | Stable identity. Survives everything. Read as any 8-4-4-4-12 hex string; its version and variant bits are not checked (TV-70). |
-| `key` | `PROJ-42` | Human-facing. Issued once, never reused. |
+| `key` | `PROJ-42` | Human-facing. Issued once, never reused, with two exceptions (see Re-keying). |
 | `project` | `PROJ` | Must match the key prefix. |
 | `type` | enum | `epic` `story` `task` `bug` `subtask` |
 | `summary` | string ≤255 | Jira's name for the title. |
@@ -426,7 +426,9 @@ that linked to the deleted one come back in `danglingBacklinks` rather than
 being edited behind your back.
 
 Keys are never recycled: `.counters.json` holds the high-water mark, so trashing
-`ACME-7` does not free the number even while `items/` no longer contains it.
+`ACME-7` does not free the number even while `items/` no longer contains it. The
+mark outlives its project too: a project deleted or renamed away and then created
+again under the same key starts after the last number used, not at 1.
 
 `deleteProject` refuses while the project still holds items. With `cascade` it
 trashes them alongside, but as separate entries, so a project can be restored
@@ -518,8 +520,29 @@ filename, its attachment folder plus the paths recorded inside it, and every
 other projects.
 
 **`renameProject(old, new)`** re-keys the whole project, preserving numbers:
-`ACME-42` becomes `NEW-42`. The counter moves across, so numbers are not
-reissued under the new key either. It refuses, before changing anything, while
+`ACME-42` becomes `NEW-42`. The high-water mark is copied to the new key and kept
+under the old one, so neither issues a number the project has used: a project
+created as `ACME` later continues after it (TV-118). Renaming back gives the items
+their old keys again.
+
+Two cases can use a key twice. Numbers are preserved, so renaming onto a key that
+another project has used since can give an item a key which that project had
+issued. This is not refused, since the marks cannot tell it from renaming back.
+And a rename does not count numbers of 9007199254740991 (2^53 - 1) or more towards
+the mark, since numbers that large cannot be counted on from exactly. Only a key
+made by hand leads to one. If a create has stored one as the mark, the numbers of
+smaller items deleted before that are no longer known either.
+
+A rename by a build older than this drops the old key's mark, and a project then
+created under that key starts at 1. To restore it, add `"ACME": <last number used>`
+to `.counters.json` while nothing else is writing to the vault, and save it as
+UTF-8 without a BOM: with one, the next create takes the file for empty and drops
+the other marks. In a vault with git, `git show <rename commit>^:.counters.json`
+has the number.
+
+The rename refuses, before changing anything, while `.counters.json` is there but
+is not a readable object of whole numbers, because writing it back would lose the
+other projects' marks. It also refuses, before changing anything, while
 `items/` holds a file that belongs to the project but is not the one file of one
 of its items: a file that cannot be read or parsed, that declares another key
 than its name gives, or that is a second file for a key. A file belongs to the
@@ -782,7 +805,8 @@ it back through `todo` first would be friction with nothing behind it.
 
 **Keys.** Allocated as `max(stored counter, highest key on disk) + 1`. Deleting
 `ACME-2` does not free up the number, because by then it may have been quoted in
-an email or a Jira issue.
+an email or a Jira issue. `.counters.json` is a flat object of project key to
+number, and can hold a key that has no project.
 
 **Dates.** `dueDate` cannot precede `startDate`.
 

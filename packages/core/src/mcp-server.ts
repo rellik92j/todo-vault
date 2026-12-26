@@ -113,7 +113,7 @@ ${protocolParagraph()}Read before you write. Keys are assigned by the vault, nev
 
 A good item. A summary in the imperative naming the outcome, not the activity. A category reused from the vocabulary already in the vault rather than a new one invented for this item. A reporter whenever the request names who asked. And one of: a dueDate, a cadence, or an explicit decision that it has no deadline — an item with none of the three tends to be one nobody meant.
 
-What can be taken back. Deleting an item is recoverable: it moves to the trash and comes back through vault_list_trash and vault_restore_item. Three things are not, and they are ranked here because no single tool description can rank them. Re-keying is the costliest — vault_move_item_to_project and vault_rename_project reissue keys across a whole subtree, keys are never reused, and moving back burns a third set while outside references to the old keys stay broken. A comment cannot be removed. A copied attachment cannot be detached, and re-attaching the same filename overwrites the bytes. Confirm before those three; the delete needs confirming least, whatever the tool annotations suggest.
+What can be taken back. Deleting an item is recoverable: it moves to the trash and comes back through vault_list_trash and vault_restore_item. Three things are not, and they are ranked here because no single tool description can rank them. Re-keying is the costliest — vault_move_item_to_project and vault_rename_project reissue keys across a whole subtree, keys are never reused, and moving an item back burns a third set while outside references to the old keys stay broken. A comment cannot be removed. A copied attachment cannot be detached, and re-attaching the same filename overwrites the bytes. Confirm before those three; the delete needs confirming least, whatever the tool annotations suggest.
 
 ${
   git
@@ -1430,7 +1430,9 @@ server.registerTool(
 
 This is the one operation that changes item keys, which are otherwise issued once and never reused. Item numbers and every item's stable 'id' are preserved, and sync.jiraKey is untouched. Anything OUTSIDE the vault that quoted an old key — an email, a Jira issue, a document — will not be updated. Say so when reporting the result.
 
-Refused, with nothing changed, while the project has an item file that cannot be read, or a second file for one of its items. The error names the files, at most ten; fix those first.
+The old key's numbers stay used: a project created under it later starts after them, not at 1. Renaming back gives the items their old keys again. Renaming onto a key that another project has used can give an item a key that project already issued.
+
+Refused, with nothing changed, while the project has an item file that cannot be read, or a second file for one of its items, or while .counters.json is unreadable or damaged. The error names the files, at most ten; fix those first.
 
 Args:
   - from (string, required): current project key

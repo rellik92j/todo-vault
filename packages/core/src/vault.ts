@@ -1069,8 +1069,27 @@ export class Vault {
     items: Item[];
     unmatchedLinkTargets?: string[];
   } {
-    this.assertLoaded();
     const filter = ItemFilter.parse(filterInput);
+    const { matched, byLink } = this.sortedMatches(filter);
+    return {
+      total: matched.length,
+      items: matched.slice(filter.offset, filter.offset + filter.limit),
+      ...(byLink && filter.linkTargets ? { unmatchedLinkTargets: byLink.unmatched(matched) } : {}),
+    };
+  }
+
+  /**
+   * Every item a filter matches, in the same order as `listItems` but with no
+   * page size. It filters and sorts once, where reading page after page does
+   * both again for each one (TV-104). The array is the caller's to change.
+   */
+  listEveryItem(filterInput: Partial<Omit<ItemFilter, "limit" | "offset">> = {}): Item[] {
+    return this.sortedMatches(ItemFilter.parse(filterInput)).matched;
+  }
+
+  /** What `listItems` and `listEveryItem` share: every match, in order, in a new array. */
+  private sortedMatches(filter: ItemFilter): { matched: Item[]; byLink: ReturnType<typeof linkFilter> } {
+    this.assertLoaded();
     const statuses = filter.status
       ? new Set(Array.isArray(filter.status) ? filter.status : [filter.status])
       : undefined;
@@ -1143,11 +1162,7 @@ export class Vault {
     } else {
       matched.sort(sortByWorkOrder);
     }
-    return {
-      total: matched.length,
-      items: matched.slice(filter.offset, filter.offset + filter.limit),
-      ...(byLink && filter.linkTargets ? { unmatchedLinkTargets: byLink.unmatched(matched) } : {}),
-    };
+    return { matched, byLink };
   }
 
   /** Direct children of an item — stories under an epic, subtasks under a task. */
@@ -3052,11 +3067,19 @@ export class Vault {
    * outside the vault that quoted the old key (an email, a Jira issue) will not
    * be updated; `sync.jiraKey` is left alone because that one is Jira's.
    *
-   * Refused, before anything is written, while `items/` has a file that belongs
-   * to the project and does not read as one of the items being re-keyed
-   * (TV-101). `onPassedOver` is given the unreadable files that do not stop the
-   * rename but may name an old key, as in `MoveProjectResult.passedOver`. It is
-   * called after the rename, and only when there are any.
+   * The old key's high-water mark stays under it as well as going to the new
+   * one, so a project created under the old key later starts after the numbers
+   * this one used, and a quoted ACME-42 never comes to name another item
+   * (TV-118). The exception is a rename onto a key whose later numbers another
+   * project used: item numbers are preserved, so it can use those keys again.
+   *
+   * Refused, before anything is written, while `.counters.json` cannot be read,
+   * since writing it back would lose every other project's mark, and while
+   * `items/` has a file that belongs to the project and does not read as one of
+   * the items being re-keyed (TV-101). `onPassedOver` is given the unreadable
+   * files that do not stop the rename but may name an old key, as in
+   * `MoveProjectResult.passedOver`. It is called after the rename, and only
+   * when there are any.
    */
   async renameProject(
     oldKey: string,
@@ -3081,13 +3104,18 @@ export class Vault {
       const renamed: Project = { ...frontmatter, description: project.description };
 
       const mapping = new Map<string, string>();
+      let highest = 0;
       for (const item of this.items.values()) {
         if (item.project === oldKey) {
-          mapping.set(item.key, `${newKey}-${item.key.split("-")[1]}`);
+          const number = item.key.split("-")[1];
+          mapping.set(item.key, `${newKey}-${number}`);
+          if (isUsableMark(Number(number))) highest = Math.max(highest, Number(number));
         }
       }
+      const refused = `Project ${oldKey} was not renamed`;
       const unread = await this.assertNoFileLeftBehind(oldKey, "renamed");
-      const passedOver = this.assertReferencesWritable(`Project ${oldKey} was not renamed`, mapping, unread);
+      const passedOver = this.assertReferencesWritable(refused, mapping, unread);
+      await this.readCountersOrRefuse(`${refused}, and nothing was changed`);
 
       // Claim the new key's project file first, with an exclusive create, as
       // createProject does (TV-87). A file already there is one the index could
@@ -3131,11 +3159,20 @@ export class Vault {
         this.projects.delete(oldKey);
         this.projects.set(newKey, renamed);
 
-        // Carry the high-water mark across, so numbers are never reissued under
-        // the new key either. Last, and one atomic write, so it needs no undo.
-        const counters = await this.readCounters();
-        if (counters[oldKey] !== undefined) {
-          counters[newKey] = Math.max(counters[newKey] ?? 0, counters[oldKey]);
+        // Record the numbers used so far under both keys, so neither issues one
+        // again. The items count too, for a mark that is missing or behind them.
+        // Read again, since a build that takes no lock may have written it. Last,
+        // and one atomic write, so it needs no undo.
+        const counters = await this.readCountersOrRefuse(`${refused}, and what it had changed was undone`);
+        const mark = counters[oldKey] ?? 0;
+        const spent = Math.max(isUsableMark(mark) ? mark : 0, highest);
+        if (spent > 0) {
+          counters[oldKey] = spent;
+          counters[newKey] = Math.max(counters[newKey] ?? 0, spent);
+          await this.writeCounters(counters);
+        } else if (mark > 0) {
+          // Only a mark that is not usable. Left there, it would keep a project
+          // created under the old key from getting any key.
           delete counters[oldKey];
           await this.writeCounters(counters);
         }
@@ -4764,6 +4801,43 @@ export class Vault {
     }
   }
 
+  /**
+   * The counters, or a `VaultError` starting with `refused` if the file is there
+   * but does not hold them. For a caller that writes the whole file back, where
+   * taking an unread one for empty would lose the other projects' marks. A file
+   * another program holds for a moment is waited for. A mark too large to be
+   * exact is accepted, since a create after a hand-made key can store one.
+   */
+  private async readCountersOrRefuse(refused: string): Promise<Counters> {
+    const refuse = (why: string) =>
+      new VaultError(
+        `${refused}. .counters.json ${why}. It holds the highest item number each project has used, ` +
+          "so correct it first.",
+      );
+    let raw: string;
+    try {
+      raw = await retryTransient(() => fs.readFile(this.countersPath, "utf8"));
+    } catch (err) {
+      if (hasErrorCode(err, "ENOENT")) return {};
+      throw refuse(`could not be read (${err instanceof Error ? err.message : String(err)})`);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw refuse(`is not valid JSON (${err instanceof Error ? err.message : String(err)})`);
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw refuse("is not an object of project keys and numbers");
+    }
+    for (const [key, mark] of Object.entries(parsed)) {
+      if (!Number.isInteger(mark) || (mark as number) < 0) {
+        throw refuse(`has ${JSON.stringify(mark)} for ${key}, which is not a whole number`);
+      }
+    }
+    return parsed as Counters;
+  }
+
   private async writeCounters(counters: Counters): Promise<void> {
     await writeFileAtomic(this.countersPath, `${JSON.stringify(counters, null, 2)}\n`);
   }
@@ -5134,6 +5208,18 @@ function firstLine(text: string): string | undefined {
       .map((line) => line.trim())
       .find((line) => line && !line.startsWith("```")) || undefined
   );
+}
+
+/**
+ * Whether a project can go on counting from `mark`. From
+ * `Number.MAX_SAFE_INTEGER` up, adding 1 can give the same number again, so
+ * no new key would follow. A key may have any number of digits, so a hand-made
+ * one gets there, and a create after it stores such a number as the mark. That
+ * replaces the old mark, so a rename that finds one no longer knows the numbers
+ * of smaller items deleted before.
+ */
+function isUsableMark(mark: number): boolean {
+  return mark < Number.MAX_SAFE_INTEGER;
 }
 
 /** See `advanceCounter`: enough to outlast a burst of concurrent creates. */
