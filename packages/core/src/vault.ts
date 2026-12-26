@@ -3086,9 +3086,7 @@ export class Vault {
         if (item.project === oldKey) {
           const number = item.key.split("-")[1];
           mapping.set(item.key, `${newKey}-${number}`);
-          // A key may have any number of digits. One past what a number holds
-          // exactly is no mark to count from.
-          if (Number.isSafeInteger(Number(number))) highest = Math.max(highest, Number(number));
+          if (isUsableMark(Number(number))) highest = Math.max(highest, Number(number));
         }
       }
       const refused = `Project ${oldKey} was not renamed`;
@@ -3143,10 +3141,16 @@ export class Vault {
         // Read again, since a build that takes no lock may have written it. Last,
         // and one atomic write, so it needs no undo.
         const counters = await this.readCountersOrRefuse(`${refused}, and what it had changed was undone`);
-        const spent = Math.max(counters[oldKey] ?? 0, highest);
+        const mark = counters[oldKey] ?? 0;
+        const spent = Math.max(isUsableMark(mark) ? mark : 0, highest);
         if (spent > 0) {
           counters[oldKey] = spent;
           counters[newKey] = Math.max(counters[newKey] ?? 0, spent);
+          await this.writeCounters(counters);
+        } else if (mark > 0) {
+          // Only a mark that is not usable. Left there, it would keep a project
+          // created under the old key from getting any key.
+          delete counters[oldKey];
           await this.writeCounters(counters);
         }
       });
@@ -5175,6 +5179,18 @@ function firstLine(text: string): string | undefined {
       .map((line) => line.trim())
       .find((line) => line && !line.startsWith("```")) || undefined
   );
+}
+
+/**
+ * Whether a project can go on counting from `mark`. From
+ * `Number.MAX_SAFE_INTEGER` up, adding 1 can give the same number again, so
+ * no new key would follow. A key may have any number of digits, so a hand-made
+ * one gets there, and a create after it stores such a number as the mark. That
+ * replaces the old mark, so a rename that finds one no longer knows the numbers
+ * of smaller items deleted before.
+ */
+function isUsableMark(mark: number): boolean {
+  return mark < Number.MAX_SAFE_INTEGER;
 }
 
 /** See `advanceCounter`: enough to outlast a burst of concurrent creates. */

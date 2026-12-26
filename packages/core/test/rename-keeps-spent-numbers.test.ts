@@ -144,34 +144,81 @@ test("renaming a project that never had an item leaves the counters alone", asyn
   assert.equal(await fs.readFile(countersPath(vault), "utf8"), before);
 });
 
-for (const createFirst of [false, true]) {
-  const when = createFirst ? ", after a create has stored such a mark" : "";
-  test(`an item number too large to be exact does not stop any rename${when}`, async () => {
+const LIMIT = Number.MAX_SAFE_INTEGER;
+
+/** A hand-made item in ACME whose number is `number`, copied from ACME-2. */
+async function addByHand(vault: Vault, number: string): Promise<void> {
+  const text = await fs.readFile(path.join(vault.root, "items", "ACME-2.md"), "utf8");
+  await fs.writeFile(
+    path.join(vault.root, "items", `ACME-${number}.md`),
+    text
+      .replace("key: ACME-2", `key: ACME-${number}`)
+      .replace("summary: Two", "summary: By hand")
+      .replace(/^id: .*$/m, "id: 7c1f0000-0000-4000-8000-0000000000e2"),
+  );
+  await vault.load();
+  assert.equal(vault.getItem(`ACME-${number}`).summary, "By hand");
+}
+
+// A mark no number can follow exactly would leave the old key's next project
+// with a used key first and then no key at all.
+const tooLarge: Array<{ what: string; number: string; create?: true; drop?: true; next: string[]; marks: object }> = [
+  { what: "past the limit", number: "20261224123456789", next: ["ACME-3", "ACME-4"], marks: { ACME: 2, NEW: 2 } },
+  {
+    what: "past the limit, after a create has stored such a mark",
+    number: "20261224123456789",
+    create: true,
+    next: ["ACME-3", "ACME-4"],
+    marks: { ACME: 2, NEW: 2 },
+  },
+  {
+    // The create wrote its number over the mark, so nothing says 2 was used.
+    what: "past the limit, after such a create, with no ordinary item left",
+    number: "20261224123456789",
+    create: true,
+    drop: true,
+    next: ["ACME-1", "ACME-2"],
+    marks: {},
+  },
+  { what: "exactly at the limit", number: String(LIMIT), next: ["ACME-3", "ACME-4"], marks: { ACME: 2, NEW: 2 } },
+  {
+    what: "exactly at the limit, after a create",
+    number: String(LIMIT),
+    create: true,
+    next: ["ACME-3", "ACME-4"],
+    marks: { ACME: 2, NEW: 2 },
+  },
+];
+
+for (const { what, number, create, drop, next, marks } of tooLarge) {
+  test(`an item number ${what} is no mark for the old key, and stops no rename`, async () => {
     const vault = await twoProjects();
-    const big = "20261224123456789";
-    assert.ok(Number(big) > Number.MAX_SAFE_INTEGER);
-    const text = await fs.readFile(path.join(vault.root, "items", "ACME-2.md"), "utf8");
-    await fs.writeFile(
-      path.join(vault.root, "items", `ACME-${big}.md`),
-      text.replace("key: ACME-2", `key: ACME-${big}`).replace(/^id: .*$/m, "id: 7c1f0000-0000-4000-8000-0000000000e2"),
-    );
-    await vault.load();
-    assert.equal(vault.getItem(`ACME-${big}`).summary, "Two");
-    if (createFirst) {
+    await addByHand(vault, number);
+    if (create) {
       await vault.createItem({ project: "ACME", summary: "Next" });
-      const { ACME } = (await counters(vault)) as { ACME: number };
-      assert.ok(ACME > Number.MAX_SAFE_INTEGER, "the create stored a mark that is not exact");
+      assert.ok(((await counters(vault)) as { ACME: number }).ACME > LIMIT, "the create stored a mark past the limit");
     }
+    if (drop) for (const key of ["ACME-1", "ACME-2"]) await vault.deleteItem(key);
 
     await vault.renameProject("ACME", "NEW");
-    assert.equal(vault.getItem(`NEW-${big}`).summary, "Two");
-    if (!createFirst) assert.deepEqual(await counters(vault), { ACME: 2, NEW: 2, OPS: 1 });
+    assert.equal(vault.getItem(`NEW-${number}`).summary, "By hand");
+    assert.deepEqual(await counters(vault), { ...marks, OPS: 1 });
     await vault.renameProject("NEW", "ACME");
-    assert.equal(vault.getItem(`ACME-${big}`).summary, "Two");
+    assert.equal(vault.getItem(`ACME-${number}`).summary, "By hand");
     await vault.renameProject("OPS", "OPT");
-    assert.equal(vault.getItem("OPT-1").summary, "Outside");
+    await vault.renameProject("ACME", "NEW");
+
+    const keys = [await firstKeyOfNewAcme(vault), (await vault.createItem({ project: "ACME", summary: "Second" })).key];
+    assert.deepEqual(keys, next);
   });
 }
+
+test("the largest number that counts is the one below the limit", async () => {
+  const vault = await twoProjects();
+  await addByHand(vault, String(LIMIT - 1));
+  await vault.renameProject("ACME", "NEW");
+  assert.deepEqual(await counters(vault), { ACME: LIMIT - 1, NEW: LIMIT - 1, OPS: 1 });
+});
 
 const damaged: Array<[string, string, RegExp]> = [
   ["cut short", '{ "ACME": 2, "OP', /\.counters\.json is not valid JSON \(.+\)/],

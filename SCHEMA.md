@@ -90,7 +90,7 @@ Legal needs to review sections 4 and 7 before this goes out.
 | Field | Type | Notes |
 |---|---|---|
 | `id` | uuid | Stable identity. Survives everything. Read as any 8-4-4-4-12 hex string; its version and variant bits are not checked (TV-70). |
-| `key` | `PROJ-42` | Human-facing. Issued once, never reused, with one exception (see Re-keying). |
+| `key` | `PROJ-42` | Human-facing. Issued once, never reused, with two exceptions (see Re-keying). |
 | `project` | `PROJ` | Must match the key prefix. |
 | `type` | enum | `epic` `story` `task` `bug` `subtask` |
 | `summary` | string ≤255 | Jira's name for the title. |
@@ -525,9 +525,13 @@ under the old one, so neither issues a number the project has used: a project
 created as `ACME` later continues after it (TV-118). Renaming back gives the items
 their old keys again.
 
-One case does use a key twice. Numbers are preserved, so renaming onto a key that
+Two cases can use a key twice. Numbers are preserved, so renaming onto a key that
 another project has used since can give an item a key which that project had
 issued. This is not refused, since the marks cannot tell it from renaming back.
+And a rename does not count numbers of 9007199254740991 (2^53 - 1) or more towards
+the mark, since numbers that large cannot be counted on from exactly. Only a key
+made by hand leads to one. If a create has stored one as the mark, the numbers of
+smaller items deleted before that are no longer known either.
 
 A rename by a build older than this drops the old key's mark, and a project then
 created under that key starts at 1. To restore it, add `"ACME": <last number used>`
