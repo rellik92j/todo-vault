@@ -1,6 +1,7 @@
 export {
   Vault,
   VaultError,
+  UnexpectedStatusError,
   pushableFields,
   compareProjectsByRank,
   TURN_ON_HISTORY_SUBJECT,
@@ -11,6 +12,8 @@ export { compareByRank } from "./ranking.js";
 export type { LoadResult } from "./vault.js";
 export type {
   VaultOptions,
+  TransitionOptions,
+  MoveItemOptions,
   AgendaBand,
   AgendaSection,
   DeleteResult,

@@ -42,6 +42,7 @@ import {
   SCRATCH_FRONTMATTER_ORDER,
   SCRATCH_ID_RE,
   ScratchFrontmatterSchema,
+  STATUSES,
   TRANSITIONS,
   UMBRELLA_LABEL,
   UpdateItemInput,
@@ -93,6 +94,23 @@ export class VaultError extends Error {
 }
 
 /**
+ * A write was refused because an item no longer has the status the caller
+ * expected (TV-115). Nothing was written. `key` is the item that did not match,
+ * which for `moveItem` can be a neighbour, and `status` is the one it has now.
+ */
+export class UnexpectedStatusError extends VaultError {
+  readonly code = "UNEXPECTED_STATUS";
+
+  constructor(
+    message: string,
+    readonly key: string,
+    readonly status: Status,
+  ) {
+    super(message);
+  }
+}
+
+/**
  * A re-key found a file already sitting at one of its new keys. That is either
  * another process that created there first, or a hand-edited item that will not
  * parse and so is missing from the index. Nothing was changed. `moveItemsToProject`
@@ -105,6 +123,20 @@ class KeyTakenError extends VaultError {
         `(another process created it, or it will not parse). Nothing was changed.`,
     );
   }
+}
+
+export interface TransitionOptions {
+  /** The status the item must have now, or nothing is written. Left out, any will do. */
+  expectedStatus?: Status;
+}
+
+export interface MoveItemOptions {
+  /** The status the moved item must have now, or nothing is written. Left out, any will do. */
+  expectedStatus?: Status;
+  /** The same for the item named in `after`. */
+  expectedAfterStatus?: Status;
+  /** The same for the item named in `before`. */
+  expectedBeforeStatus?: Status;
 }
 
 export interface VaultOptions {
@@ -1911,8 +1943,20 @@ export class Vault {
     });
   }
 
-  async transition(key: string, status: Status): Promise<Item> {
-    return this.updateItem(key, { status });
+  /**
+   * Move an item to `status`, if the workflow allows it.
+   *
+   * With `expectedStatus`, refused with an `UnexpectedStatusError` and nothing
+   * written when the item, as re-read under the write lock, has any other
+   * status. Being at `status` already counts as any other. Checked before the
+   * workflow, so a caller with a stale view is told where the item is now.
+   */
+  async transition(key: string, status: Status, opts: TransitionOptions = {}): Promise<Item> {
+    const { expectedStatus } = readExpected(opts, ["expectedStatus"]);
+    return this.freshWrite([key], async () => {
+      if (expectedStatus) assertStatus(this.itemToWrite(key), expectedStatus);
+      return this.updateItem(key, { status });
+    });
   }
 
   /**
@@ -2459,24 +2503,63 @@ export class Vault {
    * `planRanking` says which. Those get a rank and keep their `updated`.
    * Refused, with nothing written, if the file of one of them cannot be read.
    * One that is only passed over does not stop the move (TV-127).
+   *
+   * `opts` gives the status the item and each named neighbour must have, as
+   * re-read under the write lock. The first that has another, in that order,
+   * refuses the move with an `UnexpectedStatusError` and nothing written. A
+   * neighbour matters as much as the item: if the only one named was closed
+   * since the caller read it, the item gets a rank among the closed ones and is
+   * not listed where it was dropped. A neighbour whose status is expected must
+   * be readable, since an older copy cannot say what its status is now.
    */
   async moveItem(
     key: string,
     position: { after?: string; before?: string } = {},
+    opts: MoveItemOptions = {},
   ): Promise<Item> {
+    const options = ["expectedStatus", "expectedAfterStatus", "expectedBeforeStatus"] as const;
+    const expected = readExpected(opts, options);
+    // Ignored there, one would look checked. Any other extra key still is ignored.
+    const misplaced = options.find((name) => (position as MoveItemOptions)[name] !== undefined);
+    if (misplaced) {
+      throw new VaultError(
+        `${misplaced} goes in moveItem's third argument, not in the second with after and before. Nothing was changed.`,
+      );
+    }
+    const neighbours = [
+      { side: "after", key: position.after, option: "expectedAfterStatus" },
+      { side: "before", key: position.before, option: "expectedBeforeStatus" },
+    ] as const;
+    for (const { side, key: neighbour, option } of neighbours) {
+      if (expected[option] && !neighbour) {
+        throw new VaultError(`${option} was given without ${side}, so there is no item to check. Nothing was changed.`);
+      }
+    }
     return this.freshWrite(() => this.projectItemKeys(key, [position.after, position.before]), async () => {
       const item = this.itemToWrite(key);
+      if (expected.expectedStatus) assertStatus(item, expected.expectedStatus);
       if (position.after === key || position.before === key) {
         throw new VaultError(`Cannot position ${key} relative to itself`);
       }
 
-      for (const k of [position.after, position.before]) {
-        const neighbour = k ? this.getItem(k) : undefined;
-        if (neighbour && neighbour.project !== item.project) {
+      for (const { key: k, option } of neighbours) {
+        if (!k) continue;
+        const neighbour = this.getItem(k);
+        if (neighbour.project !== item.project) {
           throw new VaultError(
             `${neighbour.key} is in ${neighbour.project}, not ${item.project} — ranks are per project`,
           );
         }
+        const status = expected[option];
+        if (!status) continue;
+        const [unread] = this.unreadAmong([k]);
+        if (unread) {
+          throw new VaultError(
+            `${key} was not moved, and nothing was changed, because the status of ${k} cannot be checked: ` +
+              `its file cannot be read. ${FIX_FIRST}: ${unread}`,
+          );
+        }
+        assertStatus(neighbour, status, `, so ${key} was not moved`);
       }
 
       const ranks = planRanking(
@@ -5065,6 +5148,44 @@ function parseItemFile(raw: string): ParsedFile<Item> {
 /** Why a file could not be read or parsed. The first line only: a YAML error goes on to quote the file. */
 function readFailure(err: unknown): string {
   return formatZodError(err).split(/\r?\n/)[0].replace(/:$/, "");
+}
+
+/**
+ * The expected statuses in `opts`, checked. A name not in `allowed` is refused:
+ * ignored, it would leave the caller believing that something was checked. An
+ * option that is `undefined` counts as left out. TypeScript refuses both
+ * mistakes, and an embedder's plain JavaScript does not.
+ */
+function readExpected<K extends string>(
+  opts: { [name in K]?: Status },
+  allowed: readonly K[],
+): { [name in K]?: Status } {
+  if (typeof opts !== "object" || opts === null) {
+    throw new VaultError(`The options must be an object with ${allowed.join(", ")}. Nothing was changed.`);
+  }
+  const expected: { [name in K]?: Status } = {};
+  for (const [name, value] of Object.entries(opts)) {
+    if (!allowed.includes(name as K)) {
+      throw new VaultError(`Unknown option ${name}. Known: ${allowed.join(", ")}. Nothing was changed.`);
+    }
+    if (value === undefined) continue;
+    if (!STATUSES.includes(value as Status)) {
+      throw new VaultError(
+        `${name} is not a status: ${String(value)}. One of: ${STATUSES.join(", ")}. Nothing was changed.`,
+      );
+    }
+    expected[name as K] = value as Status;
+  }
+  return expected;
+}
+
+function assertStatus(item: Item, expected: Status, consequence = ""): void {
+  if (item.status === expected) return;
+  throw new UnexpectedStatusError(
+    `${item.key} is ${item.status}, not ${expected} as expected${consequence}. Nothing was changed.`,
+    item.key,
+    item.status,
+  );
 }
 
 const FIX_FIRST = "Fix that first, or try again if another program has the file open";

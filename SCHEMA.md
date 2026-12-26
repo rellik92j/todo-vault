@@ -283,6 +283,9 @@ With both neighbours named and only one of them closed, the one on the item's ow
 side decides, so it lands beside that one at once. If `before` does not come after
 `after`, the move is refused and nothing is written.
 
+A caller can also say which status it expects the item and each named neighbour
+to have, and the move is refused if one has another (see Concurrency).
+
 In each case only the moved item gets a new `updated`. The others were not
 worked on, so a new `rank` with an old `updated` is normal, and "same `updated`"
 does not mean "same file". Builds up to 0.14.0 gave every item in the project a
@@ -905,6 +908,14 @@ extension, and the CLI. The defences:
   project no view shows. Not covered: creating an item (its key is claimed by an exclusive
   create instead) and adding a scratch note (an exclusive create of a new
   file).
+- **An expected status (TV-115).** The lock keeps two writes to different fields
+  apart. It does nothing for a caller that sets a status because of the one it
+  read a minute ago: that write still replaces whatever was set since. So
+  `transition` and `moveItem` take the status the caller expects, `moveItem` also
+  one for each named neighbour, and compare it with the file under the lock. If
+  one differs, nothing is written, and the error names the item and its current
+  status. It is optional, and without it the later write still wins.
+  `updateItem` has no such check. Nothing about it is on disk.
 - **Within one process.** The lock is taken per write, so two unrelated
   calls in one process take turns at it as two processes do. A `load()` in
   that process does not swap its index in over a write that is running

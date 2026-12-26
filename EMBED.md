@@ -100,9 +100,9 @@ typed list of its members; by name, they are:
   core `Vault`).
 - agent sessions: `prime(opts)`, below.
 - items: `listItems`, `getAgenda`, `getRelated`, `getDependencies` (below),
-  `getHistory` (below), `createItem`, `updateItem`, `updateItems`, `transition`,
-  `tick`, `moveItem`,
-  `addComment` (see [Signing writes](#signing-writes)), `addLink`,
+  `getHistory` (below), `createItem`, `updateItem`, `updateItems`,
+  `transition` and `moveItem` (see [Expected statuses](#expected-statuses)),
+  `tick`, `addComment` (see [Signing writes](#signing-writes)), `addLink`,
   `removeLink`, `relabelLink`, `attachPaths`, `deleteItem`, `restoreItem`,
   `listTrash`, `itemPath`, `resolveAttachment`.
 - the scratch pad: `listScratch`, `addScratch`, `updateScratch`,
@@ -219,7 +219,8 @@ if no vault is open, or after `close()`.
 
 It is only a check. Another process can write between it and your write. The
 write re-reads the item under the vault's lock, so a field you do not set is
-safe, but a field you do set replaces whatever was put there meanwhile.
+safe, but a field you do set replaces whatever was put there meanwhile. For a
+status, [say which one you expect](#expected-statuses).
 
 `refresh` first ships in the release after v0.13.1. An older `host.cjs` has no
 such method, so fall back to `snapshot()`:
@@ -444,6 +445,73 @@ silently signed `"me"`. `typeof` cannot tell the two apart. An embedder that
 may load an older `host.cjs` reads the `version` in
 [`embed-manifest.json`](#embed-manifestjson) instead, and does not call
 `addComment` on behalf of an agent when it is v0.11.0 or earlier.
+
+#### Expected statuses
+
+`transition` and `moveItem` take the status you last read, and refuse the write
+if the item has another by then (TV-115). It is for a UI that shows a status and
+writes on a click or a drop, while agents write to the same vault:
+
+```ts
+transition(key, status, opts?: { expectedStatus?: Status })
+moveItem(key, { after?, before? }, opts?: {
+  expectedStatus?: Status;        // of the moved item
+  expectedAfterStatus?: Status;   // of `after`
+  expectedBeforeStatus?: Status;  // of `before`
+})
+```
+
+- **Core checks them under the vault's write lock**, on the files as they are
+  then. So no other process that takes the lock can write between the check and
+  the write. One you leave out, or pass as `undefined`, is not checked.
+- **On a mismatch it rejects with nothing changed.** The error is core's
+  `VaultError` with `code: "UNEXPECTED_STATUS"`, `key` and `status`. Go by
+  `code`, since `host.cjs` exports no error class. **`key` is the item that did
+  not match**, which can be a neighbour, and `status` is what it has now. They
+  are checked in the order item, `after`, `before`, and the first mismatch is
+  the one given.
+- **An item already at the new status is a mismatch too.** So if a reply was
+  lost and you try again, the second call is refused, and `status` tells you
+  where the item is.
+- **Give a neighbour's status when you name only one neighbour.** If the last
+  card of a column was closed since you read it, dropping below it ranks the item
+  among the closed ones, and it is listed somewhere else. That holds for a
+  neighbour in another column too. With both named, core refuses by itself when
+  only the upper one was closed, because the two are then in the wrong order. If
+  both were closed, it writes, and giving both statuses prevents that.
+- **With both named, you can leave it out for one in another column.** While the
+  other neighbour's status is checked, a change to this one does not misplace the
+  item, and you would be refusing the move for nothing.
+- **Three refusals that come with these options have no `code`:** a status for a
+  neighbour you did not name; a neighbour whose file cannot be read, so that its
+  status is not known; and a value that is not a status, or an option name core
+  does not know. An unknown option is refused rather than ignored, so that you
+  never take something for checked that is not.
+
+```ts
+try {
+  await service.transition(key, "in_progress", { expectedStatus: shown });
+} catch (err) {
+  const { code, status } = err as { code?: string; status?: Status };
+  if (code !== "UNEXPECTED_STATUS") throw err;
+  // Someone else moved it. It is `status` now.
+}
+```
+
+It checks the status and nothing else. An item that left the status and came back
+passes, and of two people ranking at once the last one still wins.
+
+The options first ship in the release after v0.16.0. **An older `host.cjs` drops
+them without an error and writes unchecked**, and `typeof` cannot tell the two
+apart. An embedder that may load an older one reads the `version` in
+[`embed-manifest.json`](#embed-manifestjson). With one of those, do not name the
+last card alone when dropping at the end of a column: name no neighbour instead.
+A process on v0.11.0 or older takes no lock, and neither does a hand edit, so
+either can still get in between.
+
+The MCP tools `vault_transition_item` and `vault_move_item` take the same names
+as flat arguments. There the refusal is the message alone, which names the item
+and its status. A server from v0.10.0 on that does not have them refuses the call.
 
 ### `rules.cjs`
 
