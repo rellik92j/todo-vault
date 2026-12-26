@@ -1009,7 +1009,8 @@ The cost of keeping unknown fields is that a misspelled field in a hand-edited
 file (`dueDtae:`, or `lable:` inside a link) is kept and ignored, not rejected.
 `load()` returns such keys as `notices`, and `vault doctor` lists them under a
 notice heading without failing, because the same line is correct when a newer
-build wrote it. A key inside a nested block is named by its path, as zod would
+build wrote it. The MCP server writes each notice to stderr when a load first
+gives it. A key inside a nested block is named by its path, as zod would
 name it in an error: `links.0.lable`, `sync.jiraUrl`.
 
 One key is never kept: `description`. The body is the description, so the key
