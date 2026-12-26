@@ -27,10 +27,13 @@ import { commentEditorSurface, eventually, stays } from "./drive.mjs";
 const HELD_MS = 2_000;
 /** Longer than the wait for the last look, so a stretch this long without one means they are over. */
 const LOOKS_OVER_MS = 5_000;
+/** One page of the History view. */
+const PAGE = 25;
 
 interface Read {
   key?: string;
   limit?: number;
+  offset?: number;
   at: number;
 }
 interface Control {
@@ -40,6 +43,12 @@ interface Control {
   /** While set, a push waits in `waiting` instead, the newest one only. */
   holdPushes: boolean;
   waiting: unknown[] | null;
+  /** Snapshots the window has asked for, which wait for `heldSnapshots`. */
+  snapshots: number;
+  heldSnapshots: Promise<void> | null;
+  /** Reads of history wait for this, but not the looks. */
+  heldReads: Promise<void> | null;
+  letGo: Partial<Record<"heldSnapshots" | "heldReads", () => void>>;
   /** The window's own `send`, for letting the held push go. */
   send: (channel: string, ...args: unknown[]) => void;
 }
@@ -58,11 +67,13 @@ describe("a commit that lands late reaches the history on screen", { concurrency
   let project: string;
   let keys: string[] = [];
   let made = 0;
+  /** An item whose project has more than a page of commits. */
+  let many: string;
 
   const control = () =>
     harness.app.evaluate(() => {
-      const { reads, pushes, waiting } = (globalThis as WithControl).lateCommit;
-      return { reads, pushes, waiting: waiting as unknown };
+      const { reads, pushes, snapshots } = (globalThis as WithControl).lateCommit;
+      return { reads, pushes, snapshots };
     });
   const looks = async () => (await control()).reads.filter((read) => read.limit === 1).length;
   /** Every read but the looks. */
@@ -73,7 +84,19 @@ describe("a commit that lands late reaches the history on screen", { concurrency
       const control = (globalThis as WithControl).lateCommit;
       control.reads.length = 0;
       control.pushes = 0;
+      control.snapshots = 0;
     });
+  const hold = (what: "heldSnapshots" | "heldReads") =>
+    harness.app.evaluate((_electron, name) => {
+      const control = (globalThis as WithControl).lateCommit;
+      control[name] = new Promise<void>((resolve) => (control.letGo[name] = resolve));
+    }, what);
+  const letGo = (what: "heldSnapshots" | "heldReads") =>
+    harness.app.evaluate((_electron, name) => {
+      const control = (globalThis as WithControl).lateCommit;
+      control.letGo[name]?.();
+      control[name] = null;
+    }, what);
   /** Waits until the looks have run and are over, by what was asked and not by a fixed time. */
   const looksOver = async () => {
     await eventually("the looks have run", looks, (n) => n >= 2, { timeout: 20_000 });
@@ -134,6 +157,10 @@ describe("a commit that lands late reaches the history on screen", { concurrency
         pushes: 0,
         holdPushes: false,
         waiting: null,
+        snapshots: 0,
+        heldSnapshots: null,
+        heldReads: null,
+        letGo: {},
         send,
       };
       (globalThis as WithControl).lateCommit = control;
@@ -148,18 +175,33 @@ describe("a commit that lands late reaches the history on screen", { concurrency
       type Handler = (...args: unknown[]) => unknown;
       const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })._invokeHandlers;
       const read = handlers.get("vault:get-history")!;
-      handlers.set("vault:get-history", (...args) => {
-        const query = args.at(-1) as { key?: string; limit?: number };
-        control.reads.push({ key: query.key, limit: query.limit, at: Date.now() });
+      handlers.set("vault:get-history", async (...args) => {
+        const { key, limit, offset } = args.at(-1) as Omit<Read, "at">;
+        control.reads.push({ key, limit, offset, at: Date.now() });
+        if (limit !== 1) await control.heldReads;
         return read(...args);
+      });
+      const snapshot = handlers.get("vault:get-snapshot")!;
+      handlers.set("vault:get-snapshot", async (...args) => {
+        control.snapshots += 1;
+        await control.heldSnapshots;
+        return snapshot(...args);
       });
     });
 
     elsewhere = await Vault.open(harness.vaultRoot, { git: true });
+    // More than a page of commits in one project, for the cases with "Load more".
+    await elsewhere.createProject({ key: "MANY", name: "Many" });
+    many = (await elsewhere.createItem({ project: "MANY", summary: "Changed often" })).key;
+    for (let take = 1; take <= PAGE; take += 1) {
+      await elsewhere.updateItem(many, { summary: `Changed often, take ${take}` });
+    }
   });
 
   beforeEach(async () => {
     const { page } = harness;
+    await letGo("heldSnapshots");
+    await letGo("heldReads");
     made += 1;
     project = `LATE${made}`;
     await elsewhere.createProject({ key: project, name: `Late ${made}` });
@@ -273,6 +315,79 @@ describe("a commit that lands late reaches the history on screen", { concurrency
       () => panel(page).locator(".comment-body", { hasText: "Said elsewhere" }).waitFor(),
     );
     await historyShows(content(page), await head());
+  });
+
+  /**
+   * A commit that lands late while no history is on screen, so nothing looks for
+   * it. The window's `lastCommit` is then old when the History view is opened, and
+   * the view's own read has the commit already.
+   */
+  const missLateCommit = async () => {
+    const [first] = keys;
+    await openCard(first);
+    await withCommitHeld(
+      () => elsewhere.addComment(first, "Said elsewhere", "agent"),
+      () => panel(harness.page).locator(".comment-body", { hasText: "Said elsewhere" }).waitFor(),
+    );
+    await forget();
+    // Held, so that the pages are loaded before a look can correct `lastCommit`.
+    await hold("heldSnapshots");
+  };
+  const entries = () => content(harness.page).locator(".history-entry").count();
+  const loadMore = async (): Promise<number> => {
+    await eventually("the first page", entries, (n) => n === PAGE);
+    await content(harness.page).getByRole("button", { name: "Load more" }).click();
+    return eventually("a second page", entries, (n) => n > PAGE);
+  };
+  /** Which pages were read, by their offset, without the looks. */
+  const offsets = async () =>
+    (await control()).reads.filter((read) => read.limit !== 1).map((read) => read.offset ?? 0);
+  const correctLastCommit = async () => {
+    await eventually("a look has found the commit", async () => (await control()).snapshots, (n) => n > 0);
+    await letGo("heldSnapshots");
+  };
+
+  test("History view: loaded pages outlast a commit the list has already", async () => {
+    const { page } = harness;
+    await missLateCommit();
+    await page.getByRole("tab", { name: "History" }).click();
+    const loaded = await loadMore();
+    await historyShows(content(page), await head());
+
+    await correctLastCommit();
+    await stays("the entries on screen", entries, loaded);
+    await looksOver();
+    assert.equal(await entries(), loaded);
+    assert.deepEqual(await offsets(), [0, PAGE], "nothing was read again");
+  });
+
+  test("History view: with a filter, only a commit it shows voids the pages", async () => {
+    const { page } = harness;
+    const filter = page.locator('select:has(option:text-is("Every project"))');
+    await page.getByRole("tab", { name: "History" }).click();
+    await filter.selectOption("MANY");
+    await page.getByRole("tab", { name: "Board" }).click();
+
+    await missLateCommit();
+    await page.getByRole("tab", { name: "History" }).click();
+    const loaded = await loadMore();
+
+    // The commit is another project's. The first page is read again to find out,
+    // and the list stays both while that read runs and after it.
+    await hold("heldReads");
+    await correctLastCommit();
+    await eventually("the first page is asked for again", offsets, (all) => all.join() === `0,${PAGE},0`);
+    await stays("the entries during the read", entries, loaded);
+    await letGo("heldReads");
+    await stays("the entries after it", entries, loaded);
+
+    await elsewhere.updateItem(many, { priority: "high" });
+    await historyShows(content(page), await head());
+    assert.equal(await entries(), PAGE, "back to one page");
+
+    await loadMore();
+    await filter.selectOption(project);
+    await eventually("the other project's entries, and no more", entries, (n) => n > 0 && n < PAGE);
   });
 
   test("an unchanged vault is not read again and again", async () => {

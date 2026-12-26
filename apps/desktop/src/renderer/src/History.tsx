@@ -12,6 +12,7 @@ import {
   timeOfDay,
   truncate,
 } from "./history-format";
+import { NO_PAGES, pageToRead, withPage } from "./history-pages";
 import { useVaultCalls } from "./vault-calls";
 
 /** One page. The core caps `limit` at 100 and the vault will reach thousands. */
@@ -214,36 +215,37 @@ export function HistoryList({
   );
 }
 
-export function History({
-  git,
-  project,
-  liveKeys,
-  onSelect,
-  followCommits,
-}: {
+interface HistoryProps {
   git: GitStatus;
   /** The toolbar's project filter, or null for the whole vault. */
   project: string | null;
   liveKeys: Set<string>;
   onSelect: (key: string) => void;
+}
+
+export function History({
+  followCommits,
+  ...log
+}: HistoryProps & {
   /** Says that a history is on screen, until what it returns is called. See useVault. */
   followCommits: () => () => void;
 }): React.JSX.Element {
+  useEffect(() => followCommits(), [followCommits]);
+  // Another filter is another list, with nothing of the last one's left.
+  return <Log key={log.project ?? ""} {...log} />;
+}
+
+function Log({ git, project, liveKeys, onSelect }: HistoryProps): React.JSX.Element {
   const calls = useVaultCalls();
   /*
     Pages accumulate rather than one growing `limit`: the core caps a request at
-    100 commits and this vault will reach thousands.
-
-    `pageCount` is explicit state rather than `pages.length`, which is the same
-    number one render later. Deriving it would make the effect that fills page N
-    the effect that asks for page N+1, and the view would walk the whole log on
-    its own.
+    100 commits and this vault will reach thousands. history-pages.ts says which
+    one to read, one at a time and only up to what was asked for, so the view
+    never walks the whole log on its own.
   */
-  const [pageCount, setPageCount] = useState(1);
-  const [pages, setPages] = useState<HistoryEntry[][]>([]);
-  const [hasMore, setHasMore] = useState(false);
+  const [log, setLog] = useState(NO_PAGES);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [reading, setReading] = useState(true);
   /** Bumped to ask again for a page whose read failed. */
   const [attempt, setAttempt] = useState(0);
 
@@ -253,58 +255,54 @@ export function History({
     Agenda keys its fetch on `items`, and copying that here would re-read the
     whole log every time the snapshot changed for a reason git had nothing to do
     with — a reload, a failed write, a watcher blip on an unrelated file.
-    GitStatus rides on every snapshot already, and `lastCommit.hash` changes if
-    and only if a commit landed. So this refreshes through the existing
+    GitStatus rides on every snapshot already, and a new commit changes
+    `lastCommit.hash`. So this refreshes through the existing
     onChanged subscription for free, with no second channel, and never
     otherwise.
 
     A commit can land after that push, when another process made it. Following
-    commits is what gets a snapshot with it on screen (TV-126).
+    commits is what gets a snapshot with it on screen (TV-126). That commit can
+    be in the list by then, and pages someone has loaded must outlast it.
   */
   const head = git.lastCommit?.hash;
-  useEffect(() => followCommits(), [followCommits]);
-
-  // A new commit shifts every offset below it, so accumulated pages are void.
-  useEffect(() => {
-    setPageCount(1);
-    setPages([]);
-    setHasMore(false);
-    setError(null);
-  }, [head, project]);
+  const page = pageToRead(log, head);
+  /** Only the first page is read for a commit. A later one is not dropped for a head the list has. */
+  const readFor = page === 1 ? head : undefined;
 
   useEffect(() => {
+    if (page === null) {
+      setReading(false);
+      return;
+    }
     let live = true;
-    setLoading(true);
+    setReading(true);
     void calls
       .getHistory({
         project: project ?? undefined,
-        offset: (pageCount - 1) * PAGE,
+        offset: (page - 1) * PAGE,
         limit: PAGE,
       })
       .then((result) => {
         // The cleanup below fires whenever these deps change, so a response for
-        // a filter or a page that has since been replaced is dropped rather
-        // than landing in the wrong slot.
+        // a page that is no longer the one to read is dropped rather than
+        // landing in the wrong slot.
         if (!live) return;
-        setLoading(false);
+        setReading(false);
         if (!result.ok) {
           setError(result.message);
           return;
         }
         setError(null);
-        setHasMore(result.value.hasMore);
-        setPages((current) => {
-          const next = current.slice(0, pageCount);
-          next[pageCount - 1] = result.value.entries;
-          return next;
-        });
+        setLog((current) => withPage(current, page, result.value, readFor));
       });
     return () => {
       live = false;
     };
-  }, [head, project, pageCount, attempt]);
+  }, [calls, project, page, readFor, attempt]);
 
-  const entries = pages.flat();
+  const entries = log.pages.flat();
+  /** Not while the first page is only read again: the next one can be asked for meanwhile. */
+  const loading = reading && (error !== null || log.pages.length < log.wanted);
 
   /*
     One button for the next page and for another try at one that failed, so
@@ -320,7 +318,7 @@ export function History({
       onClick={() => {
         if (loading) return;
         if (error !== null) setAttempt((n) => n + 1);
-        else setPageCount((n) => n + 1);
+        else setLog((current) => ({ ...current, wanted: current.pages.length + 1 }));
       }}
     >
       {loading ? "Loading…" : error !== null ? "Try again" : "Load more"}
@@ -353,7 +351,7 @@ export function History({
   return (
     <>
       <HistoryList entries={entries} liveKeys={liveKeys} onSelect={onSelect} />
-      {(hasMore || failure) && (
+      {(log.hasMore || failure) && (
         <div className="history-load">
           {failure}
           {loadButton}

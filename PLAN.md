@@ -6549,6 +6549,14 @@ dearest read in the app, 0.5 to 1.8 s in a vault of 800 items. Once is enough, b
 changes to one item take turns under the write lock, commit included. The rules are in
 `late-commit.ts`, without React, so that they can be tested without a window.
 
+**Only a commit that is new to the History view's list voids its pages.** It used to void them
+for every new `lastCommit`, and a look can bring one that the list was read with: with
+no history on screen nothing had looked, so the snapshot was old when the view opened.
+Pages loaded in that first second were lost. Found in review. A head that is the first
+entry now reads nothing. Another one, of a project the filter leaves out, say, reads the
+first page again, and the pages stay until that shows another first entry.
+`history-pages.ts` has these rules.
+
 **In the window, not in the host.** One late `gitStatus()` after each reload in
 `VaultService` would have made `lastCommit` right for every embedder. It would also have
 cost a process or two for each change with nobody looking at a history, and only the
@@ -6556,9 +6564,11 @@ desktop's History view goes by `lastCommit`. It can be added if another embedder
 to need it.
 
 **Still missed:** a commit more than about 4 s after the last change, until the next
-change on disk. And when some other commit lands between a change and its own, the
-panel's one more read can go to that one. That takes a writer that does not use the
-lock.
+change on disk. So is a late commit whose change came with a git status that failed and
+said there is no repository, since nothing looks then. And when some other commit lands
+between a change and its own, the panel's one more read can go to that one. That takes a
+writer that does not use the lock.
 
-**Tests.** `late-commit.test.ts` for the rules. `e2e/history-late-commit.e2e.mts` holds
-the commit back with `.git/index.lock`, and counts the reads where there should be none.
+**Tests.** `late-commit.test.ts` and `history-pages.test.ts` for the rules.
+`e2e/history-late-commit.e2e.mts` holds the commit back with `.git/index.lock`, and
+counts the reads where there should be none.
