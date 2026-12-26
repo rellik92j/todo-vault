@@ -690,7 +690,7 @@ export class Vault {
         const projectsReplaced = replacedKeys(before.projects, this.projects).length > 0;
         this.swapIndex(read);
         if (all || itemKeys.length || projectsReplaced) {
-          read = await this.rereadReplaced(read, all ? "all" : itemKeys, projectsReplaced);
+          read = await this.rereadReplaced(read, itemKeys, projectsReplaced, all);
         }
         break;
       }
@@ -719,7 +719,7 @@ export class Vault {
    * them, so what is on disk then is the answer.
    * Items are re-read by key; projects, which are few, all at once.
    *
-   * `"all"` reads both folders again, for when one of the writes was a
+   * `all` reads both folders again, for when one of the writes was a
    * freshWrite("all") (TV-103). Such a write may be a re-key that failed and
    * was undone, and the read may have seen the new files before they were
    * removed. Their keys are in the index neither before nor after, so nothing
@@ -727,6 +727,13 @@ export class Vault {
    * has is no answer: it opens `items/<KEY>.md`, so it would drop an item whose
    * file has another name. This costs little more than going by key would, as
    * such a write has replaced every entry in the index.
+   *
+   * Nothing that takes the lock changes the index during that second read, and
+   * that includes every project write. createItem takes none, so an item it
+   * indexes meanwhile may be missing from the read, and is put back after the
+   * swap. If `items/` cannot be listed this time, the items the writes replaced
+   * are read by key after all, since the first read's copies of them may be
+   * from before a rename or a delete.
    *
    * Returns what load() is to report: `read`, or the read that replaced it,
    * since errors in the first may be about files that were on their way out.
@@ -742,16 +749,34 @@ export class Vault {
    * be the lock's mkdir, since the reads inside report theirs or skip the
    * file. Anything else is a bug or a broken vault, and load() rejects with it.
    */
-  private async rereadReplaced(read: IndexRead, items: string[] | "all", projects: boolean): Promise<IndexRead> {
-    const all = items === "all";
+  private async rereadReplaced(
+    read: IndexRead,
+    itemKeys: string[],
+    projects: boolean,
+    all: boolean,
+  ): Promise<IndexRead> {
     try {
-      // "all" is read inside rather than by freshWrite("all"), which throws if a
+      // `all` is read inside rather than by freshWrite("all"), which throws if a
       // folder cannot be listed. Here that is an error to report, as in any load.
-      return await this.freshWrite(all ? [] : items, async () => {
+      return await this.freshWrite(all ? [] : itemKeys, async () => {
         if (!all && !projects) return read;
+        const atStart = all ? new Map(this.items) : undefined;
         const again = await this.readIndex({ projectsOnly: !all });
-        if (all) {
+        if (atStart) {
+          const byKey = again.unlisted.items ? await this.readItemFiles(itemKeys) : undefined;
+          // No await from here on, so nothing is indexed between the look and the swap.
+          const live = this.items;
+          const created = replacedKeys(atStart, live).filter((key) => !again.items.has(key));
           this.swapIndex(again);
+          for (const key of created) {
+            const item = live.get(key);
+            if (item) this.items.set(key, item);
+          }
+          for (const [key, item] of byKey ?? []) {
+            if (item instanceof UnreadFile) continue;
+            if (item) this.items.set(key, item);
+            else this.items.delete(key);
+          }
           return again;
         }
         if (!again.unlisted.projects) this.projects = again.projects;
@@ -763,7 +788,7 @@ export class Vault {
       const why = code ? `it could not be created: ${code}` : "the wait for it ran out";
       const what = all
         ? ["the items", "the projects"]
-        : [items.length ? `${items.length} item(s)` : "", projects ? "the projects" : ""];
+        : [itemKeys.length ? `${itemKeys.length} item(s)` : "", projects ? "the projects" : ""];
       read.notices.push(
         `${WRITE_LOCK_DIR}: could not take the write lock (${why}), so ${what.filter(Boolean).join(" and ")} ` +
           "written during this load may be out of date until the next one",

@@ -370,6 +370,76 @@ test("a load that cannot take the lock after an undone rename says so, and the n
   assert.deepEqual(indexed(vault), indexed(await Vault.open(vault.root)));
 });
 
+/**
+ * load() whose last read is overlapped by `write`, which reads the whole vault
+ * and lands. `onList` runs in place of the next listing of `items/` after it,
+ * which is the one load() makes under the lock.
+ */
+async function loadThenReread(
+  t: TestContext,
+  vault: Vault,
+  write: () => Promise<unknown>,
+  onList: (list: () => Promise<unknown>) => Promise<unknown>,
+) {
+  const items = path.join(vault.root, "items");
+  const realReaddir = fs.readdir.bind(fs) as (...args: unknown[]) => Promise<unknown>;
+  let armed = false;
+  const readdir = mock.method(fs, "readdir", async (...args: unknown[]) => {
+    if (!armed || args[0] !== items) return realReaddir(...args);
+    armed = false;
+    return onList(() => realReaddir(...args));
+  });
+  t.after(() => readdir.mock.restore());
+
+  const loaded = await loadOverlapped(vault, async (n, read) => {
+    const seen = await read();
+    if (n < 3) await vault.updateItem("OPS-1", { summary: `Written during read ${n}` });
+    else {
+      await write();
+      armed = true;
+    }
+    return seen;
+  });
+  assert.equal(loaded.reads, 3, "the load was on its last attempt");
+  assert.equal(armed, false, "the load listed the items again");
+  return loaded;
+}
+
+const landed: Array<[string, (vault: Vault) => Promise<unknown>]> = [
+  ["rename", (vault) => vault.renameProject("ACME", "NEW")],
+  ["delete", (vault) => vault.deleteItem("ACME-3")],
+];
+
+for (const [what, write] of landed) {
+  test(`a ${what} during load()'s last read stands when items/ cannot be listed again (TV-103)`, async (t) => {
+    const vault = await vaultToRekey();
+    const { result } = await loadThenReread(t, vault, () => write(vault), async () => {
+      throw Object.assign(new Error("EPERM: operation not permitted, scandir"), { code: "EPERM" });
+    });
+    assert.equal(result.errors.length, 1);
+    assert.match(result.errors[0], /^items: the folder could not be listed/);
+    assert.deepEqual(indexed(vault), indexed(await Vault.open(vault.root)));
+  });
+}
+
+test("an item created while load() reads the vault again stays in the index (TV-103)", async (t) => {
+  const vault = await vaultToRekey();
+  let listed!: () => void;
+  // Chained out here, so that the create is a call of its own and not part of the load's lock.
+  const creating = new Promise<void>((r) => (listed = r)).then(() =>
+    vault.createItem({ project: "OPS", summary: "Created meanwhile" }),
+  );
+  await loadThenReread(t, vault, () => vault.deleteItem("ACME-3"), async (list) => {
+    const names = await list();
+    listed();
+    await creating;
+    return names;
+  });
+  assert.equal(vault.getItem((await creating).key).summary, "Created meanwhile");
+  assert.ok(!vault.hasItem("ACME-3"), "the deleted item is not put back");
+  assert.deepEqual(indexed(vault), indexed(await Vault.open(vault.root)));
+});
+
 /** OPS-2, made by another process, in a file not named after its key. Nothing else refers to it, so a rename goes ahead. */
 async function addMisnamed(vault: Vault): Promise<void> {
   const other = await Vault.open(vault.root);
