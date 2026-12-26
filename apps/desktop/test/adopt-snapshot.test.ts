@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { adoptSnapshot } from "../src/renderer/src/adopt-snapshot.js";
+import { adoptSnapshot, hasMovedOn } from "../src/renderer/src/adopt-snapshot.js";
 import type { VaultSnapshot } from "../src/shared/api.js";
 
 const snap = (root: string, opening?: number): VaultSnapshot => ({ root, opening }) as VaultSnapshot;
@@ -39,4 +39,13 @@ test("without a number on either side the last one wins, as it used to", () => {
   const b = snap("b", 2);
   assert.equal(adoptSnapshot(a, b), b);
   assert.equal(adoptSnapshot(b, a), a);
+});
+
+test("a switch has happened once another opening is shown, and not before", () => {
+  assert.equal(hasMovedOn(snap("a", 1), snap("a", 1)), false);
+  assert.equal(hasMovedOn(snap("a", 1), snap("b", 2)), true);
+  assert.equal(hasMovedOn(snap("a", 1), snap("a", 2)), true, "the same folder opened again");
+  assert.equal(hasMovedOn(null, snap("a", 1)), true);
+  assert.equal(hasMovedOn(snap("a", 1), null), false);
+  assert.equal(hasMovedOn(snap("a"), snap("b")), true, "an older host still names the folder");
 });

@@ -25,9 +25,20 @@ export interface LinkDraft {
 export interface NoteEdit {
   id: string;
   draft: string;
+  /** The note's text the edit began from, or that it last saved. */
+  base: string;
+  /** What this edit last tried to save, which may be on disk whatever the reply says. */
+  sent?: string;
   error: string | null;
   /** The save was refused with "No scratch note": the file is gone. */
   missing: boolean;
+}
+
+/** A description whose save was refused. */
+export interface RefusedDescription {
+  text: string;
+  /** What the item's description was when that save was made. */
+  base: string;
 }
 
 interface DraftValues {
@@ -36,7 +47,7 @@ interface DraftValues {
   /** The "+ add" link form, by the item's id. */
   link: LinkDraft;
   /** A description whose save was refused, by the item's id. */
-  description: string;
+  description: RefusedDescription | null;
   /** The sidebar's Scratch box. */
   sidebarNote: string;
   /** The Scratch page's box. */
@@ -49,7 +60,7 @@ export type DraftKind = keyof DraftValues;
 export const EMPTY_DRAFTS: Readonly<DraftValues> = {
   comment: "",
   link: { open: false, type: "url", target: "", label: "" },
-  description: "",
+  description: null,
   sidebarNote: "",
   pageNote: "",
   noteEdit: null,
@@ -74,6 +85,7 @@ function hasText({ kind, value }: Entry): boolean {
       return link.target.trim() !== "" || link.label.trim() !== "";
     }
     case "noteEdit":
+    case "description":
       return value !== null;
     default:
       return (value as string).trim() !== "";
@@ -88,6 +100,21 @@ const WHAT: Record<DraftKind, (about: string) => string> = {
   pageNote: () => "note on the Scratch page",
   noteEdit: () => "change to a scratch note",
 };
+
+/**
+ * Whether a note open for editing now says something this edit neither began
+ * from nor wrote itself, so that saving would replace someone else's text. The
+ * core trims a note as it saves, so the ends do not count.
+ */
+export function noteChangedSince(edit: Pick<NoteEdit, "base" | "sent">, now: string): boolean {
+  const plain = (text: string): string => text.replace(/\r\n/g, "\n").trim();
+  return plain(now) !== plain(edit.base) && (edit.sent === undefined || plain(now) !== plain(edit.sent));
+}
+
+/** A comment that was not posted, put back in front of whatever was typed since. */
+export function putBack(unsent: string, typedSince: string): string {
+  return typedSince.trim() === "" ? unsent : `${unsent}\n\n${typedSince}`;
+}
 
 export class DraftStore {
   private readonly vaults = new Map<string, { root: string; entries: Map<string, Entry> }>();

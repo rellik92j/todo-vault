@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CreateItemInput, Item, ScratchNote, TurnOnHistoryResult } from "todo-vault";
 import type { MaybeSnapshot, Result, VaultApi, VaultCalls, VaultSnapshot } from "@shared/api";
+import { onceReadable } from "@shared/switch-error";
 
-import { adoptSnapshot } from "./adopt-snapshot";
+import { adoptSnapshot, hasMovedOn } from "./adopt-snapshot";
+import { splitStopped } from "./paste";
 import { callsFor } from "./vault-calls";
 
 /**
@@ -103,6 +105,14 @@ export interface VaultState {
    * the box that was typed into.
    */
   addScratch: (text: string) => Promise<{ error: string | null; note: ScratchNote | null }>;
+  /**
+   * One note per line, last line first, so they read in the order given (the
+   * list is newest first). Stops at the first refusal; `saved` counts those
+   * before it. `note` is the last one made, which is the first line.
+   */
+  addScratchLines: (
+    lines: string[],
+  ) => Promise<{ saved: number; error: string | null; note: ScratchNote | null }>;
   /** Replace a note's text. Same resolve as addScratch. */
   updateScratch: (id: string, text: string) => Promise<{ error: string | null; note: ScratchNote | null }>;
   /** Trash a note and offer Undo. Resolves to an error message, or null. */
@@ -144,6 +154,13 @@ const messageOf = (err: unknown): string => (err instanceof Error ? err.message 
 type Attempt<T> =
   /** `here`: the vault the call was for is still the one on screen. */
   { ok: true; value: T; here: boolean } | { ok: false; message: string };
+
+/**
+ * How long a switch still waits for its reply once the other vault is on screen.
+ * Normally the reply is a moment behind, while main finishes: it refuses another
+ * switch until then, so the window is not handed back any sooner than it has to be.
+ */
+const SWITCH_GRACE_MS = 5000;
 
 export function useVault(): VaultState {
   const [snapshot, setSnapshot] = useState<VaultSnapshot | null>(null);
@@ -203,29 +220,46 @@ export function useVault(): VaultState {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  /** The switch under way, and what was on screen when it began. */
+  const inSwitch = useRef<{ before: VaultSnapshot | null } | null>(null);
+  const endSwitch = useCallback(() => {
+    inSwitch.current = null;
+    setSwitching(false);
+  }, []);
+
   // Disk changes arrive as pushes rather than polling.
   useEffect(() => {
     return window.vault.onChanged((incoming) => {
       generation.current += 1;
+      const hadNone = shown.current === null;
       show(incoming);
+      // The window had nothing to show and said why. That has changed.
+      if (hadNone) setError((message) => message && onceReadable(message, incoming.root));
+      // The other vault is on screen, so if the reply that should say so never
+      // comes, the window must not stay inert for it.
+      const pending = inSwitch.current;
+      if (pending && hasMovedOn(pending.before, shown.current)) {
+        setTimeout(() => {
+          if (inSwitch.current === pending) endSwitch();
+        }, SWITCH_GRACE_MS);
+      }
       setLoading(false);
     });
-  }, [show]);
+  }, [show, endSwitch]);
 
   /**
    * Open another vault. Not `run`: a disk change or a finished save arriving
    * meanwhile makes `run` drop its reply, and here that reply is the new vault.
    */
-  const inSwitch = useRef(false);
   const switchTo = useCallback(
     async (call: () => Promise<Result<MaybeSnapshot>>) => {
       if (inSwitch.current) return;
-      inSwitch.current = true;
+      const mine = { before: shown.current };
+      inSwitch.current = mine;
       setSwitching(true);
       // Cleared now and not on success: a save that is refused because the
       // other vault has opened must still be readable once that one shows.
       setError(null);
-      const before = shown.current;
       const failed = async (message: string): Promise<void> => {
         setError(message);
         // Whatever is open now is what the window has to show, if that is
@@ -233,8 +267,9 @@ export function useVault(): VaultState {
         const now = await window.vault.getSnapshot().catch(() => null);
         const open = now?.ok ? now.value : null;
         show(open);
-        // Nothing was open, and it can be read after all.
-        if (open && !before) setError(null);
+        // It can be read after all. With one open before, most failures are
+        // about the other vault and still hold.
+        if (open) setError(onceReadable(message, open.root) ?? (mine.before ? message : null));
       };
       try {
         const result = await call();
@@ -247,11 +282,11 @@ export function useVault(): VaultState {
       } catch (err) {
         await failed(messageOf(err));
       } finally {
-        inSwitch.current = false;
-        setSwitching(false);
+        // Not if this one was given up on and another has begun since.
+        if (inSwitch.current === mine) endSwitch();
       }
     },
-    [show],
+    [show, endSwitch],
   );
 
   /**
@@ -259,23 +294,30 @@ export function useVault(): VaultState {
    *
    * `banner` shows a failure over the main pane. Without it the caller shows it
    * where it happened, unless the window has moved to another vault by then:
-   * that place is gone, so the banner has it either way.
+   * that place is gone, so the banner has it either way. `inBanner` words it for
+   * the banner, where the call was one step of something larger.
    */
   const attempt = useCallback(
     async <T>(
       call: () => Promise<Result<T>>,
       snapshotOf: (value: T) => VaultSnapshot | null,
-      { banner = false } = {},
+      {
+        banner = false,
+        inBanner = (message) => message,
+      }: { banner?: boolean; inBanner?: (message: string, otherVault: boolean) => string } = {},
     ): Promise<Attempt<T>> => {
       setBusy(true);
       const here = (): boolean => (shown.current?.root ?? "") === root;
-      const refused = (message: string, always: boolean): Attempt<T> => {
-        if (always || !here()) setError(message);
+      const refused = (message: string, always: boolean, otherVault = false): Attempt<T> => {
+        if (always || !here()) setError(inBanner(message, otherVault));
         return { ok: false, message };
       };
       try {
         const result = await call();
-        if (!result.ok) return refused(result.message, banner || result.code !== undefined);
+        if (!result.ok) {
+          const otherVault = result.code === "other-vault";
+          return refused(result.message, banner || otherVault, otherVault);
+        }
         if (here()) {
           generation.current += 1;
           setError(null);
@@ -401,6 +443,24 @@ export function useVault(): VaultState {
     [attempt, calls],
   );
 
+  const addScratchLines = useCallback<VaultState["addScratchLines"]>(
+    async (lines) => {
+      let saved = 0;
+      let note: ScratchNote | null = null;
+      for (const text of [...lines].reverse()) {
+        const done = await attempt(() => calls.addScratch(text), (value) => value.snapshot, {
+          inBanner: (message, otherVault) =>
+            splitStopped({ message, otherVault, saved, total: lines.length, root }),
+        });
+        if (!done.ok) return { saved, error: done.message, note };
+        note = done.value.note;
+        saved += 1;
+      }
+      return { saved, error: null, note };
+    },
+    [attempt, calls, root],
+  );
+
   const updateScratch = useCallback<VaultState["updateScratch"]>(
     async (id, text) => {
       const done = await attempt(() => calls.updateScratch(id, text), (value) => value.snapshot);
@@ -473,6 +533,7 @@ export function useVault(): VaultState {
       attachPaths,
       restore,
       addScratch,
+      addScratchLines,
       updateScratch,
       removeScratch,
       restoreScratch,
@@ -500,6 +561,7 @@ export function useVault(): VaultState {
       attachPaths,
       restore,
       addScratch,
+      addScratchLines,
       updateScratch,
       removeScratch,
       restoreScratch,

@@ -23,6 +23,46 @@ export function remainingAfter(lines: string[], saved: number): string[] {
   return lines.slice(0, Math.max(0, lines.length - saved));
 }
 
+/**
+ * The pasted text without the lines that were saved, for the box it sits in: the
+ * same lines `remainingAfter` leaves, as they were pasted.
+ */
+export function textRemainingAfter(text: string, saved: number): string {
+  const raw = text.split("\n");
+  for (let left = saved; left > 0 && raw.length > 0; ) {
+    if (raw.pop()!.trim() !== "") left -= 1;
+  }
+  return raw.join("\n");
+}
+
+/**
+ * What the banner says when a split stopped part-way. The refusal on its own is
+ * about one line, and says nothing was changed when some lines had been added.
+ */
+export function splitStopped({
+  message,
+  otherVault,
+  saved,
+  total,
+  root,
+}: {
+  message: string;
+  /** It stopped because another vault was opened, which `message` then says. */
+  otherVault: boolean;
+  saved: number;
+  total: number;
+  /** The vault the lines were for. */
+  root: string;
+}): string {
+  if (saved === 0) return message;
+  const name = root.split(/[\\/]/).filter(Boolean).pop() ?? root;
+  const left = total - saved;
+  const rest = `The other ${left === 1 ? "line is" : `${left} lines are`} still in the box there.`;
+  return otherVault
+    ? `${saved} of the ${total} pasted lines ${saved === 1 ? "was" : "were"} added to ${name} before another vault was opened. ${rest}`
+    : `${message} (${saved} of ${total} lines were added to ${name}.) ${rest}`;
+}
+
 /** Line breaks as a textarea holds them, whatever the clipboard used. */
 export function normalizePaste(text: string): string {
   return text.replace(/\r\n?/g, "\n");

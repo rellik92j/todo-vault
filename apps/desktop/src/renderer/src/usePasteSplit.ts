@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
-import { normalizePaste, remainingAfter, splitPaste } from "./paste";
+import { normalizePaste, remainingAfter, splitPaste, textRemainingAfter } from "./paste";
 
 /**
  * The paste prompt's state, shared by the two boxes that take a note.
@@ -17,7 +17,8 @@ export function usePasteSplit({
   addNotes,
 }: {
   draft: string;
-  setDraft: (next: string) => void;
+  /** Takes a function too: what is in the box when a split ends is not what was there when it began. */
+  setDraft: (next: string | ((current: string) => string)) => void;
   /**
    * Add one note per line, last line first. Resolves with how many were saved and
    * an error message, which is null once all are. A failure part-way has still
@@ -39,7 +40,8 @@ export function usePasteSplit({
       return;
     }
     if (draft.includes(pending.text)) inBox.current = true;
-    else if (inBox.current) setPending(null);
+    // Only this question: a split that stopped part-way has just asked a new one.
+    else if (inBox.current) setPending((current) => (current === pending ? null : current));
   }, [draft, pending]);
 
   return {
@@ -62,9 +64,14 @@ export function usePasteSplit({
       const { saved, error: message } = await addNotes(pending.lines);
       setBusy(false);
       if (message) {
-        // What was saved stays saved; the question now covers only the rest, so a
-        // retry cannot make the same note twice.
-        if (saved > 0) setPending({ text: pending.text, lines: remainingAfter(pending.lines, saved) });
+        // What was saved stays saved. The question and the box now hold only the
+        // rest, so neither a retry nor a split after coming back from another
+        // vault can make the same note twice.
+        if (saved > 0) {
+          const left = textRemainingAfter(pending.text, saved);
+          setPending({ text: left, lines: remainingAfter(pending.lines, saved) });
+          setDraft((current) => current.replace(pending.text, () => left));
+        }
         setError(
           saved > 0 ? `${message} (${saved} of ${pending.lines.length} were added.)` : message,
         );
@@ -73,8 +80,10 @@ export function usePasteSplit({
       setError(null);
       setPending(null);
       // Only what was pasted: anything typed around it stays for the next note.
-      const rest = draft.replace(pending.text, "");
-      setDraft(rest.trim() === "" ? "" : rest);
+      setDraft((current) => {
+        const rest = current.replace(pending.text, "");
+        return rest.trim() === "" ? "" : rest;
+      });
     },
     isAsking: pending !== null,
   };

@@ -97,19 +97,24 @@ describe("a vault switch", { concurrency: 1 }, () => {
 
   /**
    * Hold the next call to a channel until `release`: before it is handled, or
-   * after, with only its reply held. Electron has no public way to wrap a
-   * handler.
+   * after, with only its reply held. `skip` lets that many through first.
+   * Electron has no public way to wrap a handler.
    */
-  const hold = (channel: string, when: "before" | "after"): Promise<void> =>
+  const hold = (channel: string, when: "before" | "after", skip = 0): Promise<void> =>
     harness.app.evaluate(
-      ({ ipcMain }, { channel, when }) => {
+      ({ ipcMain }, { channel, when, skip }) => {
         type Handler = (...args: unknown[]) => unknown;
         const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })._invokeHandlers;
         const real = handlers.get(channel)!;
         const gate = new Promise<void>((resolve) => {
           (globalThis as MainSide).release = resolve;
         });
+        let passed = 0;
         handlers.set(channel, async (...args) => {
+          if (passed < skip) {
+            passed += 1;
+            return real(...args);
+          }
           handlers.set(channel, real);
           if (when === "before") await gate;
           const reply = await real(...args);
@@ -117,7 +122,7 @@ describe("a vault switch", { concurrency: 1 }, () => {
           return reply;
         });
       },
-      { channel, when },
+      { channel, when, skip },
     );
 
   const release = (): Promise<void> => harness.app.evaluate(() => (globalThis as MainSide).release!());
@@ -155,6 +160,18 @@ describe("a vault switch", { concurrency: 1 }, () => {
     );
     assert.equal((await readComments(other, "SW-1")).length, before, "nothing in the other vault");
   }
+
+  const commentsOn = async (root: string): Promise<string[]> =>
+    (await readComments(root, "SW-1")).map((c) => c.body.trim());
+
+  async function toScratch(): Promise<void> {
+    await harness.page.locator("section.sb-scratch .sb-more, section.sb-scratch .add-btn").first().waitFor();
+    await harness.page.keyboard.press("6");
+    await harness.page.locator(".scratch-page").waitFor();
+  }
+
+  const notesIn = async (root: string): Promise<string[]> =>
+    (await (await Vault.open(root)).listScratch()).notes.map((n) => n.text);
 
   before(async () => {
     harness = await launchHarness();
@@ -402,5 +419,196 @@ describe("a vault switch", { concurrency: 1 }, () => {
     await kept.getByRole("button", { name: "Save it now" }).click();
     await eventually("the save", () => descriptionOf(a, "SW-1"), (text) => text === "Written at home");
     await kept.waitFor({ state: "detached" });
+  });
+
+  test("a kept description says so before it replaces a newer one", async () => {
+    const { page } = harness;
+    await hold("vault:update-item", "before");
+    await typeDescription("SW-1", "Written at home");
+    await switchTo(b);
+    await release();
+    await toast(page).getByText("Your unsaved description of SW-1 is kept with").waitFor();
+    await (await Vault.open(a, { git: true })).updateItem("SW-1", { description: "Newer, by an agent" });
+
+    await switchTo(a);
+    await openItem(page, "SW-1");
+    const kept = panel(page).locator(".description-refused");
+    await kept.getByText("the description above has changed since").waitFor();
+    assert.equal(await kept.getByRole("button", { name: "Save it now" }).count(), 0);
+    assert.equal(await descriptionOf(a, "SW-1"), "Newer, by an agent");
+    await kept.getByRole("button", { name: "Replace the description with this" }).click();
+    await eventually("the save", () => descriptionOf(a, "SW-1"), (text) => text === "Written at home");
+    await kept.waitFor({ state: "detached" });
+  });
+
+  test("a kept edit of a note does not replace a newer one until told to", async () => {
+    const { page } = harness;
+    const note = await (await Vault.open(a, { git: true })).addScratch("As it was");
+    const card = page.locator(`.scratch-card[data-note-id="${note.id}"]`);
+    const editor = page.getByRole("textbox", { name: "Edit scratch note" });
+    await toScratch();
+    await hold("scratch:update", "before");
+    await card.dblclick();
+    await editor.fill("Typed at home");
+    await switchTo(b);
+    await release();
+    await toast(page).getByText("Your change to a scratch note is kept with").waitFor();
+    await (await Vault.open(a, { git: true })).updateScratch(note.id, "Newer, by an agent");
+    await (await Vault.open(a, { git: true })).addScratch("Another note");
+
+    await switchTo(a);
+    await editor.waitFor();
+    await page.locator(".scratch-gone pre", { hasText: "Newer, by an agent" }).waitFor();
+    // Leaves the box, which is what saved it over the newer text.
+    await page.locator(".capture textarea").click();
+    // And a second edit does not push the first one out.
+    await page.locator(".scratch-card", { hasText: "Another note" }).dblclick();
+    assert.equal(await editor.count(), 1);
+    assert.equal(await editor.inputValue(), "Typed at home");
+    assert.deepEqual((await notesIn(a)).sort(), ["Another note", "Newer, by an agent"]);
+
+    await page.getByRole("button", { name: "Replace it with your text" }).click();
+    await editor.waitFor({ state: "detached" });
+    assert.deepEqual((await notesIn(a)).sort(), ["Another note", "Typed at home"]);
+  });
+
+  test("a pasted list split during a switch leaves only the lines not added yet", async () => {
+    const { page } = harness;
+    const box = page.locator(".capture textarea");
+    const lines = ["one", "two", "three", "four", "five", "six"];
+    await toScratch();
+    // Not the clipboard, which is the machine's. The event raises the question
+    // and the text follows it into the box, as in a real paste.
+    await box.evaluate((el, text) => {
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true }));
+    }, lines.join("\n"));
+    await box.fill(lines.join("\n"));
+    await hold("scratch:add", "before", 2);
+    await page.getByRole("button", { name: "Add as 6 notes" }).click();
+    await eventually("the first two", () => notesIn(a), (notes) => notes.length === 2);
+    await switchTo(b);
+    await release();
+
+    await banner(page)
+      .getByText(`2 of the 6 pasted lines were added to ${path.basename(a)} before another vault was opened.`)
+      .waitFor();
+    assert.doesNotMatch(await banner(page).innerText(), /Nothing was changed/);
+    assert.deepEqual(await notesIn(b), []);
+    await switchTo(a);
+    assert.equal(await box.inputValue(), lines.slice(0, 4).join("\n"));
+    assert.deepEqual(await notesIn(a), ["five", "six"]);
+  });
+
+  test("when the old vault can be read again, the error no longer says it cannot", async () => {
+    const { page } = harness;
+    const breakScratch = async (root: string): Promise<void> => {
+      await fs.rm(path.join(root, "scratch"), { recursive: true, force: true });
+      await fs.writeFile(path.join(root, "scratch"), "not a folder");
+    };
+    await breakScratch(b);
+    await pressSwitch();
+    await breakScratch(a);
+    await answer(b);
+    await page.locator(".welcome").getByText("could not be opened again either").waitFor();
+
+    await fs.rm(path.join(a, "scratch"));
+    await (await Vault.open(a, { git: true })).createItem({ project: "SW", summary: "From elsewhere" });
+    await untilShown(page, a);
+    await itemRow(page, "SW-4").waitFor();
+    const said = await banner(page).innerText();
+    assert.match(said, new RegExp(`${path.basename(b)} could not be opened: .*${path.basename(a)} is still open\\.`));
+    assert.doesNotMatch(said, /either|Choose a folder/);
+  });
+
+  test("what is typed while a comment is being posted is the next comment", async () => {
+    const { page } = harness;
+    await openItem(page, "SW-1");
+    await typeComment("The first");
+    await hold("vault:add-comment", "after");
+    await sendComment();
+    await eventually("the comment on disk", () => commentsOn(a), (bodies) => bodies.length === 1);
+    await eventually("the box to empty", commentText, (text) => text === "");
+    await typeComment("The second");
+    await release();
+
+    await panel(page).locator(".comment-body", { hasText: "The first" }).waitFor();
+    // The reply is in once a later call has been answered.
+    await panel(page).locator(".detail-head select").first().selectOption("bug");
+    await eventually(
+      "the later write",
+      async () => (await Vault.open(a)).getItem("SW-1").type,
+      (type) => type === "bug",
+    );
+    assert.equal(await commentText(), "The second");
+    await sendComment();
+    await eventually("both", () => commentsOn(a), (bodies) => bodies.join() === "The first,The second");
+  });
+
+  test("a posted comment is not offered again to someone who comes back before the reply", async () => {
+    const { page } = harness;
+    await openItem(page, "SW-1");
+    await typeComment("Only once");
+    await hold("vault:add-comment", "after");
+    await sendComment();
+    await eventually("the comment on disk", () => commentsOn(a), (bodies) => bodies.length === 1);
+    await switchTo(b);
+    await switchTo(a);
+    await openItem(page, "SW-1");
+    assert.equal(await commentText(), "");
+    await typeComment("Something else");
+    await release();
+    await switchTo(b);
+    await switchTo(a);
+    await openItem(page, "SW-1");
+    assert.equal(await commentText(), "Something else");
+    assert.deepEqual(await commentsOn(a), ["Only once"]);
+  });
+
+  test("a comment that is refused goes back in its box, before what was typed since", async () => {
+    const { page } = harness;
+    await openItem(page, "SW-1");
+    await typeComment("The first");
+    await hold("vault:add-comment", "before");
+    await sendComment();
+    await eventually("the box to empty", commentText, (text) => text === "");
+    await typeComment("The second");
+    await switchTo(b);
+    await release();
+    await banner(page).filter({ hasText: "Nothing was changed." }).waitFor();
+
+    await switchTo(a);
+    await openItem(page, "SW-1");
+    assert.match(await commentText(), /^The first\s+The second$/);
+    assert.deepEqual([...(await commentsOn(a)), ...(await commentsOn(b))], []);
+  });
+
+  test("the window can be used once the other vault shows, even if the reply never comes", async () => {
+    const { page } = harness;
+    await hold("vault:choose", "after");
+    await pressSwitch();
+    await answer(b);
+    const inert = () => page.locator(".app").evaluate((el) => (el as HTMLElement).inert);
+    // Nothing has said that the other vault is open yet.
+    assert.equal(await inert(), true);
+    // Edited until the watcher of the new vault is up to report it.
+    let n = 0;
+    await eventually(
+      "the vault on screen",
+      async () => {
+        n += 1;
+        await (await Vault.open(b, { git: true })).updateItem("SW-3", { summary: `Seen ${n}` });
+        return shownRoot(page);
+      },
+      (seen) => seen === b,
+      { interval: 500 },
+    );
+    await eventually("the window to be handed back", inert, (is) => !is);
+    await commentLandsIn(b, a);
+    await switchTo(a);
+    await release();
+    await commentLandsIn(a, b);
+    assert.equal(await shownRoot(page), a);
   });
 });

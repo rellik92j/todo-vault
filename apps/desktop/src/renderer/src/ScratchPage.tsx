@@ -3,7 +3,7 @@ import type { ScratchNote } from "todo-vault";
 
 import { Markdown } from "./Markdown";
 import { PastePrompt } from "./PastePrompt";
-import { useDraft, type NoteEdit } from "./drafts";
+import { noteChangedSince, useDraft, type NoteEdit } from "./drafts";
 import { shortAge } from "./scratch";
 import { usePasteSplit } from "./usePasteSplit";
 
@@ -53,6 +53,7 @@ export function ScratchPage({
   const [draft, setDraft] = useDraft("pageNote");
   const [error, setError] = useState<string | null>(null);
   const boxRef = useRef<HTMLTextAreaElement | null>(null);
+  const pageRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -72,8 +73,21 @@ export function ScratchPage({
 
   const startEdit = (note: ScratchNote): void => {
     onSelect(note.id);
-    setEditing({ id: note.id, draft: note.text, error: null, missing: false });
+    // Leaving the box did not save this one, so opening another would lose it.
+    if (editing && editing.id !== note.id && (gone || (changed && typed))) {
+      const box = pageRef.current?.querySelector<HTMLTextAreaElement>(".scratch-edit textarea");
+      box?.focus();
+      return;
+    }
+    setEditing({ id: note.id, draft: note.text, base: note.text, error: null, missing: false });
   };
+
+  const editedNote = editing ? notes.find((n) => n.id === editing.id) : undefined;
+  // Promoted or removed while it was open: by Claude, say, or from the sidebar.
+  const gone = editing !== null && (editing.missing || editedNote === undefined);
+  // Edited elsewhere while it was open, or kept here over a switch of vault.
+  const changed = editing !== null && editedNote !== undefined && noteChangedSince(editing, editedNote.text);
+  const typed = editing !== null && editing.draft !== editing.base;
 
   useEffect(() => {
     if (editToken === null || selectedId === null) return;
@@ -83,19 +97,20 @@ export function ScratchPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editToken]);
 
-  const editedNote = editing ? notes.find((n) => n.id === editing.id) : undefined;
-  // Promoted or removed while it was open: by Claude, say, or from the sidebar.
-  const gone = editing !== null && (editing.missing || editedNote === undefined);
-
-  /** Ctrl+Enter or leaving the box. One commit per save; unchanged text is none. */
-  const saveEdit = async (): Promise<void> => {
+  /**
+   * Ctrl+Enter or leaving the box. One commit per save; unchanged text is none.
+   * A note that says something else by now is only replaced when asked to be.
+   */
+  const saveEdit = async ({ replace = false } = {}): Promise<void> => {
     if (!editing || gone || saving.current) return;
     const { id, draft: text } = editing;
-    if (editedNote && text === editedNote.text) {
+    if (!typed || text === editedNote?.text) {
       setEditing(null);
       return;
     }
+    if (changed && !replace) return;
     saving.current = true;
+    setEditing((current) => (current?.id === id ? { ...current, sent: text } : current));
     const message = await onUpdate(id, text);
     saving.current = false;
     setEditing((current) => {
@@ -103,7 +118,7 @@ export function ScratchPage({
       if (message?.startsWith("No scratch note")) return { ...current, error: null, missing: true };
       if (message) return { ...current, error: message };
       // Typing that went on during the save stays open, for the next save.
-      return current.draft === text ? null : current;
+      return current.draft === text ? null : { ...current, base: text, error: null };
     });
   };
 
@@ -122,8 +137,10 @@ export function ScratchPage({
       <NoteEditor
         edit={editing}
         gone={gone}
+        newer={changed && typed && editedNote ? editedNote.text : null}
         onChange={(next) => setEditing((current) => current && { ...current, draft: next })}
         onSave={() => void saveEdit()}
+        onReplace={() => void saveEdit({ replace: true })}
         onSaveAsNew={() => void saveAsNew()}
         onCancel={() => setEditing(null)}
       />
@@ -148,7 +165,7 @@ export function ScratchPage({
   const now = new Date();
 
   return (
-    <div className="scratch-page">
+    <div className="scratch-page" ref={pageRef}>
       <div className="capture">
         <textarea
           ref={boxRef}
@@ -257,20 +274,26 @@ export function ScratchPage({
  * A note's text in a box, in place of its Markdown. Ctrl+Enter or leaving the box
  * saves, Escape puts the note back as it was. Once the note has gone, neither
  * saves: the text stays, with Save as a new note and Discard beside it, and
- * Escape only leaves the box, since a slip of the key must not lose it.
+ * Escape only leaves the box, since a slip of the key must not lose it. The same
+ * goes for a note that was changed elsewhere, with its new text and Replace.
  */
 function NoteEditor({
   edit,
   gone,
+  newer,
   onChange,
   onSave,
+  onReplace,
   onSaveAsNew,
   onCancel,
 }: {
   edit: NoteEdit;
   gone: boolean;
+  /** What the note says now, when that is neither what was opened nor what was typed. */
+  newer: string | null;
   onChange: (next: string) => void;
   onSave: () => void;
+  onReplace: () => void;
   onSaveAsNew: () => void;
   onCancel: () => void;
 }): React.JSX.Element {
@@ -316,7 +339,7 @@ function NoteEditor({
             // Handled here, or App's Escape would blur the box, and a blur saves.
             e.preventDefault();
             e.stopPropagation();
-            if (gone) {
+            if (gone || newer !== null) {
               e.currentTarget.blur();
               return;
             }
@@ -333,6 +356,20 @@ function NoteEditor({
           </button>
           <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={onCancel}>
             Discard
+          </button>
+        </div>
+      ) : newer !== null ? (
+        <div className="scratch-gone">
+          <span>This note was changed while you were editing it. It now says:</span>
+          <pre>{newer}</pre>
+          <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={onReplace}>
+            Replace it with your text
+          </button>
+          <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={onSaveAsNew}>
+            Save yours as a new note
+          </button>
+          <button className="btn" onMouseDown={(e) => e.preventDefault()} onClick={onCancel}>
+            Discard yours
           </button>
         </div>
       ) : (
