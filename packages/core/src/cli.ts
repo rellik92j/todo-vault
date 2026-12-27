@@ -250,12 +250,17 @@ function columnIndex(headers: string[], candidates: string[]): number {
  * Columns are found by name rather than position, because the file is whatever
  * the person exported back out of Jira and its column order is not ours to
  * assume.
+ *
+ * A row that cannot be recorded does not stop the rest, and its line says why.
+ * Without the report nobody could tell which rows were done (TV-131). `failed`
+ * counts them, but not the rows that name no item. A dry run reads the same
+ * files a write would, so it fails the same rows.
  */
 async function recordImport(
   vault: Vault,
   from: string,
   dryRun: boolean,
-): Promise<{ lines: string[] }> {
+): Promise<{ lines: string[]; failed: number }> {
   const rows = parseCsv(await fs.readFile(from, "utf8"));
   if (rows.length < 2) {
     throw new VaultError(`${from} has no data rows. Expected a header row and at least one issue.`);
@@ -272,16 +277,27 @@ async function recordImport(
 
   const lines: string[] = [];
   let stamped = 0;
+  let failed = 0;
   for (const row of rows.slice(1)) {
     const localKey = (row[localAt] ?? "").trim();
     const jiraKey = (row[jiraAt] ?? "").trim();
     if (!localKey || !jiraKey) continue;
+    const notRecorded = (err: unknown) => {
+      failed += 1;
+      lines.push(`  not recorded: ${localKey} -> ${jiraKey}: ${err instanceof Error ? err.message : String(err)}`);
+    };
 
-    let item: Item;
+    let item: Item | undefined;
     try {
-      item = vault.getItem(localKey);
-    } catch {
-      lines.push(`  skip ${localKey}: no such item in this vault`);
+      item = await vault.readItemNow(localKey);
+    } catch (err) {
+      notRecorded(err);
+      continue;
+    }
+    if (!item) {
+      // Loaded, but from a file with another name, which no write goes to.
+      if (vault.hasItem(localKey)) notRecorded(`there is no items/${localKey}.md`);
+      else lines.push(`  skip ${localKey}: no such item in this vault`);
       continue;
     }
     // A different key already recorded is either a double import or the wrong
@@ -292,17 +308,23 @@ async function recordImport(
       );
       continue;
     }
-    if (!dryRun) await vault.markPushed(localKey, jiraKey);
+    try {
+      if (!dryRun) await vault.markPushed(localKey, jiraKey);
+    } catch (err) {
+      notRecorded(err);
+      continue;
+    }
     stamped += 1;
     lines.push(`  ${localKey} -> ${jiraKey}`);
   }
 
+  const rest = failed ? ` ${failed} could not be recorded.` : "";
   lines.push(
     dryRun
-      ? `\nWould record ${stamped} item(s). Re-run without --dry to write.`
-      : `\nRecorded ${stamped} item(s) as pushed.`,
+      ? `\nWould record ${stamped} item(s).${rest} Re-run without --dry to write.`
+      : `\nRecorded ${stamped} item(s) as pushed.${rest}`,
   );
-  return { lines };
+  return { lines, failed };
 }
 
 /** After a re-key, a delete or a hide: the files it could not read, and why they matter. */
@@ -1126,6 +1148,7 @@ async function main(): Promise<void> {
         }
         const recorded = await recordImport(vault, from, flags.dry === true);
         for (const line of recorded.lines) process.stdout.write(`${line}\n`);
+        if (recorded.failed) process.exitCode = 1;
         return;
       }
 

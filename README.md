@@ -418,7 +418,9 @@ It exports open items by default. Add `--all` to include closed ones, or
 
 Afterwards, run **`jira record`** on a CSV exported back out of Jira, with the
 local keys and the new issue keys. That stops the next export creating
-everything again. `--dry` reports without writing.
+everything again. `--dry` reports without writing. A row for an item that
+cannot be written is named with the reason, the other rows are still recorded, and
+the command exits with 1. So does `--dry`, for the same rows.
 
 ### Planning from the CLI or Claude
 

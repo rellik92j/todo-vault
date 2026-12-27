@@ -179,7 +179,7 @@ test("a new item file that cannot be removed again is named, and keeps its proje
     assert.match(err.message, /attachments.NEW-2/, "the first failure is still there");
     assert.match(
       err.message,
-      /check these by hand: items\/NEW-1\.md could not be removed \(EPERM\), so it is a second copy of ACME-1, to be deleted; projects\/NEW\.md was kept, as the project of what is still in it\.$/,
+      /check these by hand: items\/NEW-1\.md could not be removed \(EPERM\), so it is a second copy of ACME-1 that may name keys that do not exist: delete this copy; projects\/NEW\.md was kept, as the project of what is still in it\. Renaming to NEW is refused until it is deleted, so once it is empty, delete it\.$/,
     );
     return true;
   });
@@ -197,7 +197,7 @@ test("an old item file that cannot be put back leaves the new one, with its atta
 
   await assert.rejects(
     vault.renameProject("ACME", "NEW"),
-    /by hand: items\/ACME-1\.md could not be put back \(EPERM\); attachments\/NEW-1 was kept, with the attachments of NEW-1; items\/NEW-1\.md was kept, as the only copy of ACME-1: references between it and other items may name keys that no longer exist; projects\/NEW\.md was kept, as the project of what is still in it\.$/,
+    /by hand: items\/ACME-1\.md could not be put back \(EPERM\); attachments\/NEW-1 was kept, with the attachments of NEW-1; items\/NEW-1\.md was kept, as the only copy of ACME-1: references between it and other items may name keys that no longer exist; projects\/NEW\.md was kept, as the project of what is still in it\. Renaming to NEW is refused until it is deleted, so once it is empty, delete it\.$/,
   );
   const fresh = await Vault.open(vault.root);
   assert.deepEqual(indexed(fresh).items.map((i) => i[0]), ["ACME-2", "ACME-3", "NEW-1", "OPS-1"]);
@@ -255,9 +255,8 @@ test("a second copy is not to be deleted while its attachment folder is the only
   await assert.rejects(vault.renameProject("ACME", "NEW"), (err: Error) => {
     assert.match(
       err.message,
-      /items\/NEW-1\.md could not be removed \(EPERM\), so it is a second copy of ACME-1, but do not delete it before moving attachments\/NEW-1 back to attachments\/ACME-1: that folder is the only one, and would be deleted with it;/,
+      /items\/NEW-1\.md could not be removed \(EPERM\), so it is a second copy of ACME-1 that may name keys that do not exist: move attachments\/NEW-1 back to attachments\/ACME-1, since it is the only one and is deleted with this copy, then delete this copy;/,
     );
-    assert.doesNotMatch(err.message, /to be deleted/);
     return true;
   });
   await fs.access(path.join(vault.root, "attachments", "NEW-1", "note.txt"));
@@ -555,6 +554,52 @@ test("an old file saved again with any other text does not cost the item its new
       assert.equal(op === "rename", "projects/NEW.md" in after);
     }
   }
+});
+
+test("following the advice after an undone re-key leaves one whole item, and the re-key works (TV-131)", async (t) => {
+  for (const op of ["move", "rename"] as const) {
+    const vault = await vaultToRekey();
+    const file = path.join(vault.root, "items/ACME-1.md");
+    const saved = (await fs.readFile(file, "utf8")).replace("summary: Story", "summary: Draft");
+    const message = await savedAgainDuring(t, vault, op, saved);
+    const created = op === "move" ? "OPS-2" : "NEW-1";
+    assert.ok(
+      message.includes(
+        `It may name keys that do not exist, and the other items call it ACME-1, so the easier way is to copy what you want to keep ` +
+          `from it into items/ACME-1.md, then move attachments/${created} back to attachments/ACME-1, since it is the only one ` +
+          "and is deleted with this copy, then delete this copy.",
+      ),
+      message,
+    );
+
+    await fs.writeFile(file, saved.replace("summary: Draft", "summary: Story"));
+    await fs.rename(path.join(vault.root, "attachments", created), path.join(vault.root, "attachments/ACME-1"));
+    await vault.deleteItem(created);
+    if (op === "rename") {
+      await assert.rejects(vault.renameProject("ACME", "NEW"), /Project NEW already exists/);
+      assert.match(message, /Renaming to NEW is refused until it is deleted, so once it is empty, delete it\.$/);
+      await vault.deleteProject("NEW");
+      await vault.renameProject("ACME", "NEW");
+    } else {
+      await vault.moveItemsToProject("ACME-1", "OPS");
+    }
+    await assertAttachmentsExist(vault);
+    assert.equal(vault.listItems({ limit: 500 }).items.filter((i) => i.summary === "Story").length, 1);
+  }
+});
+
+test("a new project file that cannot be removed again is to be deleted before the next rename (TV-131)", async (t) => {
+  const vault = await vaultToRekey();
+  const { stop } = failOn(t, vault.root, "rename", "attachments/NEW-2");
+  const { stop: stopRm } = failOn(t, vault.root, "rm", "projects/NEW.md");
+  await assert.rejects(
+    vault.renameProject("ACME", "NEW"),
+    /by hand: projects\/NEW\.md could not be removed \(EPERM\), so delete project NEW before renaming to it again\.$/,
+  );
+  stopRm();
+  stop();
+  await vault.deleteProject("NEW");
+  await vault.renameProject("ACME", "NEW");
 });
 
 test("the undo waits for a new file that is busy for a moment, and removes it (TV-125)", async (t) => {

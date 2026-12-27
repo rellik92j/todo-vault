@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
 
@@ -390,4 +390,96 @@ test("vault history reports a failed read on stderr and exits 1", async () => {
       return true;
     });
   }
+});
+
+// --- jira record ---------------------------------------------------------------
+
+/** ACME-1 to ACME-3, and a CSV that gives each of them, and ACME-7, a Jira key. */
+async function vaultToRecord(): Promise<{ dir: string; csv: string }> {
+  const dir = await gitVault();
+  const v = await Vault.open(dir);
+  await v.createItem({ project: "ACME", summary: "Second" });
+  await v.createItem({ project: "ACME", summary: "Third" });
+  const csv = path.join(dir, "export.csv");
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-1,ENG-1\nACME-2,ENG-2\nACME-3,ENG-3\nACME-7,ENG-7\n");
+  return { dir, csv };
+}
+
+test("vault jira record names an unreadable file as unreadable, and records the rest (TV-131)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  await fs.writeFile(path.join(dir, "items", "ACME-2.md"), "---\nkey: ACME-2\nsummary: [half\n---\n");
+  for (const [args, summary] of [
+    [["--dry"], /Would record 2 item\(s\)\. 1 could not be recorded\. Re-run without --dry to write\.\n$/],
+    [[], /Recorded 2 item\(s\) as pushed\. 1 could not be recorded\.\n$/],
+  ] as const) {
+    await assert.rejects(
+      vault(["jira", "record", "--from", csv, "--vault", dir, ...args]),
+      (err: Error & { code: number; stdout: string }) => {
+        assert.equal(err.code, 1);
+        assert.match(
+          err.stdout,
+          /^  ACME-1 -> ENG-1\n  not recorded: ACME-2 -> ENG-2: ACME-2 was not changed, because its file cannot be read\. .*: items\/ACME-2\.md: Front.*\n  ACME-3 -> ENG-3\n  skip ACME-7: no such item in this vault\n/,
+        );
+        assert.match(err.stdout, summary);
+        return true;
+      },
+    );
+  }
+});
+
+test("vault jira record prints its report when a file breaks after the load (TV-131)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  // Broken while the CLI holds no lock: once it has read the vault, before it reads the CSV.
+  const preload = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "vault-cli-preload-")), "break.mjs");
+  await fs.writeFile(
+    preload,
+    `import fs from "node:fs";
+const real = fs.promises.readFile;
+fs.promises.readFile = async (file, ...rest) => {
+  if (String(file) === ${JSON.stringify(csv)}) {
+    fs.writeFileSync(${JSON.stringify(path.join(dir, "items", "ACME-2.md"))}, "---\\nkey: ACME-2\\nsummary: [half\\n---\\n");
+  }
+  return real(file, ...rest);
+};
+`,
+  );
+  await assert.rejects(
+    execFileAsync(process.execPath, [tsx, cli, "jira", "record", "--from", csv, "--vault", dir], {
+      env: { ...process.env, VAULT_GIT: "0", NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` },
+    }),
+    (err: Error & { code: number; stdout: string }) => {
+      assert.equal(err.code, 1);
+      assert.match(err.stdout, /^  ACME-1 -> ENG-1\n  not recorded: ACME-2 -> ENG-2: ACME-2 was not changed, .*items\/ACME-2\.md: Front.*\n  ACME-3 -> ENG-3\n/);
+      assert.match(err.stdout, /Recorded 2 item\(s\) as pushed\. 1 could not be recorded\.\n$/);
+      return true;
+    },
+  );
+  const v = await Vault.open(dir);
+  assert.equal(v.getItem("ACME-3").sync.jiraKey, "ENG-3");
+});
+
+test("vault jira record --dry fails the rows the real run would, and skips a key in the wrong case (TV-131)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  const item = (name: string) => path.join(dir, "items", name);
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-1,ENG-1\nACME-2,ENG-2\nACME-3,ENG-3\nacme-3,ENG-4\n");
+  // ACME-1 is loaded from a copy, while its own file is broken. ACME-2.md is another item's.
+  await fs.copyFile(item("ACME-1.md"), item("Copy of ACME-1.md"));
+  await fs.writeFile(item("ACME-1.md"), "---\nkey: ACME-1\nsummary: [half\n---\n");
+  await fs.writeFile(item("ACME-2.md"), (await fs.readFile(item("ACME-2.md"), "utf8")).replace("key: ACME-2", "key: ACME-9"));
+  for (const args of [["--dry"], []]) {
+    await assert.rejects(
+      vault(["jira", "record", "--from", csv, "--vault", dir, ...args]),
+      (err: Error & { code: number; stdout: string }) => {
+        assert.equal(err.code, 1);
+        assert.match(
+          err.stdout,
+          /^  not recorded: ACME-1 -> ENG-1: .*cannot be read.*\n  not recorded: ACME-2 -> ENG-2: .*its file declares another key\. Fix that first: items\/ACME-2\.md: it declares key: ACME-9\n  ACME-3 -> ENG-3\n  skip acme-3: no such item in this vault\n/,
+        );
+        return true;
+      },
+    );
+  }
+
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-3,ENG-3\nacme-3,ENG-4\n");
+  assert.match(await vault(["jira", "record", "--from", csv, "--vault", dir]), /Recorded 1 item\(s\) as pushed\.\n$/, "exit 0");
 });
