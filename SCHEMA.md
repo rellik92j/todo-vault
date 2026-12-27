@@ -873,8 +873,13 @@ extension, and the CLI. The defences:
 - **A write never replaces a file it could not read (TV-127).** If an item's
   own file is there but cannot be opened, will not parse, or declares another
   key, a write to that item is refused. The file stays as it is, and the error
-  names it and the reason. A file another program holds open is tried again for
-  under a second first. A bulk update skips such an item with that reason and
+  names it and the reason. That includes trashing an item that was loaded from
+  another file, since its own file would go instead (TV-131). A write that
+  re-reads only the items it names tries a file that another program holds open
+  again for under a second first, and so does a restore for the file in the
+  item's place. The writes that read the whole folder do not, and refuse at once:
+  trashing an item, hiding, renaming or deleting a project, and moving an item to
+  another project. A bulk update skips such an item with that reason and
   writes the rest. A comment on several items adds none. Restoring an item from
   the trash is refused when a file that cannot be read has its place.
   A file the write only reads does not stop it: a link's target, a neighbour in

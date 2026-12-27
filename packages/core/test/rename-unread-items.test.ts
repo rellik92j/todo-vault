@@ -115,7 +115,7 @@ test("renameProject refuses while a file named for the project declares another 
 
   await assert.rejects(
     vault.renameProject("ACME", "NEW"),
-    /items\/ACME-2 \(conflicted copy\)\.md: it declares key: ACME-2$/m,
+    /items\/ACME-2 \(conflicted copy\)\.md: it declares key: ACME-2, as items\/ACME-2\.md does, so keep only one$/m,
   );
   assert.deepEqual(await filesOf(vault), before);
 });
@@ -159,7 +159,7 @@ test("renameProject refuses when a copy supplied the key of a file that only fai
 
   await assert.rejects(
     vault.renameProject("ACME", "NEW"),
-    /^items\/ACME-2\.md: .*so try again\nitems\/Copy of ACME-2\.md: it declares key: ACME-2$/m,
+    /^items\/ACME-2\.md: .*so try again\nitems\/Copy of ACME-2\.md: it declares key: ACME-2, and items\/ACME-2\.md is named for it, so keep only one$/m,
   );
   assert.deepEqual(await filesOf(vault), before);
 });

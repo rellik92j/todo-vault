@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { promises as fs } from "node:fs";
+import { lstatSync, promises as fs } from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
@@ -217,8 +217,25 @@ interface UnreadItem {
 
 /** Why an item's own file, which is there, gave no item with its key (TV-127). */
 class UnreadFile {
-  /** `line` is `items/<key>.md: <reason>`. */
-  constructor(readonly line: string) {}
+  /** `declares` is the key it has instead, when it can be read but is another item's (TV-131). */
+  constructor(
+    readonly name: string,
+    readonly reason: string,
+    readonly declares?: string,
+  ) {}
+
+  static ofOtherKey(name: string, declares: string): UnreadFile {
+    return new UnreadFile(name, `it declares key: ${declares}`, declares);
+  }
+
+  get line(): string {
+    return `items/${this.name}: ${this.reason}`;
+  }
+
+  /** What is wrong, after "its file". */
+  get problem(): string {
+    return this.declares ? "declares another key" : "cannot be read";
+  }
 }
 
 /** What a write knows about the files it re-read under the lock. */
@@ -1022,7 +1039,15 @@ export class Vault {
             const own = fileKey(name);
             // On a case-sensitive file system `acme-2.md` can sit beside ACME-2.md, and is not its file.
             if (read.itemFiles.declaring.get(own)?.includes(`${own}.md`)) continue;
-            scope.unread.set(own, new UnreadFile(`items/${name}: ${readFailure(error)}`));
+            scope.unread.set(own, new UnreadFile(name, readFailure(error)));
+          }
+          for (const [key, names] of read.itemFiles.declaring) {
+            for (const name of names) {
+              const own = fileKey(name);
+              if (own === key || !ITEM_KEY_RE.test(own) || scope.unread.has(own)) continue;
+              if (read.itemFiles.declaring.get(own)?.includes(`${own}.md`)) continue;
+              scope.unread.set(own, UnreadFile.ofOtherKey(name, key));
+            }
           }
           // Swapped and then fn started with no await between, as below.
           if (keys === "all") {
@@ -1173,10 +1198,10 @@ export class Vault {
           const { value } = parseItemFile(await retryTransient(() => fs.readFile(this.itemPath(key), "utf8")));
           fresh.set(
             key,
-            value.key === key ? value : new UnreadFile(`items/${key}.md: it declares key: ${value.key}`),
+            value.key === key ? value : UnreadFile.ofOtherKey(`${key}.md`, value.key),
           );
         } catch (err) {
-          fresh.set(key, hasErrorCode(err, "ENOENT") ? null : new UnreadFile(`items/${key}.md: ${readFailure(err)}`));
+          fresh.set(key, hasErrorCode(err, "ENOENT") ? null : new UnreadFile(`${key}.md`, readFailure(err)));
         }
       }),
     );
@@ -1194,18 +1219,41 @@ export class Vault {
     return this.getItem(key);
   }
 
-  /** The lines of the files, of those `keys` name, that this write could not read. */
-  private unreadAmong(keys: readonly string[]): string[] {
-    const unread = this.writing.getStore()?.unread;
-    return keys.flatMap((key) => unread?.get(key)?.line ?? []);
+  /**
+   * The same for an item about to be trashed. One loaded from another file,
+   * while the file with its name is some other item's, would take that file with
+   * it (TV-131).
+   */
+  private itemToTrash(key: string, asked: string): Item {
+    const own = this.writing.getStore()?.unread.get(key);
+    const source = this.itemFiles.declaring.get(key)?.at(-1);
+    if (own?.declares && source) {
+      throw new VaultError(
+        `${asked} was not trashed, and nothing was changed. items/${own.name} declares key: ${own.declares}, and ${key} ` +
+          `was read from items/${source}. First rename items/${own.name} to ${own.declares}.md, or move it out of items/, ` +
+          `and then rename items/${source} to ${key}.md.`,
+      );
+    }
+    return this.itemToWrite(key);
   }
 
-  /** Why `key` is missing from the index although it has a file, if that is so. */
-  private unreadLine(key: string): string | undefined {
+  /** The files, of those `keys` name, that this write could not read as their items. */
+  private unreadAmong(keys: readonly string[]): UnreadFile[] {
+    const unread = this.writing.getStore()?.unread;
+    return keys.flatMap((key) => unread?.get(key) ?? []);
+  }
+
+  /**
+   * The file `key` has although the index has no such item, if that is so. One
+   * deleted since the last load is no such file. That is only looked up here,
+   * when there is a refusal to word.
+   */
+  private unreadFile(key: string): UnreadFile | undefined {
     const now = this.writing.getStore()?.unread.get(key);
-    if (now) return now.line;
+    if (now) return now;
     const then = this.itemFiles.unread.find(({ name }) => fileKey(name) === key);
-    return then && `items/${then.name}: ${readFailure(then.error)}`;
+    if (!then || isGone(path.join(this.itemsDir, then.name))) return undefined;
+    return new UnreadFile(then.name, readFailure(then.error));
   }
 
   private assertLoaded(): void {
@@ -1220,9 +1268,10 @@ export class Vault {
     this.assertLoaded();
     const item = this.items.get(key);
     if (!item) {
-      const unread = this.unreadLine(key);
+      const unread = this.unreadFile(key);
       if (unread) {
-        throw new VaultError(`No item with key ${key} is loaded, because its file could not be read: ${unread}`);
+        const why = unread.declares ? "the file with that name declares another key" : "its file could not be read";
+        throw new VaultError(`No item with key ${key} is loaded, because ${why}: ${unread.line}`);
       }
       const suggestion = this.nearestKey(key);
       throw new VaultError(
@@ -2200,8 +2249,8 @@ export class Vault {
       if (unread.length) {
         throw new VaultError(
           [
-            `No comment was added, and nothing was changed. ${unread.length} item file(s) cannot be read. ${FIX_FIRST}:`,
-            ...nameFiles(unread),
+            `No comment was added, and nothing was changed. The file of ${unread.length} item(s) ${problemOf(unread)}. ${fixFirst(...unread)}:`,
+            ...nameFiles(unread.map((u) => u.line)),
           ].join("\n"),
         );
       }
@@ -2293,10 +2342,11 @@ export class Vault {
       ];
       // A target already loaded is linked to even if its file cannot be read
       // now: only its key is needed. One that never loaded is not vouched for.
-      if (missing.some((target) => this.unreadLine(target))) {
+      if (missing.some((target) => this.unreadFile(target))) {
         const named = missing.map((target) => {
-          const line = this.unreadLine(target);
-          return line ? `${target}, whose file could not be read (${line})` : target;
+          const file = this.unreadFile(target);
+          if (!file) return target;
+          return `${target}, whose file ${file.declares ? file.problem : "could not be read"} (${file.line})`;
         });
         throw new VaultError(`No link was added. Not loaded in this vault: ${named.join("; ")}`);
       }
@@ -2536,7 +2586,7 @@ export class Vault {
       if (unread) {
         throw new VaultError(
           `${relative} was copied into the vault but not recorded on ${key}, because the item's file ` +
-            `cannot be read any more. ${FIX_FIRST}, then attach it again: ${unread}`,
+            `${unread.problem} now. ${fixFirst(unread)}, then attach it again: ${unread.line}`,
         );
       }
       const existing = this.getItem(key);
@@ -2663,7 +2713,7 @@ export class Vault {
         if (unread) {
           throw new VaultError(
             `${key} was not moved, and nothing was changed, because the status of ${k} cannot be checked: ` +
-              `its file cannot be read. ${FIX_FIRST}: ${unread}`,
+              `its file ${unread.problem}. ${fixFirst(unread)}: ${unread.line}`,
           );
         }
         assertStatus(neighbour, status, `, so ${key} was not moved`);
@@ -2691,8 +2741,8 @@ export class Vault {
         throw new VaultError(
           [
             `${key} was not moved, and nothing was changed. That place needs a new rank on ${unread.length} other ` +
-              `item(s) whose file cannot be read. ${FIX_FIRST}:`,
-            ...nameFiles(unread),
+              `item(s) whose file ${problemOf(unread)}. ${fixFirst(...unread)}:`,
+            ...nameFiles(unread.map((u) => u.line)),
           ].join("\n"),
         );
       }
@@ -2730,7 +2780,7 @@ export class Vault {
   ): Promise<DeleteResult[]> {
     return this.freshWrite("all", async () => {
       this.getItem(key);
-      const item = this.itemToWrite(key);
+      const item = this.itemToTrash(key, key);
       const below = this.descendants(key);
       // Before the question of cascade, so that nobody agrees to a cascade that is then refused.
       const passedOver = await this.assertNoChildOrphaned([item, ...below]);
@@ -2745,9 +2795,9 @@ export class Vault {
       // Deepest first, so a partial failure never leaves a parent pointing at
       // something already gone.
       const doomed = [...below.reverse(), item];
-      // An item loaded from a copy under another name has a file of its own
-      // that could not be read, and trashing would take that one.
-      for (const target of doomed) this.itemToWrite(target.key);
+      // An item loaded from a copy under another name can have a file of its own
+      // name that is broken or another item's, and trashing would take that one.
+      for (const target of doomed) this.itemToTrash(target.key, key);
       const results: DeleteResult[] = [];
       for (const target of doomed) {
         results.push(await this.trashOne(target));
@@ -2884,18 +2934,20 @@ export class Vault {
       const live = (await this.readItemFiles([frontmatter.key])).get(frontmatter.key);
       if (live instanceof UnreadFile) {
         throw new VaultError(
-          `${file} was not restored, and nothing was changed. There is already a file for ${frontmatter.key}, ` +
-            `which cannot be read. Fix, rename or move it first: ${live.line}`,
+          `${file} was not restored, and nothing was changed. There is already a file named for ${frontmatter.key}, ` +
+            `which ${live.problem}. ` +
+            (live.declares ? "Rename it to that key" : "Fix it if it is the one to keep") +
+            `, or move it out of items/ first: ${live.line}`,
         );
       }
       if (live) {
         throw new VaultError(`${file} was not restored: ${frontmatter.key} appeared just now, so try again`);
       }
-      const parentUnread = frontmatter.parent && !this.items.has(frontmatter.parent) && this.unreadLine(frontmatter.parent);
+      const parentUnread = frontmatter.parent && !this.items.has(frontmatter.parent) && this.unreadFile(frontmatter.parent);
       if (parentUnread) {
         throw new VaultError(
           `${file} was not restored, and nothing was changed. ${frontmatter.key} hangs off ${frontmatter.parent}, ` +
-            `whose file cannot be read. ${FIX_FIRST}: ${parentUnread}`,
+            `whose file ${parentUnread.problem}. ${fixFirst(parentUnread)}: ${parentUnread.line}`,
         );
       }
       if (frontmatter.parent && !this.items.has(frontmatter.parent)) {
@@ -3257,8 +3309,7 @@ export class Vault {
         throw new VaultError(
           [
             `Project ${key} was not hidden, and nothing was changed. ${inProject.length} file(s) belonging to it ` +
-              "cannot be read, and could be open work. " +
-              "Fix each one, or move it out of items/, first, unless it says to try again:",
+              `cannot be read, and could be open work. ${FIX_EACH}:`,
             ...nameFiles(inProject.map((u) => u.line).sort()),
           ].join("\n"),
         );
@@ -3456,7 +3507,8 @@ export class Vault {
         // project file with it, so the item is not left without a project.
         undo.created(this.projectPath(newKey), projectText(renamed), {
           keepIfLeft: [...mapping.values()].map((k) => this.itemPath(k)),
-          kept: "as the project of what is still in it",
+          kept: `as the project of what is still in it. Renaming to ${newKey} is refused until it is deleted, so once it is empty, delete it`,
+          stuck: `so delete project ${newKey} before renaming to it again`,
         });
 
         await this.rekeyItems(mapping, undo);
@@ -3526,7 +3578,7 @@ export class Vault {
     for (const key of this.itemFiles.declaring.keys()) {
       for (const name of this.straysOf(key)) {
         if (isKeyOf(projectKey, key) || isKeyOf(projectKey, fileKey(name))) {
-          left.push(`items/${name}: it declares key: ${key}`);
+          left.push(this.strayLine(name, key));
         }
       }
     }
@@ -3551,7 +3603,7 @@ export class Vault {
       [
         `Project ${projectKey} was not ${done}, and nothing was changed. ${left.length} file(s) belonging to it ` +
           "do not read as its items, and would be lost or left behind. " +
-          "Fix, rename or move each one first, unless it says to try again:",
+          `${FIX_EACH}:`,
         ...nameFiles(left.sort()),
       ].join("\n"),
     );
@@ -3566,7 +3618,7 @@ export class Vault {
     const moving = new Set(subtree.map((i) => i.key));
     const left: string[] = [];
     for (const key of moving) {
-      for (const name of this.straysOf(key)) left.push(`items/${name}: it declares key: ${key}`);
+      for (const name of this.straysOf(key)) left.push(this.strayLine(name, key));
     }
 
     const others: UnreadItem[] = [];
@@ -3581,7 +3633,7 @@ export class Vault {
       [
         `${subtree[0].key} was not moved, and nothing was changed. ${left.length} file(s) could be an item ` +
           "beneath it, or another copy of an item being moved, and would be left behind. " +
-          "Fix, rename or move each one first, unless it says to try again:",
+          `${FIX_EACH}:`,
         ...nameFiles(left.sort()),
       ].join("\n"),
     );
@@ -3604,8 +3656,7 @@ export class Vault {
       throw new VaultError(
         [
           `${subtree[0].key} was not trashed, and nothing was changed. ${left.length} file(s) that cannot be read ` +
-            "could be a child of an item being trashed, and would be left without its parent. " +
-            "Fix each one, or move it out of items/, first, unless it says to try again:",
+            `could be a child of an item being trashed, and would be left without its parent. ${FIX_EACH}:`,
           ...nameFiles(left.map((u) => u.line).sort()),
         ].join("\n"),
       );
@@ -3658,7 +3709,7 @@ export class Vault {
     throw new VaultError(
       [
         `${refused}, and nothing was changed. ${lines.length} file(s) stand in the way of updating references. ` +
-          "Fix, rename or move each one first, unless it says to try again:",
+          `${FIX_EACH}:`,
         ...nameFiles(lines),
       ].join("\n"),
     );
@@ -3668,6 +3719,22 @@ export class Vault {
   private straysOf(key: string): string[] {
     const names = this.itemFiles.declaring.get(key) ?? [];
     return names.filter((name) => (names.length > 1 ? name !== `${key}.md` : fileKey(name) !== key));
+  }
+
+  /** The line for one of those files, with what to do. Renaming one is no help while another file has the key too. */
+  private strayLine(name: string, key: string): string {
+    const others = (this.itemFiles.declaring.get(key) ?? []).filter((other) => other !== name);
+    const other = others.find((n) => n === `${key}.md`) ?? others.at(-1);
+    if (other) return `items/${name}: it declares key: ${key}, as items/${other} does, so keep only one`;
+    // A broken file, or another item's, can have the name this one should have.
+    const isOwn = (n: string) => fileKey(n) === key;
+    const unread = this.itemFiles.unread.find((u) => isOwn(u.name));
+    if (unread) return `items/${name}: it declares key: ${key}, and items/${unread.name} is named for it, so keep only one`;
+    const taken = [...this.itemFiles.declaring.values()].flat().find(isOwn);
+    return (
+      `items/${name}: it declares key: ${key}, so correct the key, or rename it to ${key}.md` +
+      (taken ? ` once items/${taken} is out of the way` : "")
+    );
   }
 
   /**
@@ -3700,7 +3767,7 @@ export class Vault {
       } catch (err) {
         // Gone since the folder was read, so there is nothing to leave behind.
         if (hasErrorCode(err, "ENOENT")) continue;
-        reason = text === undefined ? readFailure(error) : badKeyFailure(err) ?? readFailure(err);
+        reason = text === undefined ? readFailure(error) : readFailure(err);
       }
       const shown = whatItSays(text);
       if (isReadme(name, text, shown)) continue;
@@ -3988,9 +4055,10 @@ export class Vault {
    *   folder and, in a rename, the new project file. Everything else is back
    *   under its old key, so references between that item and the others name
    *   keys that no longer exist, in both directions.
-   * - An item's new file: the item is there twice, and the new copy, which can
-   *   be deleted, names attachments and items by keys that are gone. A rename
-   *   keeps the new project file for it. If the attachment folder could not be
+   * - An item's new file: the item is there twice, and the new copy, which is
+   *   the one to delete, names attachments and items by keys that are gone. A rename
+   *   keeps the new project file for it, which has to be deleted before the same
+   *   rename can be tried again. If the attachment folder could not be
    *   moved back either, it is the item's only one and has to be moved back
    *   first, since deleting the new copy takes the folder with it.
    * - An attachment folder: the item is back under its old key, but its files
@@ -4173,9 +4241,21 @@ export class Vault {
       (left: ReadonlyMap<string, Buffer | undefined>) => {
         const now = left.get(oldPath);
         return now && declaresKey(now, key)
-          ? `as a second copy of ${key} with its text from before that edit, so compare the two and keep one${second}`
+          ? `as a second copy of ${key} with its text from before that edit${second}`
           : `as the only copy of ${key}${only}`;
       };
+    // How to go back to the old file, which the other items refer to. Keeping
+    // the new one would mean correcting every reference by hand.
+    const dropNew = (newKey: string, left: ReadonlyMap<string, Buffer | undefined>, text?: string) => {
+      const { oldKey, oldPath } = homeOf.get(newKey) as { oldKey: string; oldPath: string };
+      return [
+        ...(text ? [`copy ${text} into items/${path.basename(oldPath)}`] : []),
+        ...(left.has(this.attachmentDir(newKey))
+          ? [`move attachments/${newKey} back to attachments/${oldKey}, since it is the only one and is deleted with this copy`]
+          : []),
+        "delete this copy",
+      ].join(", then ");
+    };
     for (const item of claims) {
       let written: Item;
       try {
@@ -4190,18 +4270,14 @@ export class Vault {
           keptAs(
             oldKey,
             oldPath,
-            `. The other items call it ${oldKey}` +
-              (left.has(this.attachmentDir(item.key))
-                ? `, and before deleting this copy, move attachments/${item.key} back to attachments/${oldKey}`
-                : ""),
+            `. It may name keys that do not exist, and the other items call it ${oldKey}, so the easier way is to ` +
+              `${dropNew(item.key, left, "what you want to keep from it")}. To keep this copy instead, delete the ` +
+              "other one and correct every reference by hand",
             ": references between it and other items may name keys that no longer exist",
           )(left),
         stuck: (left, edited) =>
-          (left.has(this.attachmentDir(item.key))
-            ? `so it is a second copy of ${oldKey}, but do not delete it before moving attachments/${item.key} ` +
-              `back to attachments/${oldKey}: that folder is the only one, and would be deleted with it`
-            : `so it is a second copy of ${oldKey}, to be deleted`) +
-          (edited ? `. Copy the edit into items/${oldKey}.md first` : ""),
+          `so it is a second copy of ${oldKey} that may name keys that do not exist: ` +
+          dropNew(item.key, left, edited ? "the edit" : undefined),
       });
       claimed.add(item.key);
     }
@@ -4213,7 +4289,15 @@ export class Vault {
       await undo.change(filePath, async () => itemText(await this.writeAndIndex(item)), {
         stuck: "so it still names the new keys",
         check: check(filePath, item.key),
-        ...(oldPath && { keepIfLeft: [oldPath], kept: keptAs(item.key, oldPath, ". This one still names the new keys", ", and still names the new keys") }),
+        ...(oldPath && {
+          keepIfLeft: [oldPath],
+          kept: keptAs(
+            item.key,
+            oldPath,
+            `. It still names the new keys, so copy what you want to keep from it into items/${path.basename(oldPath)}, then delete it`,
+            ", and still names the new keys",
+          ),
+        }),
       });
     }
 
@@ -5495,7 +5579,7 @@ function parseItemFile(raw: string): ParsedFile<Item> {
 
 /** Why a file could not be read or parsed. The first line only: a YAML error goes on to quote the file. */
 function readFailure(err: unknown): string {
-  return formatZodError(err).split(/\r?\n/)[0].replace(/:$/, "");
+  return badKeyFailure(err) ?? formatZodError(err).split(/\r?\n/)[0].replace(/:$/, "");
 }
 
 /**
@@ -5536,11 +5620,32 @@ function assertStatus(item: Item, expected: Status, consequence = ""): void {
   );
 }
 
-const FIX_FIRST = "Fix that first, or try again if another program has the file open";
+/** The advice after what is wrong. A file that could be read is not one another program holds open. */
+function fixFirst(...files: UnreadFile[]): string {
+  const busy = files.some((file) => !file.declares);
+  return `Fix that first${busy ? ", or try again if another program has the file open" : ""}`;
+}
+
+/** Renaming is not in it: a second file for a key, or one whose text gives a project, counts under any name. */
+const FIX_EACH = "Fix each one, or move it out of items/, first, unless it says to try again";
 
 /** The refusal to write one item over a file that could not be read as it (TV-127). */
-function notWritable(key: string, { line }: UnreadFile): VaultError {
-  return new VaultError(`${key} was not changed, because its file cannot be read. ${FIX_FIRST}: ${line}`);
+function notWritable(key: string, file: UnreadFile): VaultError {
+  return new VaultError(`${key} was not changed, because its file ${file.problem}. ${fixFirst(file)}: ${file.line}`);
+}
+
+/** What is wrong with `files`, said once for all of them. */
+function problemOf(files: readonly UnreadFile[]): string {
+  return [...new Set(files.map((file) => file.problem))].sort().join(" or ");
+}
+
+/** Whether nothing is there. A file that cannot be looked at still counts as there. */
+function isGone(filePath: string): boolean {
+  try {
+    return lstatSync(filePath, { throwIfNoEntry: false }) === undefined;
+  } catch {
+    return false;
+  }
 }
 
 /** Whether `bytes` read as an item with this key. */
@@ -5562,7 +5667,8 @@ function badKeyFailure(err: unknown): string | undefined {
   const issue = issues?.find(({ path: at }) => at[0] === "key");
   if (!issues || !issue) return undefined;
   const others = issues.length - 1;
-  return `key: ${issue.message}${others ? `, and ${others} more problem(s)` : ""}`;
+  const missing = /received (?:undefined|null)$|^Required$/.test(issue.message);
+  return `${missing ? "it has no key" : `key: ${issue.message}`}${others ? `, and ${others} more problem(s)` : ""}`;
 }
 
 /** The keys an item gives for its parent, its dependencies and its item links: what a re-key updates. */

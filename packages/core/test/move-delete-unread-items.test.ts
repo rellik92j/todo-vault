@@ -179,7 +179,7 @@ test("a move refuses while an item in it has a second file, and names the copy",
     vault,
     () => vault.moveItemsToProject("ACME-1", "OPS"),
     /1 file\(s\)/,
-    /^items\/my note\.md: it declares key: ACME-2$/m,
+    /^items\/my note\.md: it declares key: ACME-2, /m,
   );
   await vault.moveItemsToProject("ACME-3", "OPS");
 });
@@ -249,7 +249,7 @@ test("a rename refuses for a readable copy whatever its name, and names it", asy
   await refuses(
     vault,
     () => vault.renameProject("ACME", "NEW"),
-    /^items\/my note\.md: it declares key: ACME-2$/m,
+    /^items\/my note\.md: it declares key: ACME-2, /m,
   );
 });
 
@@ -367,7 +367,7 @@ test("undoing a re-key leaves a file edited after the re-key wrote it, and names
           const advice =
             edited === "OPS-1.md"
               ? "so it still names the new keys"
-              : "so it is a second copy of ACME-1, to be deleted. Copy the edit into items/ACME-1.md first";
+              : "so it is a second copy of ACME-1 that may name keys that do not exist: copy the edit into items/ACME-1.md, then delete this copy";
           assert.ok(
             err.message.includes(`check these by hand: items/${edited} was edited meanwhile and left as it is, ${advice}`),
             err.message,
@@ -559,6 +559,55 @@ test("a file whose key is malformed is named with that one problem", async () =>
   const { passedOver } = await vault.moveItemsToProject("ACME-3", "OPS");
   assert.equal(passedOver?.length, 1);
   assert.match(passedOver[0], /^items\/my note\.md: key: Item keys look like ACME-42, and \d more problem\(s\)$/);
+});
+
+// ------------------------------------------------------------------ TV-131
+
+test("a file without a key is said to have none", async () => {
+  for (const top of ["", "key:\n"]) {
+    const vault = await twoProjects();
+    await fs.writeFile(itemFile(vault, "my note.md"), `---\n${top}summary: No key\n---\n`);
+    const { passedOver } = await vault.moveItemsToProject("ACME-3", "OPS");
+    assert.match(passedOver?.[0] ?? "", /^items\/my note\.md: it has no key, and \d+ more problem\(s\)$/);
+  }
+});
+
+test("a refusal for a readable second file says what to do with it, and that works", async () => {
+  for (const op of ["move", "rename", "delete"]) {
+    const run = (vault: Vault) =>
+      op === "move"
+        ? vault.moveItemsToProject("ACME-1", "OPS")
+        : op === "rename"
+          ? vault.renameProject("ACME", "NEW")
+          : vault.deleteProject("ACME", { cascade: true });
+
+    // Two files for the key: under any name both still have it.
+    let vault = await twoProjects();
+    const own = itemFile(vault, "ACME-1.md");
+    await fs.copyFile(own, itemFile(vault, "Copy of ACME-1.md"));
+    const both = /^items\/Copy of ACME-1\.md: it declares key: ACME-1, as items\/ACME-1\.md does, so keep only one$/m;
+    await refuses(vault, () => run(vault), both, /Fix each one, or move it out of items\/, first/);
+    await fs.rename(itemFile(vault, "Copy of ACME-1.md"), itemFile(vault, "Old.md"));
+    await refuses(vault, () => run(vault), /^items\/Old\.md: .* so keep only one$/m);
+    await fs.rm(itemFile(vault, "Old.md"));
+    await run(vault);
+
+    // Only one, under the wrong name.
+    vault = await twoProjects();
+    await fs.rename(itemFile(vault, "ACME-1.md"), itemFile(vault, "Copy of ACME-1.md"));
+    await refuses(vault, () => run(vault), /^items\/Copy of ACME-1\.md: it declares key: ACME-1, so correct the key, or rename it to ACME-1\.md$/m);
+    await fs.rename(itemFile(vault, "Copy of ACME-1.md"), itemFile(vault, "ACME-1.md"));
+    await run(vault);
+
+    // That name is taken by a file for another item.
+    vault = await twoProjects();
+    await fs.copyFile(itemFile(vault, "ACME-1.md"), itemFile(vault, "Copy of ACME-1.md"));
+    await edit(vault, "ACME-1.md", "key: ACME-1", "key: ACME-9");
+    await refuses(vault, () => run(vault), /^items\/Copy of ACME-1\.md: .* rename it to ACME-1\.md once items\/ACME-1\.md is out of the way$/m);
+    await fs.rename(itemFile(vault, "ACME-1.md"), itemFile(vault, "ACME-9.md"));
+    await fs.rename(itemFile(vault, "Copy of ACME-1.md"), itemFile(vault, "ACME-1.md"));
+    await run(vault);
+  }
 });
 
 // --------------------------------------------------------------------- MCP

@@ -4317,6 +4317,14 @@ no file. So both stay unless the old file holds just its old bytes. The error
 calls the new one a second copy to compare if the old one reads as the item, and
 the only copy if it does not.
 
+**The advice after an undone re-key goes back to the old file (TV-131).** The other
+items name the old key again, so keeping the new copy means correcting each
+reference by hand. The error gives the shorter way in order: copy the wanted text
+into the old file, move the attachment folder back, delete the new copy. The folder
+comes before the delete, since trashing the new copy takes it along. A rename also
+leaves the new project, and the error says to delete it, because the same rename is
+refused while it exists.
+
 **Each key floors the next.** The subtree used to call `allocateKey(target)`
 once per member with no floor. `allocateKey` counts on `.counters.json`
 advancing between calls, and since the create fix that write is allowed to fail
@@ -6270,6 +6278,13 @@ failed are noted beside it. `itemToWrite` refuses by that note, and
 `writeAndIndex` checks it again for a caller that forgot. Refusing for every
 unread file among the keys would have been simpler, but `moveItem` passes the
 whole project, so one broken file would have stopped all ordering in it.
+
+**A file that is another item's is not "unreadable" (TV-131).** With ACME-9's text
+in ACME-1.md and ACME-1 in a copy, trashing ACME-1 took ACME-9's file, because the
+whole-folder read noted only files that failed. It now notes these too, and each
+refusal says which of the two is wrong, since "try again if another program has the
+file open" is no help for one. The refusals for several files no longer say to
+rename them: a second file for a key still has the key under any name.
 
 **One that never loaded** is still refused as a target, neighbour or parent. Its
 name is all there is to say it is an item. The error names the file rather than
