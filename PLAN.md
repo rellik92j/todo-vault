@@ -4308,11 +4308,14 @@ files anyway, and deleting one first takes a moment. A second file that names no
 being replaced stops nothing. The read under the lock keeps what each unused file
 says, so the check reads nothing again.
 
-**A removed file that is there again counts as put back (TV-125).** When an
-editor saved the old file again during a re-key that then failed, the undo took
-it for one it could not restore. It kept the new file "as the only copy" and left
-the attachments with it. Now the rest is undone, and the error names the old file
-as edited, since it holds what the editor saved and not what the re-key removed.
+**A removed file that is there again counts as put back if it reads as the item
+(TV-125).** When an editor saved the old file again during a re-key that then
+failed, the undo took it for one it could not restore. It kept the new file "as
+the only copy" and left the attachments with it. Now, if the old file reads as an
+item with its key, the rest is undone, and the error names the old file as edited
+and says that the new copy was removed. A file that is there but empty, broken or
+plain text is still taken for one that could not be restored. Counting that as
+put back as well would delete the last file with the item's text.
 
 **Each key floors the next.** The subtree used to call `allocateKey(target)`
 once per member with no floor. `allocateKey` counts on `.counters.json`

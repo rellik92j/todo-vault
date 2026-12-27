@@ -595,7 +595,8 @@ an old key or cannot show that it does not refer to one: it cannot be opened, ha
 no complete frontmatter, does not say clearly whether it has a parent, or shows
 no project. A file shows its project by a filename that is a whole key, or by a
 well-formed `key` or `project` in it, when the vault has that project. A
-`README.md` that has text and no frontmatter is not taken for an item or named.
+`README.md` that has text and does not start with `---` is not taken for an item
+or named.
 `deleteProject` has a `passedOver` too, with only the files that show no project.
 
 `deleteItem` refuses by the rule a move uses for a child that cannot be read, with

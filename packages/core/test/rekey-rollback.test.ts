@@ -481,42 +481,94 @@ test("a load that no write overlaps reads the vault once and takes no lock", asy
   assert.equal(mkdir.mock.callCount(), 0);
 });
 
-test("an old file saved again during a re-key that fails is where the undo leaves it (TV-125)", async (t) => {
-  for (const op of ["move", "rename"]) {
-    const vault = await vaultToRekey();
-    const before = await snapshot(vault.root);
-    const old = path.join(vault.root, "items/ACME-1.md");
-    const child = path.join(vault.root, "items/ACME-2.md");
-    const saved = `${await fs.readFile(old, "utf8")}saved again\n`;
-    // The re-key removes ACME-1.md, then ACME-2.md, whose edit is what stops it.
-    const real = fs.rm.bind(fs) as (...args: unknown[]) => Promise<void>;
-    let done = false;
-    const rm = mock.method(fs, "rm", async (...args: unknown[]) => {
-      await real(...args);
-      if (String(args[0]) !== old || done) return;
-      done = true;
-      await fs.writeFile(old, saved);
-      await fs.appendFile(child, "edited\n");
-    });
-    t.after(() => rm.mock.restore());
-    await assert.rejects(
-      op === "move" ? vault.moveItemsToProject("ACME-1", "OPS") : vault.renameProject("ACME", "NEW"),
-      (err: Error) => {
-        assert.match(err.message, /items\/ACME-2\.md was changed by something else/);
-        assert.match(err.message, /check these by hand: items\/ACME-1\.md was edited meanwhile and left as it is/);
-        assert.doesNotMatch(err.message, /only copy|\.md was kept/);
-        return true;
-      },
-    );
-    rm.mock.restore();
+/**
+ * Start a re-key of ACME-1 that writes `text` to its old file just after
+ * removing it, and is then stopped by an edit to ACME-2.md. Returns the error.
+ */
+async function savedAgainDuring(t: TestContext, vault: Vault, op: "move" | "rename", text: string): Promise<string> {
+  const old = path.join(vault.root, "items/ACME-1.md");
+  const real = fs.rm.bind(fs) as (...args: unknown[]) => Promise<void>;
+  let done = false;
+  const rm = mock.method(fs, "rm", async (...args: unknown[]) => {
+    await real(...args);
+    if (String(args[0]) !== old || done) return;
+    done = true;
+    await fs.writeFile(old, text);
+    await fs.appendFile(path.join(vault.root, "items/ACME-2.md"), "edited\n");
+  });
+  t.after(() => rm.mock.restore());
+  let message = "";
+  await assert.rejects(
+    op === "move" ? vault.moveItemsToProject("ACME-1", "OPS") : vault.renameProject("ACME", "NEW"),
+    (err: Error) => {
+      message = err.message;
+      return true;
+    },
+  );
+  rm.mock.restore();
+  assert.match(message, /items\/ACME-2\.md was changed by something else/);
+  return message;
+}
 
-    const after = await snapshot(vault.root);
-    assert.equal(Buffer.from(after["items/ACME-1.md"], "base64").toString(), saved);
-    // The attachments are back too, and no new file is left. A move's reserved numbers stay used.
-    for (const files of [before, after]) {
-      for (const k of ["items/ACME-1.md", "items/ACME-2.md", ".counters.json"]) delete files[k];
+/** The snapshot without the two files the test itself edits, and a move's reserved numbers. */
+function others(files: Record<string, string>): Record<string, string> {
+  const { "items/ACME-1.md": _old, "items/ACME-2.md": _child, ".counters.json": _counters, ...rest } = files;
+  return rest;
+}
+
+const decoded = (text: string) => Buffer.from(text, "base64").toString();
+
+test("an old file saved again as the item during a re-key that fails is where the undo leaves it (TV-125)", async (t) => {
+  for (const op of ["move", "rename"] as const) {
+    for (const added of ["saved again\n", ""]) {
+      const vault = await vaultToRekey();
+      const before = await snapshot(vault.root);
+      const saved = decoded(before["items/ACME-1.md"]) + added;
+      const message = await savedAgainDuring(t, vault, op, saved);
+      const created = op === "move" ? "OPS-2" : "NEW-1";
+      if (added) {
+        assert.ok(
+          message.endsWith(
+            "check these by hand: items/ACME-1.md was edited meanwhile and left as it is; " +
+              `items/${created}.md, the new copy of what items/ACME-1.md held before, was removed.`,
+          ),
+          message,
+        );
+      } else assert.doesNotMatch(message, /by hand/, "the same text is no edit");
+
+      const after = await snapshot(vault.root);
+      assert.equal(decoded(after["items/ACME-1.md"]), saved);
+      // The attachments are back too, and no new file is left.
+      assert.deepEqual(others(after), others(before), op);
+      assert.deepEqual(indexed(vault), indexed(await Vault.open(vault.root)));
     }
-    assert.deepEqual(after, before, op);
+  }
+});
+
+test("an old file saved again as anything else does not cost the item its new copy (TV-125)", async (t) => {
+  const texts: Array<[string, (old: string) => string]> = [
+    ["empty", () => ""],
+    ["broken YAML", (old) => old.replace("summary:", "this: [is not valid\nsummary:")],
+    ["plain text", () => "Just some notes\n"],
+    ["another item", (old) => old.replace("key: ACME-1", "key: ACME-9")],
+  ];
+  for (const op of ["move", "rename"] as const) {
+    for (const [what, change] of texts) {
+      const vault = await vaultToRekey();
+      const saved = change(decoded((await snapshot(vault.root))["items/ACME-1.md"]));
+      const message = await savedAgainDuring(t, vault, op, saved);
+      const created = op === "move" ? "OPS-2" : "NEW-1";
+      assert.match(message, /items\/ACME-1\.md was edited meanwhile and left as it is/);
+      assert.ok(message.includes(`items/${created}.md was kept, as the only copy of ACME-1`), message);
+      assert.doesNotMatch(message, /was removed/);
+
+      const after = await snapshot(vault.root);
+      assert.equal(decoded(after["items/ACME-1.md"]), saved, `${op}, ${what}`);
+      assert.match(decoded(after[`items/${created}.md`]), /summary: Story/, `${op}, ${what}`);
+      assert.equal(decoded(after[`attachments/${created}/note.txt`]), "attached\n");
+      assert.equal(vault.getItem(created).summary, "Story");
+      assert.equal(op === "rename", "projects/NEW.md" in after);
+    }
   }
 });
 

@@ -533,11 +533,14 @@ test("a parent line counts under a blank line or a conflict marker", async () =>
   }
 });
 
-test("a README without frontmatter is not named, and one that says it is an item is", async () => {
+test("a README without frontmatter is not named, and one that starts with a fence or is empty is", async () => {
   for (const [text, expected] of [
     ["# Items\n\nOne file each.\n\n---\n\nThe end.\n", undefined],
     ["---\nkey: ACME_9\n---\n", ["items/README.md"]],
     [BROKEN, ["items/README.md"]],
+    ["---\nkey: ACME_9\nparent:\n  ACME-1\n", ["items/README.md"]],
+    ["\uFEFF---\nnever closed\n", ["items/README.md"]],
+    ["\n---\nkey: ACME_9\n", ["items/README.md"]],
     ["", ["items/README.md"]],
   ] as const) {
     const vault = await twoProjects();

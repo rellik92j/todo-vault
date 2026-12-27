@@ -20,6 +20,12 @@ export interface Leftover {
    * Not if the file was edited: there is one then, so the rest can go back.
    */
   stop?: boolean;
+  /**
+   * For a removed file that is there again: whether what it holds now can stand
+   * in for what it held, so that what depends on it can be undone (TV-125).
+   * Without this it counts as left.
+   */
+  standsIn?: (now: Buffer) => boolean;
 }
 
 interface Step extends Leftover {
@@ -29,6 +35,8 @@ interface Step extends Leftover {
   /** What the change left there, or `undefined` for no file. Not set for a folder. */
   wrote?: { text: string | undefined };
   undo: () => Promise<void>;
+  /** The bytes it held before. Not set for a file that is new, or for a folder. */
+  before?: Buffer;
 }
 
 /**
@@ -49,7 +57,9 @@ interface Step extends Leftover {
  *
  * A file that no longer holds what the change left there was edited by someone
  * since, and is left alone too: undoing would lose that edit. One that was
- * removed and has been saved again counts as put back, by whoever saved it.
+ * removed and is there again counts as put back only if the caller says that
+ * its new text will do (`standsIn`). An empty or broken file would not, and the
+ * new file it was replaced by may then be the only copy.
  */
 export class UndoLog {
   private readonly steps: Step[] = [];
@@ -96,6 +106,7 @@ export class UndoLog {
       path: filePath,
       failure: "could not be put back",
       wrote: { text },
+      before: bytes,
       undo: () => writeFileAtomic(filePath, bytes),
     });
   }
@@ -113,6 +124,8 @@ export class UndoLog {
   /** Undo everything, newest first. Returns a line for each path left changed, or none. */
   async unwind(): Promise<string[]> {
     const left = new Set<string>();
+    /** Removed files that someone saved again, with another text that will do. */
+    const savedAgain = new Set<string>();
     const report: string[] = [];
     for (const step of this.steps.splice(0).reverse()) {
       if (step.keepIfLeft?.some((p) => left.has(p))) {
@@ -125,14 +138,20 @@ export class UndoLog {
         return said ? `, ${said}` : "";
       };
       try {
-        if (step.wrote && (await editedSince(step.path, step.wrote.text))) {
-          // A file that was removed and is there again is back where it was, so
-          // what depends on it can be undone (TV-125).
-          if (step.wrote.text !== undefined) left.add(step.path);
+        const edit = step.wrote && (await editSince(step.path, step.wrote.text));
+        if (edit) {
+          // Removed, and there again just as it was: nothing is left to undo.
+          if (step.wrote?.text === undefined && step.before?.equals(edit)) continue;
+          if (step.wrote?.text === undefined && step.standsIn?.(edit)) savedAgain.add(step.path);
+          else left.add(step.path);
           report.push(`${this.relative(step.path)} was edited meanwhile and left as it is${stuck(true)}`);
           continue;
         }
         await step.undo();
+        const old = step.keepIfLeft?.find((p) => savedAgain.has(p));
+        if (old && step.wrote && !step.before) {
+          report.push(`${this.relative(step.path)}, the new copy of what ${this.relative(old)} held before, was removed`);
+        }
       } catch (err) {
         left.add(step.path);
         const why = (err as NodeJS.ErrnoException).code ?? String(err);
@@ -148,13 +167,13 @@ export class UndoLog {
   }
 }
 
-/** Whether `filePath` holds something other than `text`. A file that is gone holds no edit to lose. */
-async function editedSince(filePath: string, text: string | undefined): Promise<boolean> {
+/** What `filePath` holds, if that is not `text`. A file that is gone holds no edit to lose. */
+async function editSince(filePath: string, text: string | undefined): Promise<Buffer | undefined> {
   try {
     const now = await retryTransient(() => fs.readFile(filePath));
-    return text === undefined || !now.equals(Buffer.from(text, "utf8"));
+    return text !== undefined && now.equals(Buffer.from(text, "utf8")) ? undefined : now;
   } catch (err) {
-    if (hasErrorCode(err, "ENOENT")) return false;
+    if (hasErrorCode(err, "ENOENT")) return undefined;
     throw err;
   }
 }

@@ -3998,10 +3998,17 @@ export class Vault {
    * - An item that refers to a re-keyed one: it still names the new key.
    *
    * The same is left, and named, by a file that was edited after `fn` wrote or
-   * removed it, since undoing would lose the edit. Only for the old project
-   * file is the rest still undone, as there is a project for the items then.
+   * removed it, since undoing would lose the edit. There are two exceptions. If
+   * the old project file is there again, the rest is still undone, as there is a
+   * project for the items then. If an item's old file is there again and reads
+   * as that item, the new copy is removed and the attachment folder moved back,
+   * and the error says that the copy was removed (TV-125). An old file that is
+   * there again but empty or broken counts as one that could not be put back:
+   * the new copy stays.
    *
-   * No item or attachment is lost in any of these. The index is read again
+   * No item or attachment is lost in any of these, except that an older version
+   * saved over the old file is what stays of it, as it would be without the
+   * re-key. The index is read again
    * from disk, so it shows what is there. What is left is committed as an
    * unfinished write (`recorded`). A change that was undone completely leaves
    * nothing to commit.
@@ -4221,7 +4228,10 @@ export class Vault {
     const live = new Set(rewritten.map((i) => this.itemPath(i.key)));
     for (const { filePath, key } of vacated) {
       if (live.has(filePath)) continue;
-      await undo.change(filePath, () => this.removeFile(filePath), { check: check(filePath, key) });
+      await undo.change(filePath, () => this.removeFile(filePath), {
+        check: check(filePath, key),
+        standsIn: (now) => declaresKey(now, key),
+      });
     }
     for (const from of mapping.keys()) {
       if (!rewritten.some((i) => i.key === from)) this.items.delete(from);
@@ -5526,6 +5536,15 @@ function notWritable(key: string, { line }: UnreadFile): VaultError {
   return new VaultError(`${key} was not changed, because its file cannot be read. ${FIX_FIRST}: ${line}`);
 }
 
+/** Whether `bytes` read as an item with this key. */
+function declaresKey(bytes: Buffer, key: string): boolean {
+  try {
+    return parseItemFile(bytes.toString("utf8")).value.key === key;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The reason for a file whose `key` is missing or malformed, or undefined for
  * any other failure. Such a file is often no item at all, and then the schema
@@ -5562,13 +5581,13 @@ function parseProjectFile(raw: string): ParsedFile<Project> {
   return { value, unknown: unknownFrontmatterKeys("project", data) };
 }
 
-/** A README with no frontmatter, which is about the folder and no lost item (TV-125). */
+/** A README that does not open with frontmatter, closed or not, which is about the folder and no lost item (TV-125). */
 function isReadme(
   name: string,
   text: string | undefined,
   { data, whole, says }: Pick<UnreadItem, "data" | "whole" | "says">,
 ): boolean {
-  if (fileKey(name) !== "README" || !text?.trim()) return false;
+  if (fileKey(name) !== "README" || !text?.trim() || /^\s*---/.test(text)) return false;
   return !data && !whole && !says.key.length && !says.project.length && !says.parent.length;
 }
 
