@@ -190,6 +190,8 @@ interface IndexRead {
 interface ItemFiles {
   /** Every filename that declared each key, in folder order. The last is the one in the index. */
   declaring: Map<string, string[]>;
+  /** What the other files of those keys say, which the index does not have (TV-125). */
+  shadowed: Array<{ name: string; item: Item }>;
   /** Files that could not be read or parsed, so the index has nothing from them. */
   unread: Array<{ name: string; error: unknown }>;
 }
@@ -512,7 +514,7 @@ export class Vault {
   private readonly options: VaultOptions;
   private items = new Map<string, Item>();
   private projects = new Map<string, Project>();
-  private itemFiles: ItemFiles = { declaring: new Map(), unread: [] };
+  private itemFiles: ItemFiles = { declaring: new Map(), shadowed: [], unread: [] };
   private loaded = false;
   private lastResult: LoadResult = { items: 0, projects: 0, errors: [], notices: [] };
   /**
@@ -898,7 +900,7 @@ export class Vault {
       projects: new Map(),
       errors: [],
       notices: [],
-      itemFiles: { declaring: new Map(), unread: [] },
+      itemFiles: { declaring: new Map(), shadowed: [], unread: [] },
       unlisted: {},
     };
     this.collect("projects", projectFiles, read.projects, read);
@@ -928,11 +930,14 @@ export class Vault {
         continue;
       }
       const { value, unknown } = file.parsed;
-      into.set(value.key, value);
       if (folder === "items") {
-        const { declaring } = read.itemFiles;
-        declaring.set(value.key, [...(declaring.get(value.key) ?? []), file.name]);
+        const { declaring, shadowed } = read.itemFiles;
+        const names = declaring.get(value.key) ?? [];
+        const item = read.items.get(value.key);
+        if (item) shadowed.push({ name: names[names.length - 1], item });
+        declaring.set(value.key, [...names, file.name]);
       }
+      into.set(value.key, value);
       // Loaded, but carrying frontmatter keys this build does not know. Kept and
       // written back (see ItemFrontmatterSchema), so not errors. `vault doctor`
       // lists them so that a typo in a hand edit is not ignored forever.
@@ -3613,7 +3618,8 @@ export class Vault {
   /**
    * Throw if updating the references to `keys` would write over a file that is
    * not the one the index read, or would miss a reference in a healthy file
-   * (TV-119). Otherwise returns those of `unread` that may name one of them.
+   * (TV-119), which a second file for an item outside `keys` can be (TV-125).
+   * Otherwise returns those of `unread` that may name one of them.
    *
    * An item loaded from `Copy of OPS-1.md` is written to OPS-1.md, so a file
    * there that could not be read would lose its text to the copy's. The same
@@ -3628,10 +3634,7 @@ export class Vault {
     const left: string[] = [];
     for (const item of this.items.values()) {
       if (keys.has(item.key)) continue;
-      const refers =
-        (item.parent !== undefined && keys.has(item.parent)) ||
-        item.dependsOn.some((dep) => keys.has(dep)) ||
-        item.links.some((l) => l.type === "item" && keys.has(l.target));
+      const refers = keysNamedBy(item).some((key) => keys.has(key));
       const names = this.itemFiles.declaring.get(item.key) ?? [];
       const source = names.at(-1);
       if (!refers || source === undefined || source === `${item.key}.md`) continue;
@@ -3639,6 +3642,13 @@ export class Vault {
       if (fileKey(source) === item.key && sameName.length === 1) continue;
       left.push(`items/${source}: it declares key: ${item.key}, so rename it to ${item.key}.md, or delete it if items/${item.key}.md is the one to keep`);
       left.push(...unread.filter((u) => fileKey(u.name) === item.key).map((u) => u.line));
+    }
+
+    for (const { name, item } of this.itemFiles.shadowed) {
+      const named = keysNamedBy(item).find((key) => keys.has(key));
+      if (keys.has(item.key) || named === undefined) continue;
+      const used = this.itemFiles.declaring.get(item.key)?.at(-1);
+      left.push(`items/${name}: it refers to ${named}, and declares key: ${item.key} as items/${used} does, so keep only one`);
     }
 
     const passedOver = unread.filter((u) => mayName(u, [...keys.keys()], this.projects));
@@ -3690,9 +3700,10 @@ export class Vault {
       } catch (err) {
         // Gone since the folder was read, so there is nothing to leave behind.
         if (hasErrorCode(err, "ENOENT")) continue;
-        reason = readFailure(text === undefined ? error : err);
+        reason = text === undefined ? readFailure(error) : badKeyFailure(err) ?? readFailure(err);
       }
       const shown = whatItSays(text);
+      if (isReadme(name, text, shown)) continue;
       // Rather than one schema error for every field an item needs.
       if (text !== undefined && !shown.data && !shown.whole && !text.startsWith("---")) {
         reason = "it has no frontmatter that can be read";
@@ -5515,6 +5526,28 @@ function notWritable(key: string, { line }: UnreadFile): VaultError {
   return new VaultError(`${key} was not changed, because its file cannot be read. ${FIX_FIRST}: ${line}`);
 }
 
+/**
+ * The reason for a file whose `key` is missing or malformed, or undefined for
+ * any other failure. Such a file is often no item at all, and then the schema
+ * has an error for every field one needs, so the others are only counted.
+ */
+function badKeyFailure(err: unknown): string | undefined {
+  const { issues } = err as { issues?: Array<{ path: PropertyKey[]; message: string }> };
+  const issue = issues?.find(({ path: at }) => at[0] === "key");
+  if (!issues || !issue) return undefined;
+  const others = issues.length - 1;
+  return `key: ${issue.message}${others ? `, and ${others} more problem(s)` : ""}`;
+}
+
+/** The keys an item gives for its parent, its dependencies and its item links: what a re-key updates. */
+function keysNamedBy({ parent, dependsOn, links }: Item): string[] {
+  return [
+    ...(parent === undefined ? [] : [parent]),
+    ...dependsOn,
+    ...links.filter((l) => l.type === "item").map((l) => l.target),
+  ];
+}
+
 function itemText({ description, ...frontmatter }: Item): string {
   return serializeFrontmatter(frontmatter as Record<string, unknown>, description, FRONTMATTER_ORDER);
 }
@@ -5527,6 +5560,16 @@ function parseProjectFile(raw: string): ParsedFile<Project> {
   const { data, body } = parseFrontmatter(raw);
   const value = { ...ProjectSchema.parse(data), description: body };
   return { value, unknown: unknownFrontmatterKeys("project", data) };
+}
+
+/** A README with no frontmatter, which is about the folder and no lost item (TV-125). */
+function isReadme(
+  name: string,
+  text: string | undefined,
+  { data, whole, says }: Pick<UnreadItem, "data" | "whole" | "says">,
+): boolean {
+  if (fileKey(name) !== "README" || !text?.trim()) return false;
+  return !data && !whole && !says.key.length && !says.project.length && !says.parent.length;
 }
 
 /** The key an item file's name gives, in upper case, since `acme-2.md` is ACME-2's file on Windows. */
@@ -5582,10 +5625,10 @@ function leavesParentUnclear(data: Record<string, unknown>): boolean {
 /**
  * The same for frontmatter whose YAML will not parse, by its lines. Indented
  * ones count, since a wrong indent is one way to break it, and so does a value
- * on the lines below.
+ * on the lines below, or a `parent` at the margin that has lost its colon.
  */
 function linesLeaveParentUnclear(frontmatter: string): boolean {
-  const values = [...frontmatter.matchAll(/^[ \t]*["']?parent["']?[ \t]*:(.*(?:\r?\n[ \t]+(?![\w-]+[ \t]*:)\S.*)*)/gim)]
+  const values = [...frontmatter.matchAll(/^(?:[ \t]*["']?parent["']?[ \t]*:|parent[ \t]+(?=[^\s:]))(.*(?:\r?\n(?:[ \t]+(?![\w-]+[ \t]*:)|-[ \t]+)\S.*)*)/gim)]
     .map((match) => match[1].replace(/(^|\s)#.*/g, "").trim())
     .filter((value) => value && !/^(?:null|~)$/i.test(value));
   if (!values.length) return /^[ \t]*type[ \t]*:[ \t]*["']?subtask\b/im.test(frontmatter);
@@ -5629,7 +5672,8 @@ function whatItSays(text: string | undefined): Pick<UnreadItem, "data" | "whole"
     // Not YAML, so go by its lines.
     whole = /^\uFEFF?---\r?\n[\s\S]*?\n---/.test(text);
   }
-  const [frontmatter] = text.split(/\n---/);
+  // Blank lines or a conflict marker above the first fence are one way to break it.
+  const [frontmatter] = text.replace(/^\uFEFF?(?:(?:[ \t]*|<{7}.*)\r?\n)+(?=---)/, "").split(/\n---/);
   for (const field of fields) {
     const value = field === "project" ? "[A-Z][A-Z0-9]{1,9}(?=[\"']?\\s*(?:#.*)?$)" : "[A-Z][A-Z0-9]{1,9}-\\d+\\b";
     const line = new RegExp(`^${field}[ \\t]*:[ \\t]*["']?(${value})`, "gim");

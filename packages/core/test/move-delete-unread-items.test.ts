@@ -321,10 +321,14 @@ test("a child in another project with broken YAML and no clear parent is named",
     ["  parent: ACME_1"],
     ["parent:\n  ACME_1"],
     ["type: subtask"],
+    ["parent:\n- ACME_1"],
+    ["parent ACME_1"],
     // These say there is no parent, or another one.
     ["parent:", []],
     ["parent: # none", []],
     ["parent: OPS-1", []],
+    ["parent OPS-1", []],
+    ["parent:\nlabels:\n- ACME_1", []],
   ];
   for (const [line, expected = ["items/OPS-2.md"]] of shapes) {
     for (const op of ["move", "rename"]) {
@@ -474,6 +478,84 @@ test("a plain-text file named for the project is refused by name, with one short
   const line = /^items\/ACME-notes\.md: it has no frontmatter that can be read$/m;
   await refuses(vault, () => vault.moveItemsToProject("ACME-1", "OPS"), line);
   await refuses(vault, () => vault.deleteProject("ACME", { cascade: true }), line);
+});
+
+// ------------------------------------------------------------------ TV-125
+
+const rekeys: Array<[string, (vault: Vault) => Promise<unknown>]> = [
+  ["move", (vault) => vault.moveItemsToProject("ACME-1", "OPS", { parent: null })],
+  ["rename", (vault) => vault.renameProject("ACME", "NEW")],
+];
+
+test("a move and a rename refuse while a second file for another item names an old key", async () => {
+  const references: Array<[string, string]> = [
+    ["type: task", "type: task\nparent: ACME-1"],
+    ["type: task", "type: task\ndependsOn: [ACME-1]"],
+    ["type: task", "type: task\nlinks:\n  - type: item\n    target: ACME-1\n    addedAt: 2026-01-01T00:00:00.000Z"],
+  ];
+  for (const [what, rekey] of rekeys) {
+    for (const [from, to] of references) {
+      // The index has the last in folder order, so each of the two is the unused one once.
+      for (const [unused, used] of [["OPS-1.md", "ZZZ.md"], ["Copy of OPS-1.md", "OPS-1.md"]]) {
+        const vault = await twoProjects();
+        const copy = unused === "OPS-1.md" ? used : unused;
+        await fs.copyFile(itemFile(vault, "OPS-1.md"), itemFile(vault, copy));
+        await edit(vault, unused, from, to);
+        await refuses(
+          vault,
+          () => rekey(vault),
+          new RegExp(`^items/${unused}: it refers to ACME-1, and declares key: OPS-1 as items/${used} does`, "m"),
+          /1 file\(s\)/,
+        );
+        await fs.rm(itemFile(vault, unused));
+        await rekey(vault);
+        assert.ok(!(await fs.readFile(itemFile(vault, used), "utf8")).includes("ACME-"), `${what}, ${to}`);
+      }
+    }
+  }
+});
+
+test("a second file that names no old key does not stop a move or a rename", async () => {
+  for (const [, rekey] of rekeys) {
+    const vault = await twoProjects();
+    await fs.copyFile(itemFile(vault, "OPS-1.md"), itemFile(vault, "Copy of OPS-1.md"));
+    await rekey(vault);
+  }
+});
+
+test("a parent line counts under a blank line or a conflict marker", async () => {
+  for (const top of ["\n", "\r\n  \n", "<<<<<<< HEAD\n", "\uFEFF\n<<<<<<< HEAD\r\n"]) {
+    const vault = await twoProjects();
+    await fs.writeFile(itemFile(vault, "OPS-7.md"), `${top}---\nkey: OPS-7\nparent: ACME-1\n---\n`);
+    await refuses(vault, () => vault.moveItemsToProject("ACME-1", "OPS"), /^items\/OPS-7\.md: /m);
+    const { passedOver } = await vault.moveItemsToProject("ACME-3", "OPS");
+    assert.deepEqual(names(passedOver), ["items/OPS-7.md"]);
+  }
+});
+
+test("a README without frontmatter is not named, and one that says it is an item is", async () => {
+  for (const [text, expected] of [
+    ["# Items\n\nOne file each.\n\n---\n\nThe end.\n", undefined],
+    ["---\nkey: ACME_9\n---\n", ["items/README.md"]],
+    [BROKEN, ["items/README.md"]],
+    ["", ["items/README.md"]],
+  ] as const) {
+    const vault = await twoProjects();
+    await fs.writeFile(itemFile(vault, "README.md"), text);
+    assert.deepEqual(names((await vault.moveItemsToProject("ACME-3", "OPS")).passedOver), expected);
+    let files: string[] | undefined;
+    await vault.renameProject("ACME", "NEW", { onPassedOver: (f) => (files = f) });
+    assert.deepEqual(names(files), expected);
+    assert.deepEqual(names((await vault.deleteProject("NEW", { cascade: true })).passedOver), expected);
+  }
+});
+
+test("a file whose key is malformed is named with that one problem", async () => {
+  const vault = await twoProjects();
+  await fs.writeFile(itemFile(vault, "my note.md"), "---\nkey: ACME_9\n---\n");
+  const { passedOver } = await vault.moveItemsToProject("ACME-3", "OPS");
+  assert.equal(passedOver?.length, 1);
+  assert.match(passedOver[0], /^items\/my note\.md: key: Item keys look like ACME-42, and \d more problem\(s\)$/);
 });
 
 // --------------------------------------------------------------------- MCP

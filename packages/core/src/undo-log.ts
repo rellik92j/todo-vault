@@ -48,7 +48,8 @@ interface Step extends Leftover {
  * without (`stop`). What is left is returned for the caller to name.
  *
  * A file that no longer holds what the change left there was edited by someone
- * since, and is left alone too: undoing would lose that edit.
+ * since, and is left alone too: undoing would lose that edit. One that was
+ * removed and has been saved again counts as put back, by whoever saved it.
  */
 export class UndoLog {
   private readonly steps: Step[] = [];
@@ -125,7 +126,9 @@ export class UndoLog {
       };
       try {
         if (step.wrote && (await editedSince(step.path, step.wrote.text))) {
-          left.add(step.path);
+          // A file that was removed and is there again is back where it was, so
+          // what depends on it can be undone (TV-125).
+          if (step.wrote.text !== undefined) left.add(step.path);
           report.push(`${this.relative(step.path)} was edited meanwhile and left as it is${stuck(true)}`);
           continue;
         }
@@ -148,7 +151,7 @@ export class UndoLog {
 /** Whether `filePath` holds something other than `text`. A file that is gone holds no edit to lose. */
 async function editedSince(filePath: string, text: string | undefined): Promise<boolean> {
   try {
-    const now = await fs.readFile(filePath);
+    const now = await retryTransient(() => fs.readFile(filePath));
     return text === undefined || !now.equals(Buffer.from(text, "utf8"));
   } catch (err) {
     if (hasErrorCode(err, "ENOENT")) return false;

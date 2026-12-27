@@ -480,3 +480,63 @@ test("a load that no write overlaps reads the vault once and takes no lock", asy
   assert.deepEqual([reads, whole], [1, 1]);
   assert.equal(mkdir.mock.callCount(), 0);
 });
+
+test("an old file saved again during a re-key that fails is where the undo leaves it (TV-125)", async (t) => {
+  for (const op of ["move", "rename"]) {
+    const vault = await vaultToRekey();
+    const before = await snapshot(vault.root);
+    const old = path.join(vault.root, "items/ACME-1.md");
+    const child = path.join(vault.root, "items/ACME-2.md");
+    const saved = `${await fs.readFile(old, "utf8")}saved again\n`;
+    // The re-key removes ACME-1.md, then ACME-2.md, whose edit is what stops it.
+    const real = fs.rm.bind(fs) as (...args: unknown[]) => Promise<void>;
+    let done = false;
+    const rm = mock.method(fs, "rm", async (...args: unknown[]) => {
+      await real(...args);
+      if (String(args[0]) !== old || done) return;
+      done = true;
+      await fs.writeFile(old, saved);
+      await fs.appendFile(child, "edited\n");
+    });
+    t.after(() => rm.mock.restore());
+    await assert.rejects(
+      op === "move" ? vault.moveItemsToProject("ACME-1", "OPS") : vault.renameProject("ACME", "NEW"),
+      (err: Error) => {
+        assert.match(err.message, /items\/ACME-2\.md was changed by something else/);
+        assert.match(err.message, /check these by hand: items\/ACME-1\.md was edited meanwhile and left as it is/);
+        assert.doesNotMatch(err.message, /only copy|\.md was kept/);
+        return true;
+      },
+    );
+    rm.mock.restore();
+
+    const after = await snapshot(vault.root);
+    assert.equal(Buffer.from(after["items/ACME-1.md"], "base64").toString(), saved);
+    // The attachments are back too, and no new file is left. A move's reserved numbers stay used.
+    for (const files of [before, after]) {
+      for (const k of ["items/ACME-1.md", "items/ACME-2.md", ".counters.json"]) delete files[k];
+    }
+    assert.deepEqual(after, before, op);
+  }
+});
+
+test("the undo waits for a new file that is busy for a moment, and removes it (TV-125)", async (t) => {
+  const vault = await vaultToRekey();
+  const before = await snapshot(vault.root);
+  failOn(t, vault.root, "rm", "items/ACME-1.md");
+  const real = fs.readFile.bind(fs) as (...args: unknown[]) => Promise<unknown>;
+  let busy = 2;
+  const read = mock.method(fs, "readFile", async (...args: unknown[]) => {
+    if (String(args[0]) === path.join(vault.root, "items/NEW-1.md") && busy-- > 0) {
+      throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+    }
+    return real(...args);
+  });
+  t.after(() => read.mock.restore());
+  await assert.rejects(vault.renameProject("ACME", "NEW"), (err: Error) => {
+    assert.doesNotMatch(err.message, /check these by hand/);
+    return true;
+  });
+  assert.ok(busy <= 0, "the file was busy when the undo read it");
+  assert.deepEqual(await snapshot(vault.root), before);
+});

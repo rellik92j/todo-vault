@@ -4299,6 +4299,21 @@ has no complete frontmatter to go by. The one file a re-key does refuse for in
 another project is one it would write over: OPS-1.md broken, with OPS-1 loaded
 from a readable copy that refers to an item being re-keyed.
 
+**A readable second file that names an old key stops a re-key (TV-125).** Of two
+files declaring OPS-1 the index holds the last one, and a re-key updated only
+that. The other kept the old key with no message. Naming it in `passedOver` was
+the alternative, but then the old key is already gone when the caller hears of
+it, and someone has to fix the reference by hand. The vault should not have both
+files anyway, and deleting one first takes a moment. A second file that names no key
+being replaced stops nothing. The read under the lock keeps what each unused file
+says, so the check reads nothing again.
+
+**A removed file that is there again counts as put back (TV-125).** When an
+editor saved the old file again during a re-key that then failed, the undo took
+it for one it could not restore. It kept the new file "as the only copy" and left
+the attachments with it. Now the rest is undone, and the error names the old file
+as edited, since it holds what the editor saved and not what the re-key removed.
+
 **Each key floors the next.** The subtree used to call `allocateKey(target)`
 once per member with no floor. `allocateKey` counts on `.counters.json`
 advancing between calls, and since the create fix that write is allowed to fail

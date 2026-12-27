@@ -576,9 +576,15 @@ updating was loaded from a file that is not named for it (`Copy of OPS-1.md`
 declaring `OPS-1`), since the update would be written over `OPS-1.md`. Where case
 counts in filenames, `ops-1.md` beside `OPS-1.md`, readable or not, is such a
 file. On its own it is the item's file, and is replaced by one named for the key in
-upper case. And both
-compare each file they replace or remove with what they read under the lock. If
-one was edited in between, the edit is kept, everything else is undone, and the
+upper case.
+
+Nor do they pass over a second file for an item elsewhere: of two files declaring
+`OPS-1` the vault uses one, and would leave an old key in the other. Both refuse,
+before changing anything, while the one it does not use has a `parent`,
+`dependsOn` or item link that names a key being replaced (TV-125).
+
+Both also compare each file they replace or remove with what they read under the
+lock. If one was edited in between, the edit is kept, everything else is undone, and the
 error says to try again. Undoing, for this or any other failure, also leaves a
 file that was edited after the operation wrote it, and the error names it.
 
@@ -588,7 +594,8 @@ An unreadable file these do not refuse for keeps whatever it says, including a
 an old key or cannot show that it does not refer to one: it cannot be opened, has
 no complete frontmatter, does not say clearly whether it has a parent, or shows
 no project. A file shows its project by a filename that is a whole key, or by a
-well-formed `key` or `project` in it, when the vault has that project.
+well-formed `key` or `project` in it, when the vault has that project. A
+`README.md` that has text and no frontmatter is not taken for an item or named.
 `deleteProject` has a `passedOver` too, with only the files that show no project.
 
 `deleteItem` refuses by the rule a move uses for a child that cannot be read, with

@@ -1458,7 +1458,7 @@ This is the one operation that changes item keys, which are otherwise issued onc
 
 The old key's numbers stay used: a project created under it later starts after them, not at 1. Renaming back gives the items their old keys again. Renaming onto a key that another project has used can give an item a key that project already issued.
 
-Refused, with nothing changed, while the project has an item file that cannot be read, or a second file for one of its items, or while .counters.json is unreadable or damaged. The error names the files, at most ten; fix those first.
+Refused, with nothing changed, while the project has an item file that cannot be read, a second file for one of its items, or a second file for another item that refers to one of them, or while .counters.json is unreadable or damaged. The error names the files, at most ten; fix those first.
 
 Args:
   - from (string, required): current project key
@@ -1501,7 +1501,7 @@ Args:
   - targetProject (string, required)
   - parent (string, optional): new parent in the target project; null to detach
 
-Refused, with nothing changed, while a file that cannot be read could be an item beneath this one, or a second file holds one of the items being moved. The error names the files, at most ten; fix those first.
+Refused, with nothing changed, while a file that cannot be read could be an item beneath this one, or a second file holds one of the items being moved, or holds another item and refers to one of them. The error names the files, at most ten; fix those first.
 
 Returns: { rekeyed: [{ from, to }], parentDropped?, passedOver? }
   - passedOver: other item files that cannot be read and may still name an old key. Tell the user.`,
