@@ -259,15 +259,16 @@ function serializeInline(nodes: Inline[]): string {
  * that only start with a fence do not count, since they close nothing: a longer
  * fence for those would restyle files that already read back as they are.
  *
- * A language with a backtick in it is left out. The parser never reads one, but
- * a Jira document or an editor can hold one, and written on the fence it would
- * stop the line from opening the block.
+ * A language loses any backtick in it, since one on the fence would stop the
+ * line from opening the block. The parser never reads such a language, but a
+ * Jira document can hold one that an older build sent, with the user's words in
+ * it. The words are kept: the Jira update compares and shows this text (TV-174).
  */
 function serializeCode(text: string, language = ""): string {
   let length = 3;
   for (const line of text.split("\n")) length = Math.max(length, bareFenceLength(line) + 1);
   const fence = "`".repeat(length);
-  return `${fence}${language.includes("`") ? "" : language}\n${text}\n${fence}`;
+  return `${fence}${language.includes("`") ? language.replaceAll("`", "").trim() : language}\n${text}\n${fence}`;
 }
 
 /**

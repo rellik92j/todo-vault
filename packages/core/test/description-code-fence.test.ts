@@ -201,10 +201,18 @@ test("Jira is sent such a line as text, and it reads back", () => {
   assert.ok(!blocksToWiki(parseDescription(body)).includes("{code"));
 });
 
-test("a language no fence can hold is left out, and the block stays a block", () => {
-  for (const language of ["```", "`x`", "npm test```", "a`b"]) {
+test("a language no fence can hold loses its backticks and keeps its words", () => {
+  const cases: [string, string][] = [
+    ["npm test```", "npm test"],
+    ["`x`", "x"],
+    ["a`b", "ab"],
+    ["` x `", "x"],
+    // Nothing but backticks is no language at all.
+    ["```", ""],
+  ];
+  for (const [language, written] of cases) {
     const body = serializeDescription([code("a", language), para("after")]);
-    assert.equal(body, "```\na\n```\n\nafter");
-    assert.deepEqual(parseDescription(body), [code("a"), para("after")]);
+    assert.equal(body, `\`\`\`${written}\na\n\`\`\`\n\nafter`);
+    assert.deepEqual(parseDescription(body), [code("a", written), para("after")]);
   }
 });

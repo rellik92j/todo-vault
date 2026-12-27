@@ -107,6 +107,23 @@ function state(fields: Record<string, unknown>, editable = editScreen()): IssueS
   return { fields: { issuetype: { name: "Story" }, ...fields }, editable };
 }
 
+test("words an earlier push sent as a code block's language are a change, and are shown", () => {
+  // What a line "```npm test```" was sent as before TV-174.
+  const description = {
+    type: "doc",
+    version: 1,
+    content: [
+      { type: "codeBlock", attrs: { language: "npm test```" }, content: [{ type: "text", text: "echo hi" }] },
+    ],
+  };
+  const ours = markdownToAdf("```\necho hi\n```");
+  const diff = diffIssue(update({ description: ours }), state({ description }));
+  assert.deepEqual(
+    diff.changes.map((c) => [c.name, c.jiraText, c.vaultText]),
+    [["Description", "```npm test\necho hi\n```", "```\necho hi\n```"]],
+  );
+});
+
 test("fields Jira already holds, in its own fuller shape, are not offered", () => {
   const ours = {
     summary: "Email the invoice",
