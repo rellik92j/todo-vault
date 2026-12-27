@@ -773,7 +773,9 @@ points:
 - a create
 - an update from the app's push pane
 - **Mark as in sync**, when Jira already matches
-- `jira record` / `vault_mark_pushed` after a push made elsewhere
+- `jira record` / `vault_mark_pushed` after a push made elsewhere. `jira record`
+  leaves an item already recorded under the same Jira key alone;
+  `vault_mark_pushed` stamps it again
 
 It rebuilds `sync` from what it is given, so `jiraId` must be passed every time
 or it is lost. `pending` is in the schema but nothing sets it today.

@@ -6,7 +6,7 @@ import { Vault, VaultError } from "./vault.js";
 import { additionsByProject, formatLinkImportPlan, planLinkImport } from "./deps-import.js";
 import { listEveryItem } from "./every-item.js";
 import type { HistoryPage } from "./history.js";
-import { buildPushPlan, loadJiraMap, toJiraCsv } from "./jira.js";
+import { buildPushPlan, changedSincePush, loadJiraMap, toJiraCsv } from "./jira.js";
 import { discoverJiraMap } from "./jira-discover.js";
 import {
   AGENDA_SCOPES,
@@ -276,7 +276,10 @@ async function recordImport(
   }
 
   const lines: string[] = [];
+  // What this run has recorded, or would have, so a repeated row reads the same with --dry.
+  const recordedNow = new Map<string, string>();
   let stamped = 0;
+  let already = 0;
   let failed = 0;
   for (const row of rows.slice(1)) {
     const localKey = (row[localAt] ?? "").trim();
@@ -302,10 +305,17 @@ async function recordImport(
     }
     // A different key already recorded is either a double import or the wrong
     // file. Both want a human, and neither wants the baseline overwritten.
-    if (item.sync.jiraKey && item.sync.jiraKey !== jiraKey) {
-      lines.push(
-        `  skip ${localKey}: already recorded as ${item.sync.jiraKey}, but this file says ${jiraKey}`,
-      );
+    const recordedAs = recordedNow.get(localKey) ?? item.sync.jiraKey;
+    if (recordedAs && recordedAs !== jiraKey) {
+      lines.push(`  skip ${localKey}: already recorded as ${recordedAs}, but this file says ${jiraKey}`);
+      continue;
+    }
+    // Stamping again would take the item as it is now for what Jira holds, which
+    // hides an edit made since, and would drop the Jira id an API push stored.
+    if (recordedNow.has(localKey) || (recordedAs && (item.sync.state === "pushed" || item.sync.state === "drifted"))) {
+      already += 1;
+      const edited = changedSincePush(item) ? ", and changed since, so it still reads as changed" : "";
+      lines.push(`  skip ${localKey}: already recorded as ${jiraKey}${edited}`);
       continue;
     }
     try {
@@ -315,10 +325,11 @@ async function recordImport(
       continue;
     }
     stamped += 1;
+    recordedNow.set(localKey, jiraKey);
     lines.push(`  ${localKey} -> ${jiraKey}`);
   }
 
-  const rest = failed ? ` ${failed} could not be recorded.` : "";
+  const rest = (already ? ` ${already} already recorded.` : "") + (failed ? ` ${failed} could not be recorded.` : "");
   lines.push(
     dryRun
       ? `\nWould record ${stamped} item(s).${rest} Re-run without --dry to write.`
