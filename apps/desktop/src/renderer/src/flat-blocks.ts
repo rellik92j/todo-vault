@@ -140,6 +140,65 @@ const BLOCKS =
   "address, article, aside, blockquote, dd, div, dl, fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, " +
   "h6, header, hgroup, hr, li, ol, output, p, pre, section, table, ul";
 
+interface Emphasis {
+  bold: boolean;
+  italic: boolean;
+}
+
+/**
+ * What the text in `el` looks like, given what the text around it does: by its
+ * tag, then by its `style`, which can turn either off again.
+ *
+ * The page's policy blocks inline styles, and that covers the document a paste
+ * is read into, so `el.style` is empty there and tiptap's own style rules never
+ * match. It does not cover a style set from script, so the browser still reads
+ * the attribute's text here, a `font` that sets several at once included. What
+ * counts as bold is tiptap's rule, which starts at 500.
+ */
+function emphasisOf(el: Element, around: Emphasis): Emphasis {
+  let bold = around.bold || el.matches("b, strong");
+  let italic = around.italic || el.matches("i, em");
+  const css = el.getAttribute("style");
+  if (!css) return { bold, italic };
+
+  const { style } = document.createElement("span");
+  style.cssText = css;
+  const { fontWeight: weight, fontStyle } = style;
+  if (/^(normal|lighter|initial|[1-4]?\d?\d)$/.test(weight)) bold = false;
+  // A heading is heavy by being one, and a page that says so is not stressing it.
+  else if (/^(bold(er)?|[5-9]\d\d|1000)$/.test(weight) && !el.matches("h1, h2, h3, h4, h5, h6")) bold = true;
+  if (/^(normal|initial)$/.test(fontStyle)) italic = false;
+  else if (/^(italic|oblique)/.test(fontStyle)) italic = true;
+  return { bold, italic };
+}
+
+/**
+ * Puts the bold and italic of `el` around each piece of its text, as tags
+ * (TV-173), and takes out the tags that were there.
+ *
+ * Around the text and not the element, because only there is it settled: Google
+ * Docs wraps a whole copy in a `<b>` whose style says it is not bold, and a
+ * span can turn off what is around it. The rows' pass below also drops the
+ * elements that carried the styles.
+ */
+function styleAsTags(el: Element, around: Emphasis): void {
+  const { bold, italic } = emphasisOf(el, around);
+  for (const node of [...el.childNodes]) {
+    if (node instanceof Element) styleAsTags(node, { bold, italic });
+    if (!(node instanceof Text)) continue;
+    // The space between blocks is not text, and in a tag it would become some.
+    if (!node.data.trim() && el.querySelector(`${BLOCKS}, tr, td, th`)) continue;
+    let piece: ChildNode = node;
+    for (const tag of [italic ? "i" : "", bold ? "b" : ""].filter(Boolean)) {
+      const wrap = el.ownerDocument.createElement(tag);
+      piece.replaceWith(wrap);
+      wrap.append(piece);
+      piece = wrap;
+    }
+  }
+  if (el.matches("b, strong, i, em")) el.replaceWith(...el.childNodes);
+}
+
 /** What `el` holds, moved into a new `tag`. */
 function contentIn(tag: string, el: Element): Element {
   const copy = el.ownerDocument.createElement(tag);
@@ -189,7 +248,8 @@ function rowAsLine(row: HTMLTableRowElement): void {
 }
 
 /**
- * Pasted HTML with its lists and quotes made flat, and its tables made lines.
+ * Pasted HTML with its lists and quotes made flat, its tables made lines, and
+ * its bold and italic made tags.
  *
  * ProseMirror loses no words on this schema, but it closes a list at the first
  * thing the list cannot hold and starts a new one for what follows: a nested
@@ -200,6 +260,9 @@ function rowAsLine(row: HTMLTableRowElement): void {
  */
 export function flattenPastedHtml(html: string): string {
   const { body } = new DOMParser().parseFromString(html, "text/html");
+  // First, because the rows' pass drops the elements that have the styles.
+  const styled = body.ownerDocument.querySelector("[style*='font' i]");
+  if (styled) styleAsTags(body, { bold: false, italic: false });
   const rows = body.querySelectorAll("tr");
   rows.forEach(rowAsLine);
   const lists = body.querySelectorAll(NESTED_LIST);
@@ -214,11 +277,14 @@ export function flattenPastedHtml(html: string): string {
     const holder = block.parentElement?.closest("ul, ol, blockquote");
     if (holder) splitAround(holder, block, [block]);
   }
-  // Untouched, it goes through as it came.
-  if (!rows.length && !lists.length && !blocks.length) return html;
-  // Another ProseMirror editor's note of how deep the copy began and ended,
-  // which is no longer true.
-  body.querySelectorAll("[data-pm-slice]").forEach((el) => el.removeAttribute("data-pm-slice"));
+  if (rows.length || lists.length || blocks.length) {
+    // Another ProseMirror editor's note of how deep the copy began and ended,
+    // which is no longer true.
+    body.querySelectorAll("[data-pm-slice]").forEach((el) => el.removeAttribute("data-pm-slice"));
+  } else if (!styled) {
+    // Untouched, it goes through as it came.
+    return html;
+  }
   return body.innerHTML;
 }
 

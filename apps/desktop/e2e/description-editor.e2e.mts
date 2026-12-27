@@ -8,7 +8,7 @@
  * flat as the file keeps it (TV-135): Tab leaves the editor rather than nesting,
  * and a nested list that is pasted comes in with one level and every word. A
  * pasted table, which the editor has no node for, comes in as a line for each row
- * (TV-145).
+ * (TV-145). Bold and italic that pasted HTML sets by style are kept (TV-173).
  *
  * The pastes are real, so the clipboard's text is read before the first one and
  * put back at the end. An image or files on it would be lost. A run of only the
@@ -48,7 +48,7 @@ const NOTE = /Editing as markdown/;
 describe("the description editor, driven end to end", { concurrency: 1 }, () => {
   let harness: Harness;
   let page: Page;
-  const keys = { ordinary: "", altered: "", list: "", paste: "", table: "", carriageReturn: "", separator: "" };
+  const keys = { ordinary: "", altered: "", list: "", paste: "", table: "", styled: "", carriageReturn: "", separator: "" };
   /** Null until something is pasted. */
   let savedClipboard: string | null = null;
 
@@ -137,6 +137,7 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
     keys.list = await add("A description with a list", LIST);
     keys.paste = await add("A description to paste into", LIST);
     keys.table = await add("A description to paste a table into", "- first\n\nlast");
+    keys.styled = await add("A description to paste styled text into", "start");
     keys.carriageReturn = await add("A list item with a carriage return", "- a\rb");
     keys.separator = await add("A list item starting with a line separator", "- \u2028a");
     for (const note of (await vault.listScratch()).notes) await vault.removeScratch(note.id);
@@ -377,6 +378,61 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
         text ===
         "- first, A B\n- C D\n\nlast, one\n\nName Age\n\nAnn **4**1\n\nBob Roe x\ny\n\nending\n\nside\n\n" +
           "## Title\n\ntext\n\nin ner\n\nright",
+    );
+  });
+
+  test("bold and italic that pasted HTML sets by style are kept, and so is a style that turns them off", async () => {
+    await openItem(page, keys.styled);
+    await edit();
+    const editor = surface(section());
+    /** Pastes after the last paragraph's text, and waits for the file's words to be on screen. */
+    const paste = async (html: string, last: string): Promise<void> => {
+      await pasteInto(editor.locator(":scope > p").last(), { html });
+      await eventually("the pasted text", () => editor.locator("p").last().innerText(), (text) => text === last);
+    };
+
+    // As Google Docs copies: all of it in a <b> that is not bold, each run a span.
+    await paste(
+      '<meta charset="utf-8"><b style="font-weight:normal;" id="docs-internal-guid-0">' +
+        '<p dir="ltr" style="line-height:1.38"><span style="font-weight:400;font-style:normal">, plain </span>' +
+        '<span style="font-weight:700;font-style:normal">heavy</span><span style="font-weight:400"> </span>' +
+        '<span style="font-weight:400;font-style:italic">slanted</span></p>\n' +
+        '<h2 style="font-weight:700"><span style="font-weight:400">Title</span></h2>' +
+        '<ul><li style="font-weight:400"><p><span style="font-weight:700;font-style:italic">both</span> item</p></li></ul>' +
+        "<p><span>docs</span></p></b>",
+      "docs",
+    );
+
+    // Turned off inside a tag and inside a style; the shorthand; and a heading,
+    // which is not stressed for being heavy.
+    await paste(
+      "<p>: </p><p><strong>on <span style='font-weight: normal'>off</span> on</strong> " +
+        "<em>on <span style='font-style:normal'>off</span></em></p>" +
+        "<div style='font-weight:bold'>\n<p>all <span style='font-weight:400'>but</span> this</p>\n</div>" +
+        "<h3 style='font-weight:600'>Heavy</h3>" +
+        "<p style='font:italic bold 12px/1.5 Arial'>short</p><p>tags</p>",
+      "tags",
+    );
+
+    // By the cell, by Word's paragraph in it, by the row, and off again.
+    await paste(
+      "<p>: </p><table>\n<tr>\n<th style='font-weight:700'>Name</th>\n<td><p style='font-style:italic'>Age</p></td>\n</tr>\n" +
+        "<tr style='FONT-WEIGHT:BOLD'>\n<td>Ann</td>\n<td style='font-weight:400'>41</td>\n</tr>\n</table><p>end</p>",
+      "end",
+    );
+
+    // Text that is both is both on screen. The file has one mark for a piece of
+    // text, and keeps the bold.
+    assert.deepEqual(await editor.locator("strong em, em strong").allInnerTexts(), ["both", "short"]);
+    await page.keyboard.press("Control+Enter");
+    await eventually(
+      "the pasted styles on disk",
+      async () => (await onDisk(keys.styled)).description,
+      (text) =>
+        text ===
+        "start, plain **heavy** *slanted*\n\n## Title\n\n- **both** item\n\ndocs:\n\n" +
+          "**on** off **on** *on* off\n\n**all** but **this**\n\n### Heavy\n\n**short**\n\ntags:\n\n" +
+          "**Name** *Age*\n\n**Ann** 41\n\nend",
     );
   });
 
