@@ -47,7 +47,7 @@ describe("a repository git cannot read says why", { concurrency: 1 }, () => {
     assert.equal(await banner().getByRole("button").count(), 0, "nothing to click");
     assert.equal(await harness.page.getByRole("button", { name: "Turn on history" }).count(), 0);
 
-    const title = await harness.page.getByText("history off").getAttribute("title");
+    const title = await harness.page.getByText("history unreadable").getAttribute("title");
     assert.ok(title?.startsWith(CANNOT_READ), title ?? "no tooltip");
     assert.match(title!, reason);
   };

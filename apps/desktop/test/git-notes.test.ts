@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import type { GitStatus } from "todo-vault";
-import { emptyLog, gitTitle, notRecording } from "../src/renderer/src/git-notes.js";
+import { emptyLog, gitLabel, gitTitle, notRecording } from "../src/renderer/src/git-notes.js";
 
 const lastCommit = { hash: "1111111", subject: "A change", at: "2026-12-26T12:00:05+01:00" };
 const healthy: GitStatus = {
@@ -28,6 +28,7 @@ describe("a repository git cannot read", () => {
   ];
   for (const [name, git] of faults) {
     test(`${name}: gives git's reason, and leaves the log to be shown`, () => {
+      assert.equal(gitLabel(git), "history unreadable");
       assert.equal(gitTitle(git), SAID);
       assert.equal(notRecording(git), null);
       assert.equal(emptyLog(git), SAID);
@@ -36,6 +37,15 @@ describe("a repository git cannot read", () => {
 });
 
 describe("without a fault", () => {
+  test("the sidebar says whether writes are being committed", () => {
+    assert.equal(gitLabel(healthy), "history on");
+    assert.equal(gitLabel(unhealthy), "history off");
+    assert.equal(gitLabel({ ...unhealthy, lastError: "index.lock is held" }), "history off");
+    assert.equal(gitLabel({ ...unhealthy, isRepo: false }), "history off");
+    assert.equal(gitLabel({ ...unhealthy, ignored: true }), "history off");
+    assert.equal(gitLabel({ ...unhealthy, gitAvailable: false, isRepo: false }), "history off");
+  });
+
   test("the tooltip says where commits go, or why the last one failed", () => {
     assert.equal(gitTitle(healthy), "Every write is committed to C:/vault");
     assert.equal(gitTitle({ ...unhealthy, lastError: "index.lock is held" }), "index.lock is held");
