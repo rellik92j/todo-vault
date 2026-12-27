@@ -423,7 +423,7 @@ test("a move and a rename refuse rather than write a copy's text over a file tha
   await fs.copyFile(itemFile(vault, "OPS-1.md"), itemFile(vault, "Copy of OPS-1.md"));
   await fs.writeFile(itemFile(vault, "OPS-1.md"), BROKEN);
   const expected = [
-    /^items\/Copy of OPS-1\.md: it declares key: OPS-1, so rename it to OPS-1\.md, or delete it if items\/OPS-1\.md is/m,
+    /^items\/Copy of OPS-1\.md: it declares key: OPS-1, and items\/OPS-1\.md is named for it, so keep only one$/m,
     /^items\/OPS-1\.md: Frontmatter is not valid YAML/m,
   ];
   await refuses(vault, () => vault.moveItemsToProject("ACME-1", "OPS"), ...expected);
@@ -603,10 +603,30 @@ test("a refusal for a readable second file says what to do with it, and that wor
     vault = await twoProjects();
     await fs.copyFile(itemFile(vault, "ACME-1.md"), itemFile(vault, "Copy of ACME-1.md"));
     await edit(vault, "ACME-1.md", "key: ACME-1", "key: ACME-9");
-    await refuses(vault, () => run(vault), /^items\/Copy of ACME-1\.md: .* rename it to ACME-1\.md once items\/ACME-1\.md is out of the way$/m);
+    await refuses(vault, () => run(vault), /^items\/Copy of ACME-1\.md: .* rename it to ACME-1\.md once items\/ACME-1\.md has been moved out of items\/$/m);
     await fs.rename(itemFile(vault, "ACME-1.md"), itemFile(vault, "ACME-9.md"));
     await fs.rename(itemFile(vault, "Copy of ACME-1.md"), itemFile(vault, "ACME-1.md"));
     await run(vault);
+  }
+});
+
+test("a re-key says when the name a file should have is taken, so that following it loses no text", async () => {
+  for (const [, rekey] of rekeys) {
+    // OPS-1 refers to the item, and is read from a file with another name.
+    const vault = await twoProjects();
+    await edit(vault, "OPS-1.md", "type: task", "type: task\ndependsOn: [ACME-1]");
+    await fs.copyFile(itemFile(vault, "OPS-1.md"), itemFile(vault, "ZZZ.md"));
+    await refuses(vault, () => rekey(vault), /^items\/ZZZ\.md: it declares key: OPS-1, as items\/OPS-1\.md does, so keep only one$/m);
+
+    // OPS-1.md is another item's.
+    await edit(vault, "OPS-1.md", "key: OPS-1", "key: OPS-9");
+    await edit(vault, "OPS-1.md", "dependsOn: [ACME-1]", "dependsOn: []");
+    await refuses(vault, () => rekey(vault), /^items\/ZZZ\.md: .* rename it to OPS-1\.md once items\/OPS-1\.md has been moved out of items\/$/m);
+    await fs.rename(itemFile(vault, "OPS-1.md"), path.join(vault.root, "aside.md"));
+    await fs.rename(itemFile(vault, "ZZZ.md"), itemFile(vault, "OPS-1.md"));
+    await fs.rename(path.join(vault.root, "aside.md"), itemFile(vault, "OPS-9.md"));
+    await rekey(vault);
+    assert.deepEqual([vault.hasItem("OPS-1"), vault.hasItem("OPS-9")], [true, true]);
   }
 });
 

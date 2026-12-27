@@ -6286,6 +6286,12 @@ refusal says which of the two is wrong, since "try again if another program has 
 file open" is no help for one. The refusals for several files no longer say to
 rename them: a second file for a key still has the key under any name.
 
+**No advice to rename a file onto a name that is taken.** Following it replaces the
+other file without a word, and the text that is lost was in no commit if someone
+had just edited it. `inTheWay` is asked before any message says "rename it to".
+A refused delete says to move the wrong file out first, not to rename it, since two
+files with each other's keys cannot both be renamed in place.
+
 **One that never loaded** is still refused as a target, neighbour or parent. Its
 name is all there is to say it is an item. The error names the file rather than
 calling the key unknown.

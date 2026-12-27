@@ -1628,7 +1628,7 @@ server.registerTool(
 
 Refuses when the item has children, rather than orphaning them — the error lists them. Pass cascade to trash the whole subtree together.
 
-Also refuses, with cascade or without, while an item file that cannot be read could be a child of an item being trashed. The error names the files, at most ten; fix those first.
+Also refuses, with cascade or without, while an item file that cannot be read could be a child of an item being trashed. The error names the files, at most ten; fix those first. The same goes when the file named for an item being trashed cannot be read or holds another item; the error names that file.
 
 Items elsewhere that link to this one are reported in danglingBacklinks. Their links are left alone rather than silently edited; mention them when reporting the result.
 

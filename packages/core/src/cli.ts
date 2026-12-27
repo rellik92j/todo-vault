@@ -253,7 +253,8 @@ function columnIndex(headers: string[], candidates: string[]): number {
  *
  * A row that cannot be recorded does not stop the rest, and its line says why.
  * Without the report nobody could tell which rows were done (TV-131). `failed`
- * counts the ones whose item has a file, so that something has to be done.
+ * counts them, but not the rows that name no item. A dry run reads the same
+ * files a write would, so it fails the same rows.
  */
 async function recordImport(
   vault: Vault,
@@ -286,12 +287,16 @@ async function recordImport(
       lines.push(`  not recorded: ${localKey} -> ${jiraKey}: ${err instanceof Error ? err.message : String(err)}`);
     };
 
-    let item: Item;
+    let item: Item | undefined;
     try {
-      item = vault.getItem(localKey);
+      item = await vault.readItemNow(localKey);
     } catch (err) {
-      const hasFile = await fs.access(path.join(vault.itemsDir, `${localKey}.md`)).then(() => true, () => false);
-      if (hasFile) notRecorded(err);
+      notRecorded(err);
+      continue;
+    }
+    if (!item) {
+      // Loaded, but from a file with another name, which no write goes to.
+      if (vault.hasItem(localKey)) notRecorded(`there is no items/${localKey}.md`);
       else lines.push(`  skip ${localKey}: no such item in this vault`);
       continue;
     }

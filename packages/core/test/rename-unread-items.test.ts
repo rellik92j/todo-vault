@@ -277,7 +277,7 @@ test("where case counts, a move or rename names the second file of an item it ha
   const text = await fs.readFile(path.join(items, "OPS-1.md"), "utf8");
   await fs.writeFile(path.join(items, "ops-1.md"), text.replace("summary: Outside", "summary: Other"));
   const before = await filesOf(vault);
-  const expected = /^items\/ops-1\.md: it declares key: OPS-1, so rename it to OPS-1\.md, or delete it/m;
+  const expected = /^items\/ops-1\.md: it declares key: OPS-1, as items\/OPS-1\.md does, so keep only one$/m;
   await assert.rejects(vault.renameProject("ACME", "NEW"), expected);
   await assert.rejects(vault.moveItemsToProject("ACME-1", "OPS"), expected);
   assert.deepEqual(await filesOf(vault), before);
@@ -293,7 +293,7 @@ test("where case counts, so does one beside an upper-case file that cannot be re
     await assert.rejects(op(), (err: Error) => {
       assert.match(err.message, /and nothing was changed\. 2 file\(s\)/);
       assert.match(err.message, /^items\/OPS-1\.md: Frontmatter is not valid YAML/m);
-      assert.match(err.message, /^items\/ops-1\.md: it declares key: OPS-1, so rename it to OPS-1\.md/m);
+      assert.match(err.message, /^items\/ops-1\.md: it declares key: OPS-1, and items\/OPS-1\.md is named for it, so keep only one$/m);
       return true;
     });
     assert.deepEqual(await filesOf(vault), before);

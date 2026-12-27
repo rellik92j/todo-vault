@@ -1228,10 +1228,16 @@ export class Vault {
     const own = this.writing.getStore()?.unread.get(key);
     const source = this.itemFiles.declaring.get(key)?.at(-1);
     if (own?.declares && source) {
+      // Moved out first, not renamed: `source` can have the name it should get.
+      const { second, named, taken } = this.inTheWay(own.name, own.declares, source);
+      const inTheWay = second ?? named ?? taken;
       throw new VaultError(
         `${asked} was not trashed, and nothing was changed. items/${own.name} declares key: ${own.declares}, and ${key} ` +
-          `was read from items/${source}. First rename items/${own.name} to ${own.declares}.md, or move it out of items/, ` +
-          `and then rename items/${source} to ${key}.md.`,
+          `was read from items/${source}. First move items/${own.name} out of items/, then rename items/${source} to ${key}.md. ` +
+          (inTheWay
+            ? `Do not put the first back as ${own.declares}.md while items/${inTheWay} is there` +
+              (second ? `, which declares key: ${own.declares} too: keep only one of the two.` : ".")
+            : `Then put the first back as ${own.declares}.md.`),
       );
     }
     return this.itemToWrite(key);
@@ -1279,6 +1285,18 @@ export class Vault {
       );
     }
     return item;
+  }
+
+  /**
+   * The item as its own file has it now, for a caller that wants to know what a
+   * write would find, such as a dry run. `undefined` when it has no such file.
+   * Throws the write's own refusal for a file that cannot be read or declares
+   * another key. Changes nothing, the index included.
+   */
+  async readItemNow(key: string): Promise<Item | undefined> {
+    const now = (await this.readItemFiles([key])).get(key);
+    if (now instanceof UnreadFile) throw notWritable(key, now);
+    return now ?? undefined;
   }
 
   hasItem(key: string): boolean {
@@ -2933,11 +2951,15 @@ export class Vault {
       // below would replace it (TV-127).
       const live = (await this.readItemFiles([frontmatter.key])).get(frontmatter.key);
       if (live instanceof UnreadFile) {
+        const { second, named, taken } = live.declares ? this.inTheWay(live.name, live.declares) : {};
+        const canRename = live.declares && !(second ?? named ?? taken);
         throw new VaultError(
           `${file} was not restored, and nothing was changed. There is already a file named for ${frontmatter.key}, ` +
             `which ${live.problem}. ` +
-            (live.declares ? "Rename it to that key" : "Fix it if it is the one to keep") +
-            `, or move it out of items/ first: ${live.line}`,
+            (canRename ? `Rename it to ${live.declares}.md, or move it out of items/, first` : "Move it out of items/ first") +
+            (live.declares ? "" : ", or fix it if it is the one to keep") +
+            `: ${live.line}` +
+            (second ? `, as items/${second} does, so keep only one of those two` : ""),
         );
       }
       if (live) {
@@ -3691,7 +3713,7 @@ export class Vault {
       if (!refers || source === undefined || source === `${item.key}.md`) continue;
       const sameName = [...names, ...unread.map((u) => u.name)].filter((name) => fileKey(name) === item.key);
       if (fileKey(source) === item.key && sameName.length === 1) continue;
-      left.push(`items/${source}: it declares key: ${item.key}, so rename it to ${item.key}.md, or delete it if items/${item.key}.md is the one to keep`);
+      left.push(this.strayLine(source, item.key));
       left.push(...unread.filter((u) => fileKey(u.name) === item.key).map((u) => u.line));
     }
 
@@ -3721,20 +3743,37 @@ export class Vault {
     return names.filter((name) => (names.length > 1 ? name !== `${key}.md` : fileKey(name) !== key));
   }
 
-  /** The line for one of those files, with what to do. Renaming one is no help while another file has the key too. */
+  /** The line for a file that is not its item's own, with what to do. */
   private strayLine(name: string, key: string): string {
-    const others = (this.itemFiles.declaring.get(key) ?? []).filter((other) => other !== name);
-    const other = others.find((n) => n === `${key}.md`) ?? others.at(-1);
-    if (other) return `items/${name}: it declares key: ${key}, as items/${other} does, so keep only one`;
-    // A broken file, or another item's, can have the name this one should have.
-    const isOwn = (n: string) => fileKey(n) === key;
-    const unread = this.itemFiles.unread.find((u) => isOwn(u.name));
-    if (unread) return `items/${name}: it declares key: ${key}, and items/${unread.name} is named for it, so keep only one`;
-    const taken = [...this.itemFiles.declaring.values()].flat().find(isOwn);
+    const { second, named, taken } = this.inTheWay(name, key);
+    const line = `items/${name}: it declares key: ${key}`;
+    if (second) return `${line}, as items/${second} does, so keep only one`;
+    if (named) return `${line}, and items/${named} is named for it, so keep only one`;
     return (
-      `items/${name}: it declares key: ${key}, so correct the key, or rename it to ${key}.md` +
-      (taken ? ` once items/${taken} is out of the way` : "")
+      `${line}, so correct the key, or rename it to ${key}.md` +
+      (taken ? ` once items/${taken} has been moved out of items/` : "")
     );
+  }
+
+  /**
+   * What stops `items/<name>`, which declares `key`, from being renamed to
+   * `<key>.md`, or nothing. Advice to rename a file has to ask this first, since
+   * following it would destroy what already has the name (TV-131). `gone` is a
+   * file that an earlier step of the advice takes away.
+   *
+   * - `second`: another file that declares the key.
+   * - `named`: a file with that name that cannot be read, so likely the same item.
+   * - `taken`: a file with that name that is another item's.
+   */
+  private inTheWay(name: string, key: string, gone?: string): { second?: string; named?: string; taken?: string } {
+    const { declaring, unread } = this.itemFiles;
+    const isThere = (other: string) => other !== name && other !== gone;
+    const hasName = (other: string) => isThere(other) && fileKey(other) === key;
+    const others = (declaring.get(key) ?? []).filter(isThere);
+    if (others.length) return { second: others.find((other) => other === `${key}.md`) ?? others.at(-1) };
+    const named = unread.find((file) => hasName(file.name))?.name;
+    if (named) return { named };
+    return { taken: [...declaring.values()].flat().find(hasName) };
   }
 
   /**

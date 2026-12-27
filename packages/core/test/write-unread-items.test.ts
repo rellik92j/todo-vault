@@ -332,8 +332,8 @@ test("deleting an item loaded from a copy does not trash another item's file", a
       assert.equal(
         err.message,
         `${asked} was not trashed, and nothing was changed. items/ACME-1.md declares key: ACME-9, and ACME-1 was read from ` +
-          "items/Copy of ACME-1.md. First rename items/ACME-1.md to ACME-9.md, or move it out of items/, " +
-          "and then rename items/Copy of ACME-1.md to ACME-1.md.",
+          "items/Copy of ACME-1.md. First move items/ACME-1.md out of items/, then rename items/Copy of ACME-1.md to ACME-1.md. " +
+          "Then put the first back as ACME-9.md.",
       );
       return true;
     });
@@ -358,7 +358,7 @@ test("a file that declares another key is not said to be unreadable or busy", as
     [() => vault.addComments(["ACME-3", "ACME-1"], "Hello"), /The file of 1 item\(s\) declares another key\. Fix that first:\n/],
     [() => vault.addLink("ACME-3", { type: "item", target: "ACME-2" }), /ACME-2, whose file declares another key \(items\/ACME-2\.md: it declares key: ACME-8\)/],
     [() => vault.moveItem("ACME-3", { after: "ACME-2" }), /because the file with that name declares another key: items\/ACME-2\.md/],
-    [() => vault.restoreItem(path.basename(trashedTo)), /named for ACME-2, which declares another key\. Rename it to that key, or move it out of items\/ first: /],
+    [() => vault.restoreItem(path.basename(trashedTo)), /named for ACME-2, which declares another key\. Rename it to ACME-8\.md, or move it out of items\/, first: /],
   ];
   for (const [refusal, says] of refusals) {
     await assert.rejects(refusal(), (err: Error) => {
@@ -383,4 +383,87 @@ test("a file that was broken at the last load and is gone now is no such item", 
     assert.doesNotMatch(err.message, /be read/);
     return true;
   });
+});
+
+const TAKEN: Array<[string, (vault: Vault) => Promise<{ source: string; key: string; back: RegExp; free: boolean }>]> = [
+  [
+    "another file declares its key",
+    async (vault) => {
+      const own = itemFile(vault, "ACME-1.md");
+      await fs.copyFile(own, itemFile(vault, "Copy of ACME-1.md"));
+      await fs.writeFile(own, (await fs.readFile(own, "utf8")).replace("key: ACME-1", "key: ACME-3"));
+      return {
+        source: "Copy of ACME-1.md",
+        key: "ACME-3",
+        back: /Do not put the first back as ACME-3\.md while items\/ACME-3\.md is there, which declares key: ACME-3 too: keep only one of the two\.$/,
+        free: false,
+      };
+    },
+  ],
+  [
+    "the two have each other's keys",
+    async (vault) => {
+      const [one, two] = [itemFile(vault, "ACME-1.md"), itemFile(vault, "ACME-2.md")];
+      await fs.rename(one, path.join(vault.root, "tmp.md"));
+      await fs.rename(two, one);
+      await fs.rename(path.join(vault.root, "tmp.md"), two);
+      return { source: "ACME-2.md", key: "ACME-2", back: /Then put the first back as ACME-2\.md\.$/, free: true };
+    },
+  ],
+  [
+    "a third item's file has its name",
+    async (vault) => {
+      const own = itemFile(vault, "ACME-1.md");
+      await fs.copyFile(own, itemFile(vault, "Copy of ACME-1.md"));
+      await fs.writeFile(own, (await fs.readFile(own, "utf8")).replace("key: ACME-1", "key: ACME-3"));
+      const third = itemFile(vault, "ACME-3.md");
+      await fs.writeFile(third, (await fs.readFile(third, "utf8")).replace("key: ACME-3", "key: ACME-9"));
+      return { source: "Copy of ACME-1.md", key: "ACME-3", back: /Do not put the first back as ACME-3\.md while items\/ACME-3\.md is there\.$/, free: false };
+    },
+  ],
+];
+
+for (const [what, make] of TAKEN) {
+  test(`following a refused delete loses no text when ${what}`, async () => {
+    const vault = await vaultOf();
+    const { source, key, back, free } = await make(vault);
+    const texts = Object.values(await filesOf(vault)).sort();
+    await assert.rejects(vault.deleteItem("ACME-1"), (err: Error) => {
+      assert.ok(err.message.includes(`First move items/ACME-1.md out of items/, then rename items/${source} to ACME-1.md. `), err.message);
+      assert.match(err.message, back);
+      return true;
+    });
+    const aside = path.join(vault.root, "aside.md");
+    await fs.rename(itemFile(vault, "ACME-1.md"), aside);
+    await fs.rename(itemFile(vault, source), itemFile(vault, "ACME-1.md"));
+    if (free) await fs.rename(aside, itemFile(vault, `${key}.md`));
+    assert.deepEqual(Object.values(await filesOf(vault)).sort(), texts);
+    await vault.deleteItem("ACME-1");
+    await vault.load();
+    assert.equal(vault.hasItem("ACME-1"), false);
+    if (free) assert.equal(vault.getItem(key).summary, "Two");
+  });
+}
+
+test("a refused restore does not say to rename a file onto another one", async () => {
+  const vault = await vaultOf();
+  const [{ trashedTo }] = await vault.deleteItem("ACME-2");
+  const text = (await fs.readFile(itemFile(vault, "ACME-3.md"), "utf8")).replace("summary: Three", "summary: Another");
+  await fs.writeFile(itemFile(vault, "ACME-2.md"), text);
+  await assert.rejects(vault.restoreItem(path.basename(trashedTo)), (err: Error) => {
+    assert.match(err.message, /another key\. Move it out of items\/ first: items\/ACME-2\.md: it declares key: ACME-3, as items\/ACME-3\.md does, so keep only one of those two$/);
+    assert.doesNotMatch(err.message, /[Rr]ename/);
+    return true;
+  });
+  // A third item's file with that name is no better.
+  const third = itemFile(vault, "ACME-3.md");
+  await fs.writeFile(third, (await fs.readFile(third, "utf8")).replace("key: ACME-3", "key: ACME-9"));
+  await assert.rejects(vault.restoreItem(path.basename(trashedTo)), (err: Error) => {
+    assert.match(err.message, /another key\. Move it out of items\/ first: items\/ACME-2\.md: it declares key: ACME-3$/);
+    return true;
+  });
+  const texts = Object.values(await filesOf(vault)).sort();
+  await fs.rename(itemFile(vault, "ACME-2.md"), path.join(vault.root, "aside.md"));
+  assert.equal((await vault.restoreItem(path.basename(trashedTo))).summary, "Two");
+  assert.deepEqual(Object.values(await filesOf(vault)).sort(), texts);
 });

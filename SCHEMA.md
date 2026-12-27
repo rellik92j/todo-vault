@@ -877,7 +877,7 @@ extension, and the CLI. The defences:
   another file, since its own file would go instead (TV-131). A write that
   re-reads only the items it names tries a file that another program holds open
   again for under a second first, and so does a restore for the file in the
-  item's place. The writes that read the whole folder do not, and refuse at once:
+  item's place, though not for its parent's file, for which it refuses at once. The writes that read the whole folder do not, and refuse at once:
   trashing an item, hiding, renaming or deleting a project, and moving an item to
   another project. A bulk update skips such an item with that reason and
   writes the rest. A comment on several items adds none. Restoring an item from
