@@ -68,6 +68,43 @@ export const SHORTCUTS: readonly Shortcut[] = [
   { keys: ["?"], label: "This help", group: "Vault" },
 ];
 
+/** Anything `matches` can be asked of. An `Element` in the app. */
+interface Matches {
+  matches(selector: string): boolean;
+}
+
+/**
+ * The controls each of these keys presses when they have the focus. A link is
+ * missing from Space because Space does nothing to one. Checkboxes and selects
+ * are missing because isTypingTarget already leaves every key to them.
+ */
+const PRESSED_BY: Readonly<Record<string, string>> = {
+  Enter: "button, summary, a[href], [role=button]",
+  " ": "button, summary, [role=button]",
+};
+
+/**
+ * Whether this key presses the control that has the focus, in which case it is
+ * not a shortcut: the handler must neither act on it nor cancel it.
+ */
+export function pressesFocused(key: string, focused: Matches | null): boolean {
+  const selector = PRESSED_BY[key];
+  return selector !== undefined && Boolean(focused?.matches(selector));
+}
+
+const TO_THE_LIST = ["j", "k", "ArrowDown", "ArrowUp", "1", "2", "3", "4", "5", "6"];
+
+/**
+ * Whether this key takes the user from the focused control to the list.
+ *
+ * A mouse click leaves the focus on the button it pressed. Without letting go
+ * of it here, Enter after `j` would press that button again rather than open
+ * the item `j` just highlighted.
+ */
+export function movesToList(key: string, view: string): boolean {
+  return TO_THE_LIST.includes(key) || (view === "backlog" && (key === "J" || key === "K"));
+}
+
 /**
  * Whether the event's target is a text-entry surface.
  *

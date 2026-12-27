@@ -504,6 +504,15 @@ function DraggableCard({
       className={isDragging ? "card-placeholder" : undefined}
       data-item-key={item.key}
       onClick={() => onSelect(item.key)}
+      // dnd-kit makes this div a focusable role=button, and a browser only
+      // presses real buttons. App's handler leaves both keys to whatever has
+      // the focus, so the card that has it is the one that opens.
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        event.preventDefault();
+        onSelect(item.key);
+      }}
     >
       <Card item={item} selected={selected} />
     </div>

@@ -30,7 +30,7 @@ import { APP_NAME } from "@shared/app-name";
 import { ShortcutHelp } from "./ShortcutHelp";
 import { ClaudeSettings } from "./ClaudeSettings";
 import { JiraSettings } from "./JiraSettings";
-import { isTypingTarget } from "./shortcuts";
+import { isTypingTarget, movesToList, pressesFocused } from "./shortcuts";
 import { backlogOrder, boardLanes, visibleBoardStatuses } from "todo-vault/ordering";
 import { monthGrid, stepMonth } from "./calendar";
 import { rangeBetween } from "./selection";
@@ -954,6 +954,12 @@ function Workspace({
       }
 
       if (typing || !plain || overlaid) return;
+
+      // Before both switches below, so no view can take the key from a button.
+      const focused = event.target instanceof HTMLElement ? event.target : null;
+      if (pressesFocused(event.key, focused)) return;
+      // Tab still carries on from where the focus was.
+      if (movesToList(event.key, view)) focused?.blur();
 
       // Shift+N jots a note from any view: the sidebar's box, or on the Scratch
       // page its own. A bare key like the others, so the typing guard above
