@@ -135,8 +135,61 @@ function splitAround(holder: Element, inner: Element, content: Iterable<globalTh
   if (!holder.textContent?.trim()) holder.remove();
 }
 
+/** What ProseMirror's parser starts a line for. A row and a cell are not among them. */
+const BLOCKS =
+  "address, article, aside, blockquote, dd, div, dl, fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, " +
+  "h6, header, hgroup, hr, li, ol, output, p, pre, section, table, ul";
+
+/** What `el` holds, moved into a new `tag`. */
+function contentIn(tag: string, el: Element): Element {
+  const copy = el.ownerDocument.createElement(tag);
+  copy.append(...el.childNodes);
+  return copy;
+}
+
 /**
- * Pasted HTML with its lists and quotes made flat.
+ * Whether a cell is one line, taking off any paragraph around the whole of it,
+ * which is how Word writes every cell.
+ */
+function isOneLine(cell: Element): boolean {
+  const words = cell.textContent?.trim();
+  const blocks = [...cell.querySelectorAll(BLOCKS)];
+  if (!blocks.every((block) => block.matches("p, div") && ["", words].includes(block.textContent?.trim()))) return false;
+  for (const block of blocks) block.replaceWith(block.textContent?.trim() ? contentIn("span", block) : " ");
+  return true;
+}
+
+/**
+ * Makes a table row a line, with a space between its cells (TV-145).
+ *
+ * The editor has no table, and joined every cell and row into one word. A cell
+ * of several lines, or one that holds a list or another table, keeps its own
+ * lines: a page or a mail laid out with a table is all in such cells. An empty
+ * cell leaves nothing. It all stays in one cell of the row, because a paragraph
+ * directly in a row would be moved out of the table when the HTML is read again.
+ */
+function rowAsLine(row: HTMLTableRowElement): void {
+  const lines: Element[] = [];
+  let line: Element | null = null;
+  for (const cell of [...row.cells]) {
+    if (!cell.textContent?.trim()) continue;
+    if (!isOneLine(cell)) {
+      lines.push(contentIn("div", cell));
+      line = null;
+    } else if (line) {
+      line.append(" ", contentIn("span", cell));
+    } else {
+      line = row.ownerDocument.createElement("p");
+      line.append(contentIn("span", cell));
+      lines.push(line);
+    }
+  }
+  row.replaceChildren();
+  if (lines.length) row.insertCell().append(...lines);
+}
+
+/**
+ * Pasted HTML with its lists and quotes made flat, and its tables made lines.
  *
  * ProseMirror loses no words on this schema, but it closes a list at the first
  * thing the list cannot hold and starts a new one for what follows: a nested
@@ -147,8 +200,10 @@ function splitAround(holder: Element, inner: Element, content: Iterable<globalTh
  */
 export function flattenPastedHtml(html: string): string {
   const { body } = new DOMParser().parseFromString(html, "text/html");
+  const rows = body.querySelectorAll("tr");
+  rows.forEach(rowAsLine);
   const lists = body.querySelectorAll(NESTED_LIST);
-  // Outermost first, in both passes, so that each is one step from flat.
+  // Outermost first, in both of these passes, so that each is one step from flat.
   for (const list of lists) {
     const item = list.parentElement?.closest("li");
     if (item) splitAround(item, list, [...list.childNodes]);
@@ -160,7 +215,7 @@ export function flattenPastedHtml(html: string): string {
     if (holder) splitAround(holder, block, [block]);
   }
   // Untouched, it goes through as it came.
-  if (!lists.length && !blocks.length) return html;
+  if (!rows.length && !lists.length && !blocks.length) return html;
   // Another ProseMirror editor's note of how deep the copy began and ended,
   // which is no longer true.
   body.querySelectorAll("[data-pm-slice]").forEach((el) => el.removeAttribute("data-pm-slice"));

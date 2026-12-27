@@ -6,7 +6,9 @@
  * Two promises. Opening text and leaving it changes nothing: text the loaded
  * editor would alter gets the markdown box instead. And a list on screen is as
  * flat as the file keeps it (TV-135): Tab leaves the editor rather than nesting,
- * and a nested list that is pasted comes in with one level and every word.
+ * and a nested list that is pasted comes in with one level and every word. A
+ * pasted table, which the editor has no node for, comes in as a line for each row
+ * (TV-145).
  *
  * The pastes are real, so the clipboard's text is read first and put back at the
  * end, as in scratch-paste.e2e.mts. An image or files on it would be lost.
@@ -45,7 +47,7 @@ const NOTE = /Editing as markdown/;
 describe("the description editor, driven end to end", { concurrency: 1 }, () => {
   let harness: Harness;
   let page: Page;
-  const keys = { ordinary: "", altered: "", list: "", paste: "", carriageReturn: "", separator: "" };
+  const keys = { ordinary: "", altered: "", list: "", paste: "", table: "", carriageReturn: "", separator: "" };
   let savedClipboard = "";
 
   const section = (): Locator =>
@@ -111,7 +113,7 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
   };
   const TYPED = "- alpha\n- beta\n- gamma";
 
-  /** Pastes at the end of a list item: HTML as copied from a page, or plain text. */
+  /** Pastes at the end of a list item or a paragraph: HTML as copied from a page, or plain text. */
   const pasteInto = async (item: Locator, data: { html: string } | { text: string }): Promise<void> => {
     await item.click();
     await page.keyboard.press("End");
@@ -132,6 +134,7 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
     keys.altered = await add("A description the editor would alter", ALTERED);
     keys.list = await add("A description with a list", LIST);
     keys.paste = await add("A description to paste into", LIST);
+    keys.table = await add("A description to paste a table into", "- first\n\nlast");
     keys.carriageReturn = await add("A list item with a carriage return", "- a\rb");
     keys.separator = await add("A list item starting with a line separator", "- \u2028a");
     for (const note of (await vault.listScratch()).notes) await vault.removeScratch(note.id);
@@ -310,6 +313,51 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
         text ===
         "- first: five\n- six\n- seven\n- second: one\n- two\n- three\n- four\n- third: run\n\n" +
           "```\nnpm i\nnpm test\n```\n\n1. wait\n2. done",
+    );
+  });
+
+  test("a pasted table is a line for each row, with a space between its cells", async () => {
+    await openItem(page, keys.table);
+    await edit();
+    const editor = surface(section());
+    const blocks = (): Promise<string[]> => editor.locator("p, h2").allInnerTexts();
+    const pasted = (what: string, wanted: string[]): Promise<string[]> =>
+      eventually(what, blocks, (texts) => JSON.stringify(texts) === JSON.stringify(wanted));
+
+    // In a list each row is an item, as each pasted line is.
+    await pasteInto(editor.locator("li", { hasText: "first" }), {
+      html: "<table><tr><td>, A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>",
+    });
+    await pasted("an item for each row", ["first, A B", "C D", "last"]);
+    assert.equal(await editor.locator("li").count(), 2);
+
+    // Word's paragraph in every cell, bold kept; an empty cell and an empty row;
+    // and a line break inside a cell.
+    await pasteInto(editor.locator(":scope > p", { hasText: "last" }), {
+      html:
+        "<p>, one</p>\n<table>\n<thead><tr>\n<th>Name</th>\n<th>Age</th>\n</tr></thead>\n<tbody>" +
+        "<tr><td><p>Ann</p></td><td><p><b>4</b>1</p></td></tr>\n<tr><td>&nbsp;</td><td></td></tr>" +
+        "<tr><td>Bob<p></p>Roe</td><td></td><td>x<br>y</td></tr></tbody></table><p>end</p>",
+    });
+    await pasted("a line for each row", ["first, A B", "C D", "last, one", "Name Age", "Ann 41", "Bob Roe x\ny", "end"]);
+
+    // A layout table: the cell with lines of its own keeps them.
+    await pasteInto(editor.locator(":scope > p", { hasText: "end" }), {
+      html:
+        "<p>ing</p><table><tr><td>side</td><td><h2>Title</h2><p>text</p>" +
+        "<table><tr><td>in</td><td>ner</td></tr></table></td><td>right</td></tr></table>",
+    });
+    const all = ["first, A B", "C D", "last, one", "Name Age", "Ann 41", "Bob Roe x\ny"];
+    await pasted("the layout's own lines", [...all, "ending", "side", "Title", "text", "in ner", "right"]);
+
+    await page.keyboard.press("Control+Enter");
+    await eventually(
+      "the pasted tables on disk",
+      async () => (await onDisk(keys.table)).description,
+      (text) =>
+        text ===
+        "- first, A B\n- C D\n\nlast, one\n\nName Age\n\nAnn **4**1\n\nBob Roe x\ny\n\nending\n\nside\n\n" +
+          "## Title\n\ntext\n\nin ner\n\nright",
     );
   });
 
