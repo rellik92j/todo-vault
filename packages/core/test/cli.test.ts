@@ -607,3 +607,47 @@ test("vault jira record still records an item with the key but no push (TV-182)"
   }
   assert.equal((await Vault.open(dir)).getItem("ACME-1").sync.state, "pushed");
 });
+
+test("vault jira record stamps an item with the key but no hash, so a later edit shows (TV-182)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  const v = await Vault.open(dir);
+  await v.markPushed("ACME-1", "ENG-1");
+  // No build writes this. Skipped, nothing would ever notice an edit to it.
+  const file = path.join(dir, "items", "ACME-1.md");
+  const text = await fs.readFile(file, "utf8");
+  const edited = text.replace(/^ *contentHash: .*\n/m, "");
+  assert.notEqual(edited, text);
+  await fs.writeFile(file, edited);
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-1,ENG-1\n");
+  for (const args of [["--dry"], []]) {
+    assert.match(
+      await vault(["jira", "record", "--from", csv, "--vault", dir, ...args]),
+      /^  ACME-1 -> ENG-1\n\n.*ecord(ed)? 1 item\(s\)/,
+    );
+  }
+  const after = await Vault.open(dir);
+  assert.ok(after.getItem("ACME-1").sync.contentHash);
+  await after.updateItem("ACME-1", { summary: "First, edited" });
+  assert.equal(after.getItem("ACME-1").sync.state, "drifted");
+});
+
+test("vault jira record --dry does not call a repeated row changed when the real run would not (TV-182)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  const v = await Vault.open(dir);
+  await v.markPushed("ACME-1", "ENG-1");
+  await v.updateItem("ACME-1", { summary: "First, edited" });
+  // Edited since its hash was taken, with the Jira key gone: the first row stamps it.
+  const file = path.join(dir, "items", "ACME-1.md");
+  const text = await fs.readFile(file, "utf8");
+  const edited = text.replace(/^ *jiraKey: .*\n/m, "");
+  assert.notEqual(edited, text);
+  await fs.writeFile(file, edited);
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-1,ENG-1\nACME-1,ENG-1\n");
+  const lines = "  ACME-1 -> ENG-1\n  skip ACME-1: already recorded as ENG-1\n\n";
+  const record = ["jira", "record", "--from", csv, "--vault", dir];
+  assert.equal(
+    await vault([...record, "--dry"]),
+    `${lines}Would record 1 item(s). 1 already recorded. Re-run without --dry to write.\n`,
+  );
+  assert.equal(await vault(record), `${lines}Recorded 1 item(s) as pushed. 1 already recorded.\n`);
+});

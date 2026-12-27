@@ -312,9 +312,12 @@ async function recordImport(
     }
     // Stamping again would take the item as it is now for what Jira holds, which
     // hides an edit made since, and would drop the Jira id an API push stored.
-    if (recordedNow.has(localKey) || (recordedAs && (item.sync.state === "pushed" || item.sync.state === "drifted"))) {
+    // With no hash there is nothing to compare with, so that item is stamped.
+    const repeated = recordedNow.has(localKey);
+    const pushedBefore = item.sync.state === "pushed" || item.sync.state === "drifted";
+    if (repeated || (recordedAs && pushedBefore && item.sync.contentHash)) {
       already += 1;
-      const edited = changedSincePush(item) ? ", and changed since, so it still reads as changed" : "";
+      const edited = !repeated && changedSincePush(item) ? ", and changed since, so it still reads as changed" : "";
       lines.push(`  skip ${localKey}: already recorded as ${jiraKey}${edited}`);
       continue;
     }
