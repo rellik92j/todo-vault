@@ -3998,17 +3998,12 @@ export class Vault {
    * - An item that refers to a re-keyed one: it still names the new key.
    *
    * The same is left, and named, by a file that was edited after `fn` wrote or
-   * removed it, since undoing would lose the edit. There are two exceptions. If
-   * the old project file is there again, the rest is still undone, as there is a
-   * project for the items then. If an item's old file is there again and reads
-   * as that item, the new copy is removed and the attachment folder moved back,
-   * and the error says that the copy was removed (TV-125). An old file that is
-   * there again but empty or broken counts as one that could not be put back:
-   * the new copy stays.
+   * removed it, since undoing would lose the edit. Only for the old project
+   * file is the rest still undone, as there is a project for the items then. An
+   * item's old file that is there again with another text is left, and so is the
+   * new copy, since the text may be older or cut off (TV-125).
    *
-   * No item or attachment is lost in any of these, except that an older version
-   * saved over the old file is what stays of it, as it would be without the
-   * re-key. The index is read again
+   * No item or attachment is lost in any of these. The index is read again
    * from disk, so it shows what is there. What is left is committed as an
    * unfinished write (`recorded`). A change that was undone completely leaves
    * nothing to commit.
@@ -4173,6 +4168,14 @@ export class Vault {
       (i) => arriving.has(i.key) && !vacatedPaths.has(this.itemPath(i.key)),
     );
     const claimed = new Set<string>();
+    // How the error describes a new file that is kept: its old file may be there, saved again.
+    const keptAs = (key: string, oldPath: string, second: string, only: string) =>
+      (left: ReadonlyMap<string, Buffer | undefined>) => {
+        const now = left.get(oldPath);
+        return now && declaresKey(now, key)
+          ? `as a second copy of ${key} with its text from before that edit, so compare the two and keep one${second}`
+          : `as the only copy of ${key}${only}`;
+      };
     for (const item of claims) {
       let written: Item;
       try {
@@ -4183,9 +4186,16 @@ export class Vault {
       const { oldKey, oldPath } = homeOf.get(item.key) as { oldKey: string; oldPath: string };
       undo.created(this.itemPath(item.key), itemText(written), {
         keepIfLeft: [oldPath],
-        kept:
-          `as the only copy of ${oldKey}: references between it and other items may name keys ` +
-          "that no longer exist",
+        kept: (left) =>
+          keptAs(
+            oldKey,
+            oldPath,
+            `. The other items call it ${oldKey}` +
+              (left.has(this.attachmentDir(item.key))
+                ? `, and before deleting this copy, move attachments/${item.key} back to attachments/${oldKey}`
+                : ""),
+            ": references between it and other items may name keys that no longer exist",
+          )(left),
         stuck: (left, edited) =>
           (left.has(this.attachmentDir(item.key))
             ? `so it is a second copy of ${oldKey}, but do not delete it before moving attachments/${item.key} ` +
@@ -4203,7 +4213,7 @@ export class Vault {
       await undo.change(filePath, async () => itemText(await this.writeAndIndex(item)), {
         stuck: "so it still names the new keys",
         check: check(filePath, item.key),
-        ...(oldPath && { keepIfLeft: [oldPath], kept: `as the only copy of ${item.key}, and still names the new keys` }),
+        ...(oldPath && { keepIfLeft: [oldPath], kept: keptAs(item.key, oldPath, ". This one still names the new keys", ", and still names the new keys") }),
       });
     }
 
@@ -4228,10 +4238,7 @@ export class Vault {
     const live = new Set(rewritten.map((i) => this.itemPath(i.key)));
     for (const { filePath, key } of vacated) {
       if (live.has(filePath)) continue;
-      await undo.change(filePath, () => this.removeFile(filePath), {
-        check: check(filePath, key),
-        standsIn: (now) => declaresKey(now, key),
-      });
+      await undo.change(filePath, () => this.removeFile(filePath), { check: check(filePath, key) });
     }
     for (const from of mapping.keys()) {
       if (!rewritten.some((i) => i.key === from)) this.items.delete(from);

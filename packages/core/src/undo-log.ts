@@ -3,29 +3,26 @@ import path from "node:path";
 
 import { hasErrorCode, renameWithRetry, retryTransient, writeFileAtomic } from "./util.js";
 
+/** The paths left changed so far, with what the ones edited since now hold. */
+type Left = ReadonlyMap<string, Buffer | undefined>;
+
 /** What to do, and tell the user, when a change cannot be undone. */
 export interface Leftover {
   /** Do not undo this change if any of these paths could not be put back. */
   keepIfLeft?: readonly string[];
   /** Said after "X was kept", in that case. */
-  kept?: string;
+  kept?: string | ((left: Left) => string);
   /**
    * Said after "X could not be put back (EPERM)" or the like, and after "X was
    * edited meanwhile and left as it is". A function is given the paths already
    * left, and whether it is the second, for advice that depends on them.
    */
-  stuck?: string | ((left: ReadonlySet<string>, edited: boolean) => string | undefined);
+  stuck?: string | ((left: Left, edited: boolean) => string | undefined);
   /**
    * If this change cannot be undone, undo none of the ones before it either.
    * Not if the file was edited: there is one then, so the rest can go back.
    */
   stop?: boolean;
-  /**
-   * For a removed file that is there again: whether what it holds now can stand
-   * in for what it held, so that what depends on it can be undone (TV-125).
-   * Without this it counts as left.
-   */
-  standsIn?: (now: Buffer) => boolean;
 }
 
 interface Step extends Leftover {
@@ -57,9 +54,8 @@ interface Step extends Leftover {
  *
  * A file that no longer holds what the change left there was edited by someone
  * since, and is left alone too: undoing would lose that edit. One that was
- * removed and is there again counts as put back only if the caller says that
- * its new text will do (`standsIn`). An empty or broken file would not, and the
- * new file it was replaced by may then be the only copy.
+ * removed and is there again counts as put back only if it holds just what it
+ * did (TV-125), since any other text can lack something the old one had.
  */
 export class UndoLog {
   private readonly steps: Step[] = [];
@@ -123,14 +119,13 @@ export class UndoLog {
 
   /** Undo everything, newest first. Returns a line for each path left changed, or none. */
   async unwind(): Promise<string[]> {
-    const left = new Set<string>();
-    /** Removed files that someone saved again, with another text that will do. */
-    const savedAgain = new Set<string>();
+    const left = new Map<string, Buffer | undefined>();
     const report: string[] = [];
     for (const step of this.steps.splice(0).reverse()) {
       if (step.keepIfLeft?.some((p) => left.has(p))) {
-        left.add(step.path);
-        report.push(`${this.relative(step.path)} was kept${step.kept ? `, ${step.kept}` : ""}`);
+        const kept = typeof step.kept === "function" ? step.kept(left) : step.kept;
+        left.set(step.path, undefined);
+        report.push(`${this.relative(step.path)} was kept${kept ? `, ${kept}` : ""}`);
         continue;
       }
       const stuck = (edited: boolean) => {
@@ -142,18 +137,13 @@ export class UndoLog {
         if (edit) {
           // Removed, and there again just as it was: nothing is left to undo.
           if (step.wrote?.text === undefined && step.before?.equals(edit)) continue;
-          if (step.wrote?.text === undefined && step.standsIn?.(edit)) savedAgain.add(step.path);
-          else left.add(step.path);
+          left.set(step.path, edit);
           report.push(`${this.relative(step.path)} was edited meanwhile and left as it is${stuck(true)}`);
           continue;
         }
         await step.undo();
-        const old = step.keepIfLeft?.find((p) => savedAgain.has(p));
-        if (old && step.wrote && !step.before) {
-          report.push(`${this.relative(step.path)}, the new copy of what ${this.relative(old)} held before, was removed`);
-        }
       } catch (err) {
-        left.add(step.path);
+        left.set(step.path, undefined);
         const why = (err as NodeJS.ErrnoException).code ?? String(err);
         report.push(`${this.relative(step.path)} ${step.failure} (${why})${stuck(false)}`);
         if (step.stop) break;

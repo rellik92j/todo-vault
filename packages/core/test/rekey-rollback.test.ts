@@ -510,62 +510,47 @@ async function savedAgainDuring(t: TestContext, vault: Vault, op: "move" | "rena
   return message;
 }
 
-/** The snapshot without the two files the test itself edits, and a move's reserved numbers. */
-function others(files: Record<string, string>): Record<string, string> {
-  const { "items/ACME-1.md": _old, "items/ACME-2.md": _child, ".counters.json": _counters, ...rest } = files;
-  return rest;
-}
-
 const decoded = (text: string) => Buffer.from(text, "base64").toString();
 
-test("an old file saved again as the item during a re-key that fails is where the undo leaves it (TV-125)", async (t) => {
+test("an old file saved again just as it was during a re-key that fails counts as put back (TV-125)", async (t) => {
   for (const op of ["move", "rename"] as const) {
-    for (const added of ["saved again\n", ""]) {
-      const vault = await vaultToRekey();
-      const before = await snapshot(vault.root);
-      const saved = decoded(before["items/ACME-1.md"]) + added;
-      const message = await savedAgainDuring(t, vault, op, saved);
-      const created = op === "move" ? "OPS-2" : "NEW-1";
-      if (added) {
-        assert.ok(
-          message.endsWith(
-            "check these by hand: items/ACME-1.md was edited meanwhile and left as it is; " +
-              `items/${created}.md, the new copy of what items/ACME-1.md held before, was removed.`,
-          ),
-          message,
-        );
-      } else assert.doesNotMatch(message, /by hand/, "the same text is no edit");
-
-      const after = await snapshot(vault.root);
-      assert.equal(decoded(after["items/ACME-1.md"]), saved);
-      // The attachments are back too, and no new file is left.
-      assert.deepEqual(others(after), others(before), op);
-      assert.deepEqual(indexed(vault), indexed(await Vault.open(vault.root)));
-    }
+    const vault = await vaultToRekey();
+    const before = await snapshot(vault.root);
+    const message = await savedAgainDuring(t, vault, op, decoded(before["items/ACME-1.md"]));
+    assert.doesNotMatch(message, /by hand/);
+    const after = await snapshot(vault.root);
+    // The test edits the one, and a move reserves numbers in the other.
+    for (const files of [before, after]) for (const k of ["items/ACME-2.md", ".counters.json"]) delete files[k];
+    assert.deepEqual(after, before, op);
   }
 });
 
-test("an old file saved again as anything else does not cost the item its new copy (TV-125)", async (t) => {
-  const texts: Array<[string, (old: string) => string]> = [
-    ["empty", () => ""],
-    ["broken YAML", (old) => old.replace("summary:", "this: [is not valid\nsummary:")],
-    ["plain text", () => "Just some notes\n"],
-    ["another item", (old) => old.replace("key: ACME-1", "key: ACME-9")],
+test("an old file saved again with any other text does not cost the item its new copy (TV-125)", async (t) => {
+  const texts: Array<[string, (old: string) => string, "second" | "only"]> = [
+    ["an older version", (old) => old.replace("summary: Story", "summary: Draft"), "second"],
+    ["a cut-off description", (old) => old.slice(0, old.indexOf("Last line")), "second"],
+    ["empty", () => "", "only"],
+    ["broken YAML", (old) => old.replace("summary:", "this: [is not valid\nsummary:"), "only"],
+    ["plain text", () => "Just some notes\n", "only"],
+    ["another item", (old) => old.replace("key: ACME-1", "key: ACME-9"), "only"],
   ];
   for (const op of ["move", "rename"] as const) {
-    for (const [what, change] of texts) {
+    for (const [what, change, copy] of texts) {
       const vault = await vaultToRekey();
-      const saved = change(decoded((await snapshot(vault.root))["items/ACME-1.md"]));
+      await vault.updateItem("ACME-1", { description: "First line\n\nLast line" });
+      const saved = change(await fs.readFile(path.join(vault.root, "items/ACME-1.md"), "utf8"));
       const message = await savedAgainDuring(t, vault, op, saved);
       const created = op === "move" ? "OPS-2" : "NEW-1";
       assert.match(message, /items\/ACME-1\.md was edited meanwhile and left as it is/);
-      assert.ok(message.includes(`items/${created}.md was kept, as the only copy of ACME-1`), message);
-      assert.doesNotMatch(message, /was removed/);
+      assert.ok(message.includes(`items/${created}.md was kept, as ${copy === "only" ? "the only" : "a second"} copy of ACME-1`), message);
+      assert.equal(message.includes("the only copy"), copy === "only", message);
+      assert.equal(message.includes(`move attachments/${created} back to attachments/ACME-1`), copy === "second", message);
 
       const after = await snapshot(vault.root);
       assert.equal(decoded(after["items/ACME-1.md"]), saved, `${op}, ${what}`);
-      assert.match(decoded(after[`items/${created}.md`]), /summary: Story/, `${op}, ${what}`);
+      assert.match(decoded(after[`items/${created}.md`]), /summary: Story[\s\S]*Last line/, `${op}, ${what}`);
       assert.equal(decoded(after[`attachments/${created}/note.txt`]), "attached\n");
+      assert.equal(vault.hasItem("ACME-1"), copy === "second");
       assert.equal(vault.getItem(created).summary, "Story");
       assert.equal(op === "rename", "projects/NEW.md" in after);
     }
