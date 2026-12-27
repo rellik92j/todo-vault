@@ -86,7 +86,7 @@ async function isDirectory(target: string): Promise<boolean> {
 }
 
 /**
- * A chokidar watcher that stays closed (TV-107).
+ * A chokidar watcher that stays closed, and quiet (TV-107, TV-140).
  *
  * chokidar 4 and 5 finish a `stat` that was under way when `close()` was
  * called, and if the file has gone they may `add()` its folder, to see it come
@@ -94,8 +94,13 @@ async function isDirectory(target: string): Promise<boolean> {
  * up to the nearest one that exists, so a vault deleted as its service closed
  * left a watch on the folder above it, which kept the process running.
  *
- * chokidar 6 refuses `add()` after `close()` itself, so this can go once we are
- * on it.
+ * If that `stat` fails with anything else, such as the EPERM Windows can give
+ * for a file being deleted, they emit `error`. `close()` has removed every
+ * listener by then, so the emit threw, and became an unhandled rejection that
+ * ends the process.
+ *
+ * chokidar 6 refuses `add()` and drops errors after `close()` itself, so this can
+ * go once we are on it.
  */
 class ClosableWatcher extends FSWatcher {
   private stopped = false;
@@ -105,8 +110,12 @@ class ClosableWatcher extends FSWatcher {
   }
 
   override close(): Promise<void> {
+    if (this.stopped) return super.close();
     this.stopped = true;
-    return super.close();
+    const closing = super.close();
+    // After super.close(), which removes the listeners there are.
+    this.on("error", () => {});
+    return closing;
   }
 }
 
