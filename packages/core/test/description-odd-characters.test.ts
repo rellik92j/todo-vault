@@ -141,9 +141,8 @@ test("parsing ends, with every word kept, for odd characters in every kind of bl
       return lines.flatMap((line) => [
         line,
         `before\n${line}\nafter`,
-        // Twice, for the kinds that gather lines. A second fence closes the
-        // first, and the parser drops what follows a closing fence.
-        `- before\n${line}\n${marker.startsWith("```") ? "" : line}\n\nafter`,
+        // Twice, for the kinds that gather lines.
+        `- before\n${line}\n${line}\n\nafter`,
       ]);
     }),
   );

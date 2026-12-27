@@ -82,6 +82,15 @@ const BULLET_ITEM_RE = /^\s*[-*+][^\S\r\u2028\u2029]+(.*)$/s;
 const ORDERED_ITEM_RE = /^\s*\d+[.)][^\S\r\u2028\u2029]+(.*)$/s;
 
 /**
+ * The line that ends a code block: backticks and nothing else but space.
+ *
+ * A line with more on it is part of the code, as CommonMark has it. Ending the
+ * block there would leave the rest of the line in no block at all, so neither
+ * the app nor a Jira push would have it (TV-137).
+ */
+const CLOSING_FENCE_RE = /^`{3,}\s*$/;
+
+/**
  * Parse a description body into blocks.
  *
  * The one place this departs from strict markdown: a newline inside a paragraph
@@ -123,7 +132,7 @@ export function parseDescription(markdown: string): Block[] {
       const language = line.slice(3).trim() || undefined;
       i += 1;
       const buffer: string[] = [];
-      while (i < lines.length && !lines[i].startsWith("```")) {
+      while (i < lines.length && !CLOSING_FENCE_RE.test(lines[i])) {
         buffer.push(lines[i]);
         i += 1;
       }
