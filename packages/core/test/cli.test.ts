@@ -481,5 +481,173 @@ test("vault jira record --dry fails the rows the real run would, and skips a key
   }
 
   await fs.writeFile(csv, "Issue Id,Issue Key\nACME-3,ENG-3\nacme-3,ENG-4\n");
-  assert.match(await vault(["jira", "record", "--from", csv, "--vault", dir]), /Recorded 1 item\(s\) as pushed\.\n$/, "exit 0");
+  assert.match(await vault(["jira", "record", "--from", csv, "--vault", dir]), /Recorded 0 item\(s\) as pushed\. 1 already recorded\.\n$/, "exit 0");
+});
+
+test("vault jira record leaves an item already recorded alone, and records the rest (TV-182)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  const v = await Vault.open(dir);
+  await v.createItem({ project: "ACME", summary: "Fourth" });
+  await v.markPushed("ACME-1", "ENG-1");
+  await v.markPushed("ACME-2", "ENG-2");
+  await v.markPushed("ACME-3", "ENG-3", "10003");
+  await v.updateItem("ACME-2", { summary: "Second, edited" });
+  await v.updateItem("ACME-3", { summary: "Third, edited" });
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-1,ENG-1\nACME-2,ENG-2\nACME-3,ENG-3\nACME-4,ENG-4\n");
+  const files = () =>
+    Promise.all(["ACME-1", "ACME-2", "ACME-3"].map((key) => fs.readFile(path.join(dir, "items", `${key}.md`), "utf8")));
+  const before = await files();
+
+  const lines =
+    "  skip ACME-1: already recorded as ENG-1\n" +
+    "  skip ACME-2: already recorded as ENG-2, and changed since, so it still reads as changed\n" +
+    "  skip ACME-3: already recorded as ENG-3, and changed since, so it still reads as changed\n" +
+    "  ACME-4 -> ENG-4\n\n";
+  const record = ["jira", "record", "--from", csv, "--vault", dir];
+  assert.equal(
+    await vault([...record, "--dry"]),
+    `${lines}Would record 1 item(s). 3 already recorded. Re-run without --dry to write.\n`,
+  );
+  assert.equal((await Vault.open(dir)).getItem("ACME-4").sync.state, "never");
+  assert.equal(await vault(record), `${lines}Recorded 1 item(s) as pushed. 3 already recorded.\n`);
+
+  assert.deepEqual(await files(), before);
+  const after = await Vault.open(dir);
+  assert.equal(after.getItem("ACME-1").sync.state, "pushed");
+  assert.equal(after.getItem("ACME-2").sync.state, "drifted");
+  assert.equal(after.getItem("ACME-3").sync.state, "drifted");
+  assert.equal(after.getItem("ACME-3").sync.jiraId, "10003");
+  assert.equal(after.getItem("ACME-4").sync.jiraKey, "ENG-4");
+});
+
+test("vault jira record run again after a bad file is fixed records only that one (TV-182)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-1,ENG-1\nACME-2,ENG-2\nACME-3,ENG-3\n");
+  const broken = path.join(dir, "items", "ACME-2.md");
+  const good = await fs.readFile(broken, "utf8");
+  await fs.writeFile(broken, "---\nkey: ACME-2\nsummary: [half\n---\n");
+  const record = ["jira", "record", "--from", csv, "--vault", dir];
+  await assert.rejects(vault(record), { code: 1 });
+
+  // Still broken: the row fails again, beside the two that are already recorded.
+  for (const [args, summary] of [
+    [["--dry"], /\nWould record 0 item\(s\)\. 2 already recorded\. 1 could not be recorded\. Re-run without --dry to write\.\n$/],
+    [[], /\nRecorded 0 item\(s\) as pushed\. 2 already recorded\. 1 could not be recorded\.\n$/],
+  ] as const) {
+    await assert.rejects(vault([...record, ...args]), (err: Error & { code: number; stdout: string }) => {
+      assert.equal(err.code, 1);
+      assert.match(err.stdout, /^  not recorded: ACME-2 -> ENG-2: .*cannot be read/m);
+      assert.match(err.stdout, summary);
+      return true;
+    });
+  }
+
+  await fs.writeFile(broken, good);
+  await (await Vault.open(dir)).updateItem("ACME-1", { summary: "First, edited" });
+  const lines =
+    "  skip ACME-1: already recorded as ENG-1, and changed since, so it still reads as changed\n" +
+    "  ACME-2 -> ENG-2\n" +
+    "  skip ACME-3: already recorded as ENG-3\n\n";
+  assert.equal(
+    await vault([...record, "--dry"]),
+    `${lines}Would record 1 item(s). 2 already recorded. Re-run without --dry to write.\n`,
+  );
+  assert.equal(await vault(record), `${lines}Recorded 1 item(s) as pushed. 2 already recorded.\n`);
+  const after = await Vault.open(dir);
+  assert.equal(after.getItem("ACME-1").sync.state, "drifted");
+  assert.equal(after.getItem("ACME-2").sync.jiraKey, "ENG-2");
+});
+
+test("vault jira record does not call an item changed when its edit was undone (TV-182)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  const v = await Vault.open(dir);
+  await v.markPushed("ACME-1", "ENG-1");
+  await v.updateItem("ACME-1", { summary: "Edited" });
+  await v.updateItem("ACME-1", { summary: "First" });
+  assert.equal(v.getItem("ACME-1").sync.state, "drifted");
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-1,ENG-1\n");
+  for (const args of [["--dry"], []]) {
+    assert.match(
+      await vault(["jira", "record", "--from", csv, "--vault", dir, ...args]),
+      /^  skip ACME-1: already recorded as ENG-1\n\n.* 0 item\(s\).* 1 already recorded\./,
+    );
+  }
+});
+
+test("vault jira record --dry reports a repeated local key as the real run does (TV-182)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-1,ENG-1\nACME-1,ENG-1\nACME-1,ENG-9\n");
+  const lines =
+    "  ACME-1 -> ENG-1\n" +
+    "  skip ACME-1: already recorded as ENG-1\n" +
+    "  skip ACME-1: already recorded as ENG-1, but this file says ENG-9\n\n";
+  const record = ["jira", "record", "--from", csv, "--vault", dir];
+  assert.equal(
+    await vault([...record, "--dry"]),
+    `${lines}Would record 1 item(s). 1 already recorded. Re-run without --dry to write.\n`,
+  );
+  assert.equal(await vault(record), `${lines}Recorded 1 item(s) as pushed. 1 already recorded.\n`);
+  assert.equal((await Vault.open(dir)).getItem("ACME-1").sync.jiraKey, "ENG-1");
+});
+
+test("vault jira record still records an item with the key but no push (TV-182)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  // No build writes this. Skipped, it would be exported again with no way to record it.
+  const file = path.join(dir, "items", "ACME-1.md");
+  const text = await fs.readFile(file, "utf8");
+  const edited = text.replace(/^( *)state: never$/m, "$1state: never\n$1jiraKey: ENG-1");
+  assert.notEqual(edited, text);
+  await fs.writeFile(file, edited);
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-1,ENG-1\n");
+  for (const args of [["--dry"], []]) {
+    assert.match(
+      await vault(["jira", "record", "--from", csv, "--vault", dir, ...args]),
+      /^  ACME-1 -> ENG-1\n\n.*ecord(ed)? 1 item\(s\)/,
+    );
+  }
+  assert.equal((await Vault.open(dir)).getItem("ACME-1").sync.state, "pushed");
+});
+
+test("vault jira record stamps an item with the key but no hash, so a later edit shows (TV-182)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  const v = await Vault.open(dir);
+  await v.markPushed("ACME-1", "ENG-1");
+  // No build writes this. Skipped, nothing would ever notice an edit to it.
+  const file = path.join(dir, "items", "ACME-1.md");
+  const text = await fs.readFile(file, "utf8");
+  const edited = text.replace(/^ *contentHash: .*\n/m, "");
+  assert.notEqual(edited, text);
+  await fs.writeFile(file, edited);
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-1,ENG-1\n");
+  for (const args of [["--dry"], []]) {
+    assert.match(
+      await vault(["jira", "record", "--from", csv, "--vault", dir, ...args]),
+      /^  ACME-1 -> ENG-1\n\n.*ecord(ed)? 1 item\(s\)/,
+    );
+  }
+  const after = await Vault.open(dir);
+  assert.ok(after.getItem("ACME-1").sync.contentHash);
+  await after.updateItem("ACME-1", { summary: "First, edited" });
+  assert.equal(after.getItem("ACME-1").sync.state, "drifted");
+});
+
+test("vault jira record --dry does not call a repeated row changed when the real run would not (TV-182)", async () => {
+  const { dir, csv } = await vaultToRecord();
+  const v = await Vault.open(dir);
+  await v.markPushed("ACME-1", "ENG-1");
+  await v.updateItem("ACME-1", { summary: "First, edited" });
+  // Edited since its hash was taken, with the Jira key gone: the first row stamps it.
+  const file = path.join(dir, "items", "ACME-1.md");
+  const text = await fs.readFile(file, "utf8");
+  const edited = text.replace(/^ *jiraKey: .*\n/m, "");
+  assert.notEqual(edited, text);
+  await fs.writeFile(file, edited);
+  await fs.writeFile(csv, "Issue Id,Issue Key\nACME-1,ENG-1\nACME-1,ENG-1\n");
+  const lines = "  ACME-1 -> ENG-1\n  skip ACME-1: already recorded as ENG-1\n\n";
+  const record = ["jira", "record", "--from", csv, "--vault", dir];
+  assert.equal(
+    await vault([...record, "--dry"]),
+    `${lines}Would record 1 item(s). 1 already recorded. Re-run without --dry to write.\n`,
+  );
+  assert.equal(await vault(record), `${lines}Recorded 1 item(s) as pushed. 1 already recorded.\n`);
 });

@@ -3512,8 +3512,11 @@ everything. `record` reads the file exported back out of Jira *by column name*,
 since that file's column order is not ours to assume, and stamps each key with
 `markPushed`. An unknown local key is reported and skipped. So is a local key
 already stamped with a *different* Jira key, since that is either a double
-import or the wrong file, and both want a human. Without `record`, the export
-would be a one-shot, and a one-shot bulk loader gets run twice.
+import or the wrong file, and both want a human. One already stamped with the
+*same* key is left alone, because a second stamp would take an edit made since
+the first for something Jira has, and the next push would skip it. Without
+`record`, the export would be a one-shot, and a one-shot bulk loader gets run
+twice.
 
 **Where the build departed from the plan.** The plan said the 500-row cap should
 *refuse* rather than truncate. The build *pages* instead, reading `total` from
