@@ -97,8 +97,6 @@ test("a code block is written in a fence its text cannot close", () => {
     [code("a\n```  \n`````\n```", "md"), "``````md\na\n```  \n`````\n```\n``````"],
     // None of these can close a block, so none makes the fence longer.
     [code("```js\n````` words\n  ````\n``"), "```\n```js\n````` words\n  ````\n``\n```"],
-    // A language of backticks stays apart from the fence.
-    [code("a", "```"), "``` ```\na\n```"],
   ];
   for (const [block, body] of cases) {
     assert.equal(serializeDescription([block]), body);
@@ -135,4 +133,78 @@ test("Jira is sent a nested code block as one block, and it reads back", () => {
   ]);
   assert.equal(adfToMarkdown(adf), NESTED);
   assert.ok(blocksToWiki(parseDescription(NESTED)).includes("{code:md}\n```js\nx\n```\n{code}"));
+});
+
+/*
+ * A line that starts with a fence and has another backtick after its text is a
+ * line of text (TV-174). It used to open a code block, with its words hidden
+ * as the language and everything below it as the code.
+ */
+
+const lines = (...texts: string[]): Block => ({
+  kind: "paragraph",
+  content: texts.flatMap((text, n) => [
+    ...(n ? [{ kind: "break" } as const] : []),
+    { kind: "text", text } as const,
+  ]),
+});
+const FENCE_LIKE = [
+  "§npm test§", "§§npm test§§", "§a§ and [x](y) **b**", "§a `b` c", "§js `", "§ §", "§ `x`", "§a§ ",
+].map((line) => line.replaceAll("§", "```"));
+
+test("a line that starts with a fence and has a later backtick is text as typed", () => {
+  for (const line of FENCE_LIKE) {
+    const cases: [string, Block[]][] = [
+      [line, [lines(line)]],
+      [`${line}\n\n- a`, [lines(line), { kind: "list", ordered: false, items: [[{ kind: "text", text: "a" }]] }]],
+      // Straight after a line of text, and straight before one.
+      [`before\n${line}\nafter`, [lines("before", line, "after")]],
+      [`${line}\n${line}`, [lines(line, line)]],
+      // A real fence still ends the paragraph the line is in.
+      [`${line}\n\`\`\`js\nx\n\`\`\`\n\nafter`, [lines(line), code("x", "js"), para("after")]],
+      // In an open block it is code, and does not close it.
+      [`\`\`\`\na\n${line}\nb\n\`\`\`\n\nafter`, [code(`a\n${line}\nb`), para("after")]],
+    ];
+    for (const [body, blocks] of cases) {
+      assert.deepEqual(parseDescription(body), blocks, JSON.stringify(body));
+      assert.deepEqual(parseDescription(body.replaceAll("\n", "\r\n")), blocks, `CRLF ${JSON.stringify(body)}`);
+    }
+  }
+});
+
+test("such a line is written, and edited, byte for byte", () => {
+  for (const line of FENCE_LIKE) {
+    const body = `before\n${line}\n\n${line}\nafter\n\n- a`;
+    const blocks = parseDescription(body);
+    assert.equal(isLosslessDescription(body), true, JSON.stringify(body));
+    assert.equal(serializeDescription(blocksFromDoc(docFromBlocks(blocks))), body);
+  }
+});
+
+test("as the text of a list item or a quote, such a line reads as it did", () => {
+  const runs = [{ kind: "text", text: "``" }, { kind: "code", text: "x" }, { kind: "text", text: "``" }];
+  assert.deepEqual(parseDescription("- ```x```\n\n1. ```x```\n\n> ```x```"), [
+    { kind: "list", ordered: false, items: [runs] },
+    { kind: "list", ordered: true, items: [runs] },
+    { kind: "quote", content: runs },
+  ]);
+});
+
+test("Jira is sent such a line as text, and it reads back", () => {
+  const body = "before\n\n```npm test```\n\nafter";
+  const adf = markdownToAdf(body);
+  assert.deepEqual(
+    adf.content,
+    ["before", "```npm test```", "after"].map((text) => ({ type: "paragraph", content: [{ type: "text", text }] })),
+  );
+  assert.equal(adfToMarkdown(adf), body);
+  assert.ok(!blocksToWiki(parseDescription(body)).includes("{code"));
+});
+
+test("a language no fence can hold is left out, and the block stays a block", () => {
+  for (const language of ["```", "`x`", "npm test```", "a`b"]) {
+    const body = serializeDescription([code("a", language), para("after")]);
+    assert.equal(body, "```\na\n```\n\nafter");
+    assert.deepEqual(parseDescription(body), [code("a"), para("after")]);
+  }
 });
