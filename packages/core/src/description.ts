@@ -85,8 +85,11 @@ const ORDERED_ITEM_RE = /^\s*\d+[.)][^\S\r\u2028\u2029]+(.*)$/s;
  * The line that starts a code block: its fence, and the language after it.
  *
  * Every backtick at the start is fence, so none of them is read as language.
+ * A line with another backtick further on opens nothing, as CommonMark has it:
+ * it is code written on one line, such as "```npm test```" (TV-174). Reading
+ * that as a fence hid its words and made code of everything below it.
  */
-const OPENING_FENCE_RE = /^(`{3,})(.*)$/s;
+const OPENING_FENCE_RE = /^(`{3,})([^`]*)$/;
 
 /**
  * A line that can end a code block: backticks and nothing else but space.
@@ -106,6 +109,17 @@ const BARE_FENCE_RE = /^(`{3,})\s*$/;
  */
 function bareFenceLength(line: string): number {
   return BARE_FENCE_RE.exec(line)?.[1].length ?? 0;
+}
+
+/**
+ * One line of a paragraph.
+ *
+ * A line that starts like a fence but is not one is text exactly as typed.
+ * INLINE_RE knows only single backticks, so it would find a code run inside
+ * the longer ones and take a backtick from each side.
+ */
+function paragraphLine(line: string): Inline[] {
+  return line.startsWith("```") ? [{ kind: "text", text: line }] : inlineNodes(line);
 }
 
 /**
@@ -198,14 +212,15 @@ export function parseDescription(markdown: string): Block[] {
       continue;
     }
 
-    const content = inlineNodes(line);
+    const content = paragraphLine(line);
     i += 1;
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^(#{1,6}\s|```|>|\s*[-*+]\s|\s*\d+[.)]\s)/.test(lines[i])
+      !OPENING_FENCE_RE.test(lines[i]) &&
+      !/^(#{1,6}\s|>|\s*[-*+]\s|\s*\d+[.)]\s)/.test(lines[i])
     ) {
-      content.push({ kind: "break" }, ...inlineNodes(lines[i]));
+      content.push({ kind: "break" }, ...paragraphLine(lines[i]));
       i += 1;
     }
     blocks.push({ kind: "paragraph", content });
@@ -243,15 +258,17 @@ function serializeInline(nodes: Inline[]): string {
  * Three backticks, or one more than the longest bare fence in the text. Lines
  * that only start with a fence do not count, since they close nothing: a longer
  * fence for those would restyle files that already read back as they are.
+ *
+ * A language loses any backtick in it, since one on the fence would stop the
+ * line from opening the block. The parser never reads such a language, but a
+ * Jira document can hold one that an older build sent, with the user's words in
+ * it. The words are kept: the Jira update compares and shows this text (TV-174).
  */
 function serializeCode(text: string, language = ""): string {
   let length = 3;
   for (const line of text.split("\n")) length = Math.max(length, bareFenceLength(line) + 1);
   const fence = "`".repeat(length);
-  // Without the space, a language that starts with a backtick (from a line like
-  // "``` ```") would be read back as more of the fence.
-  const gap = language.startsWith("`") ? " " : "";
-  return `${fence}${gap}${language}\n${text}\n${fence}`;
+  return `${fence}${language.includes("`") ? language.replaceAll("`", "").trim() : language}\n${text}\n${fence}`;
 }
 
 /**
