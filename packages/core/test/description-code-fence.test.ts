@@ -8,7 +8,7 @@ import {
   serializeDescription,
   type Block,
 } from "../src/description.js";
-import { markdownToAdf } from "../src/jira-adf.js";
+import { adfToMarkdown, markdownToAdf } from "../src/jira-adf.js";
 import { blocksToWiki } from "../src/jira.js";
 
 /**
@@ -65,4 +65,74 @@ test("Jira is sent the text after such a fence", () => {
     { type: "paragraph", content: [{ type: "text", text: "after" }] },
   ]);
   assert.ok(blocksToWiki(parseDescription(body)).includes("{code:sh}\na\n``` words\nb\n{code}"));
+});
+
+/*
+ * Fence lengths are counted (TV-172). A four-backtick block used to be closed
+ * by three, and its fourth backtick was read as part of the language.
+ */
+
+const NESTED = "````md\n```js\nx\n```\n````\n\nafter";
+const NESTED_BLOCKS = [code("```js\nx\n```", "md"), para("after")];
+
+test("a code block ends only at a bare fence at least as long as its opening one", () => {
+  const cases: [string, Block[]][] = [
+    [NESTED, NESTED_BLOCKS],
+    ["````\na\n```\nb\n````\nafter", [code("a\n```\nb"), para("after")]],
+    ["````\na\n`````` \nafter", [code("a"), para("after")]],
+    ["`````` ts\na\n`````\n``````\nafter", [code("a\n`````", "ts"), para("after")]],
+    // Never closed: a shorter fence does not end it, and nothing is missing.
+    ["````js\na\n```\n\nafter", [code("a\n```\n\nafter", "js")]],
+  ];
+  for (const [body, blocks] of cases) {
+    assert.deepEqual(parseDescription(body), blocks, JSON.stringify(body));
+    assert.deepEqual(parseDescription(body.replaceAll("\n", "\r\n")), blocks, `CRLF ${JSON.stringify(body)}`);
+  }
+});
+
+test("a code block is written in a fence its text cannot close", () => {
+  const cases: [Block, string][] = [
+    [code("a"), "```\na\n```"],
+    [code("```", "js"), "````js\n```\n````"],
+    [code("a\n```  \n`````\n```", "md"), "``````md\na\n```  \n`````\n```\n``````"],
+    // None of these can close a block, so none makes the fence longer.
+    [code("```js\n````` words\n  ````\n``"), "```\n```js\n````` words\n  ````\n``\n```"],
+    // A language of backticks stays apart from the fence.
+    [code("a", "```"), "``` ```\na\n```"],
+  ];
+  for (const [block, body] of cases) {
+    assert.equal(serializeDescription([block]), body);
+    assert.deepEqual(parseDescription(`${body}\n\nafter`), [block, para("after")], JSON.stringify(body));
+    assert.equal(isLosslessDescription(body), true, JSON.stringify(body));
+  }
+});
+
+test("a nested code block is written, and edited, byte for byte", () => {
+  assert.equal(serializeDescription(parseDescription(NESTED)), NESTED);
+  assert.equal(isLosslessDescription(NESTED), true);
+  assert.equal(serializeDescription(blocksFromDoc(docFromBlocks(parseDescription(NESTED)))), NESTED);
+  // Longer than it needs to be: a write would shorten it, so the app edits it as text.
+  assert.equal(isLosslessDescription("````\na\n````"), false);
+});
+
+test("a body with no long or nested fence is read and written as it was", () => {
+  const body = [
+    "intro `x`", "```\nplain\n```", "```ts\nconst a = `b`;\n\n``\n```", "```\n\n```",
+    "```sh\n``` words\n```", "- a\n- b", "> q", "end",
+  ].join("\n\n");
+  assert.deepEqual(
+    parseDescription(body).filter((block) => block.kind === "code"),
+    [code("plain"), code("const a = `b`;\n\n``", "ts"), code(""), code("``` words", "sh")],
+  );
+  assert.equal(serializeDescription(parseDescription(body)), body);
+});
+
+test("Jira is sent a nested code block as one block, and it reads back", () => {
+  const adf = markdownToAdf(NESTED);
+  assert.deepEqual(adf.content, [
+    { type: "codeBlock", attrs: { language: "md" }, content: [{ type: "text", text: "```js\nx\n```" }] },
+    { type: "paragraph", content: [{ type: "text", text: "after" }] },
+  ]);
+  assert.equal(adfToMarkdown(adf), NESTED);
+  assert.ok(blocksToWiki(parseDescription(NESTED)).includes("{code:md}\n```js\nx\n```\n{code}"));
 });

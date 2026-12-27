@@ -82,13 +82,31 @@ const BULLET_ITEM_RE = /^\s*[-*+][^\S\r\u2028\u2029]+(.*)$/s;
 const ORDERED_ITEM_RE = /^\s*\d+[.)][^\S\r\u2028\u2029]+(.*)$/s;
 
 /**
- * The line that ends a code block: backticks and nothing else but space.
+ * The line that starts a code block: its fence, and the language after it.
+ *
+ * Every backtick at the start is fence, so none of them is read as language.
+ */
+const OPENING_FENCE_RE = /^(`{3,})(.*)$/s;
+
+/**
+ * A line that can end a code block: backticks and nothing else but space.
  *
  * A line with more on it is part of the code, as CommonMark has it. Ending the
  * block there would leave the rest of the line in no block at all, so neither
  * the app nor a Jira push would have it (TV-137).
  */
-const CLOSING_FENCE_RE = /^`{3,}\s*$/;
+const BARE_FENCE_RE = /^(`{3,})\s*$/;
+
+/**
+ * How many backticks a line is a bare fence of, or 0 when it is not one.
+ *
+ * A bare fence ends a block only if it is at least as long as the one that
+ * opened it. A shorter one is code, which is how a block can hold another
+ * whole code block (TV-172).
+ */
+function bareFenceLength(line: string): number {
+  return BARE_FENCE_RE.exec(line)?.[1].length ?? 0;
+}
 
 /**
  * Parse a description body into blocks.
@@ -128,11 +146,13 @@ export function parseDescription(markdown: string): Block[] {
       continue;
     }
 
-    if (line.startsWith("```")) {
-      const language = line.slice(3).trim() || undefined;
+    const opening = OPENING_FENCE_RE.exec(line);
+    if (opening) {
+      const fenceLength = opening[1].length;
+      const language = opening[2].trim() || undefined;
       i += 1;
       const buffer: string[] = [];
-      while (i < lines.length && !CLOSING_FENCE_RE.test(lines[i])) {
+      while (i < lines.length && bareFenceLength(lines[i]) < fenceLength) {
         buffer.push(lines[i]);
         i += 1;
       }
@@ -218,6 +238,23 @@ function serializeInline(nodes: Inline[]): string {
 }
 
 /**
+ * A code block, in a fence its own text cannot close.
+ *
+ * Three backticks, or one more than the longest bare fence in the text. Lines
+ * that only start with a fence do not count, since they close nothing: a longer
+ * fence for those would restyle files that already read back as they are.
+ */
+function serializeCode(text: string, language = ""): string {
+  let length = 3;
+  for (const line of text.split("\n")) length = Math.max(length, bareFenceLength(line) + 1);
+  const fence = "`".repeat(length);
+  // Without the space, a language that starts with a backtick (from a line like
+  // "``` ```") would be read back as more of the fence.
+  const gap = language.startsWith("`") ? " " : "";
+  return `${fence}${gap}${language}\n${text}\n${fence}`;
+}
+
+/**
  * Blocks back to markdown — the inverse of parseDescription.
  *
  * This exists so a rich editor can write the file without a second markdown
@@ -225,9 +262,9 @@ function serializeInline(nodes: Inline[]): string {
  * live here next to each other where they can be read together.
  *
  * It emits one spelling of each construct: `*em*` not `_em_`, `-` bullets not `*`
- * or `+`, `1.` not `1)`, and ordered lists renumbered from one. That makes it a
- * normaliser, which is exactly why nothing calls it on content it has not first
- * checked with isLosslessDescription.
+ * or `+`, `1.` not `1)`, ordered lists renumbered from one, and a code fence no
+ * longer than its text needs. That makes it a normaliser, which is exactly why
+ * nothing calls it on content it has not first checked with isLosslessDescription.
  */
 export function serializeDescription(blocks: Block[]): string {
   return blocks
@@ -252,7 +289,7 @@ export function serializeDescription(blocks: Block[]): string {
             .map((line) => `> ${line}`)
             .join("\n");
         case "code":
-          return `\`\`\`${block.language ?? ""}\n${block.text}\n\`\`\``;
+          return serializeCode(block.text, block.language);
         default:
           return serializeInline(block.content);
       }
