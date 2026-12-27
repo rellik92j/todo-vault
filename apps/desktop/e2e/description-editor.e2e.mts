@@ -10,8 +10,9 @@
  * pasted table, which the editor has no node for, comes in as a line for each row
  * (TV-145).
  *
- * The pastes are real, so the clipboard's text is read first and put back at the
- * end, as in scratch-paste.e2e.mts. An image or files on it would be lost.
+ * The pastes are real, so the clipboard's text is read before the first one and
+ * put back at the end. An image or files on it would be lost. A run of only the
+ * tests that do not paste leaves the clipboard alone.
  *
  * The bodies are written through the core, the way an MCP write would arrive,
  * and everything claimed about a save is read back from disk.
@@ -48,7 +49,8 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
   let harness: Harness;
   let page: Page;
   const keys = { ordinary: "", altered: "", list: "", paste: "", table: "", carriageReturn: "", separator: "" };
-  let savedClipboard = "";
+  /** Null until something is pasted. */
+  let savedClipboard: string | null = null;
 
   const section = (): Locator =>
     page.locator(".detail-section").filter({ has: page.locator("h3", { hasText: "Description" }) });
@@ -118,6 +120,7 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
     await item.click();
     await page.keyboard.press("End");
     await caretSettles();
+    savedClipboard ??= await harness.app.evaluate(({ clipboard }) => clipboard.readText());
     await harness.app.evaluate(({ clipboard }, value) => clipboard.write(value), data);
     await page.keyboard.press("Control+V");
   };
@@ -125,7 +128,6 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
   before(async () => {
     harness = await launchHarness();
     page = harness.page;
-    savedClipboard = await harness.app.evaluate(({ clipboard }) => clipboard.readText());
 
     const vault = await Vault.open(harness.vaultRoot);
     const add = async (summary: string, description: string): Promise<string> =>
@@ -149,7 +151,9 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
   });
 
   after(async () => {
-    await harness.app.evaluate(({ clipboard }, text) => clipboard.writeText(text), savedClipboard).catch(() => undefined);
+    if (savedClipboard !== null) {
+      await harness.app.evaluate(({ clipboard }, text) => clipboard.writeText(text), savedClipboard).catch(() => undefined);
+    }
     await harness.close();
   });
 
@@ -168,13 +172,28 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
   });
 
   test("a description the loaded editor would alter opens as markdown, and leaving it writes nothing", async () => {
+    // The panel is reused, so another item goes first: the box once came up with
+    // that one's text, and took this one's a moment later (TV-144).
+    await openItem(page, keys.ordinary);
     await openItem(page, keys.altered);
     const before = await onDisk(keys.altered);
     assert.equal(before.description, ALTERED);
 
+    // What the box holds as it is added, which is too soon to ask from out here.
+    const firstText = await section().evaluateHandle((el) => {
+      const seen: string[] = [];
+      new MutationObserver((changes) => {
+        for (const node of changes.flatMap((change) => [...change.addedNodes])) {
+          if (node instanceof HTMLTextAreaElement) seen.push(node.value);
+        }
+      }).observe(el, { childList: true, subtree: true });
+      return seen;
+    });
+
     await edit();
     const box = section().locator("textarea");
     await box.waitFor({ state: "visible" });
+    assert.deepEqual(await firstText.jsonValue(), [ALTERED], "the box's text from the first");
     assert.equal(await box.inputValue(), ALTERED);
     assert.equal(await section().getByText(NOTE).count(), 1);
     assert.equal(await surface(section()).count(), 0);
