@@ -140,6 +140,51 @@ const BLOCKS =
   "address, article, aside, blockquote, dd, div, dl, fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, " +
   "h6, header, hgroup, hr, li, ol, output, p, pre, section, table, ul";
 
+/**
+ * Whether a block is what comes next to `from` on one side, with no words
+ * between. Adds the blank text on the way there to `blanks`. The end of the
+ * block that `from` is in is not a block next to it.
+ */
+function meetsBlock(from: ChildNode, side: "previousSibling" | "nextSibling", blanks: Text[]): boolean {
+  let node = from;
+  for (;;) {
+    while (!node[side]) {
+      const parent = node.parentElement;
+      if (!parent || parent.matches(`${BLOCKS}, body, tr, td, th`)) return false;
+      node = parent;
+    }
+    node = node[side];
+    // Into a tag around the words, which may be around whole blocks.
+    while (node instanceof Element && node.textContent?.trim() && !node.matches(BLOCKS)) {
+      node = side === "nextSibling" ? node.firstChild! : node.lastChild!;
+    }
+    if (node instanceof Element && (node.matches("hr") || node.textContent?.trim())) return true;
+    if (!(node instanceof Text)) continue;
+    if (node.data.trim()) return false;
+    blanks.push(node);
+  }
+}
+
+/**
+ * Takes out each line break that is next to a block (TV-177), and the space
+ * around it. The block has a line of its own already, and the editor made a
+ * paragraph for the break, which the file wrote as blank lines. In code, a
+ * blank line is one of the lines.
+ */
+function dropBreaksBetweenBlocks(body: HTMLElement): boolean {
+  let dropped = false;
+  for (const br of body.querySelectorAll("br")) {
+    if (br.closest("pre")) continue;
+    const blanks: Text[] = [];
+    const before = meetsBlock(br, "previousSibling", blanks);
+    const after = meetsBlock(br, "nextSibling", blanks);
+    if (!before && !after) continue;
+    for (const node of [br, ...blanks]) node.remove();
+    dropped = true;
+  }
+  return dropped;
+}
+
 interface Emphasis {
   bold: boolean;
   italic: boolean;
@@ -248,8 +293,8 @@ function rowAsLine(row: HTMLTableRowElement): void {
 }
 
 /**
- * Pasted HTML with its lists and quotes made flat, its tables made lines, and
- * its bold and italic made tags.
+ * Pasted HTML with its lists and quotes made flat, its tables made lines, its
+ * bold and italic made tags, and no line breaks between its blocks.
  *
  * ProseMirror loses no words on this schema, but it closes a list at the first
  * thing the list cannot hold and starts a new one for what follows: a nested
@@ -260,7 +305,8 @@ function rowAsLine(row: HTMLTableRowElement): void {
  */
 export function flattenPastedHtml(html: string): string {
   const { body } = new DOMParser().parseFromString(html, "text/html");
-  // First, because the rows' pass drops the elements that have the styles.
+  const dropped = dropBreaksBetweenBlocks(body);
+  // Before the rows' pass, because that drops the elements that have the styles.
   const styled = body.ownerDocument.querySelector("[style*='font' i]");
   if (styled) styleAsTags(body, { bold: false, italic: false });
   const rows = body.querySelectorAll("tr");
@@ -277,7 +323,7 @@ export function flattenPastedHtml(html: string): string {
     const holder = block.parentElement?.closest("ul, ol, blockquote");
     if (holder) splitAround(holder, block, [block]);
   }
-  if (rows.length || lists.length || blocks.length) {
+  if (dropped || rows.length || lists.length || blocks.length) {
     // Another ProseMirror editor's note of how deep the copy began and ended,
     // which is no longer true.
     body.querySelectorAll("[data-pm-slice]").forEach((el) => el.removeAttribute("data-pm-slice"));

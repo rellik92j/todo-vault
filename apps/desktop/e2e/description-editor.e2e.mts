@@ -8,7 +8,8 @@
  * flat as the file keeps it (TV-135): Tab leaves the editor rather than nesting,
  * and a nested list that is pasted comes in with one level and every word. A
  * pasted table, which the editor has no node for, comes in as a line for each row
- * (TV-145). Bold and italic that pasted HTML sets by style are kept (TV-173).
+ * (TV-145). Bold and italic that pasted HTML sets by style are kept (TV-173). A
+ * line break between pasted blocks adds no blank lines (TV-177).
  *
  * The pastes are real, so the clipboard's text is read before the first one and
  * put back at the end. An image or files on it would be lost. A run of only the
@@ -48,7 +49,7 @@ const NOTE = /Editing as markdown/;
 describe("the description editor, driven end to end", { concurrency: 1 }, () => {
   let harness: Harness;
   let page: Page;
-  const keys = { ordinary: "", altered: "", list: "", paste: "", table: "", styled: "", carriageReturn: "", separator: "" };
+  const keys = { ordinary: "", altered: "", list: "", paste: "", table: "", styled: "", breaks: "", carriageReturn: "", separator: "" };
   /** Null until something is pasted. */
   let savedClipboard: string | null = null;
 
@@ -138,6 +139,7 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
     keys.paste = await add("A description to paste into", LIST);
     keys.table = await add("A description to paste a table into", "- first\n\nlast");
     keys.styled = await add("A description to paste styled text into", "start");
+    keys.breaks = await add("A description to paste line breaks into", "start");
     keys.carriageReturn = await add("A list item with a carriage return", "- a\rb");
     keys.separator = await add("A list item starting with a line separator", "- \u2028a");
     for (const note of (await vault.listScratch()).notes) await vault.removeScratch(note.id);
@@ -433,6 +435,55 @@ describe("the description editor, driven end to end", { concurrency: 1 }, () => 
         "start, plain **heavy** *slanted*\n\n## Title\n\n- **both** item\n\ndocs:\n\n" +
           "**on** off **on** *on* off\n\n**all** but **this**\n\n### Heavy\n\n**short**\n\ntags:\n\n" +
           "**Name** *Age*\n\n**Ann** 41\n\nend",
+    );
+  });
+
+  test("a line break between pasted blocks adds no blank lines, and one inside a line is kept", async () => {
+    await openItem(page, keys.breaks);
+    await edit();
+    const editor = surface(section());
+    const paste = async (html: string, last: string): Promise<void> => {
+      await pasteInto(editor.locator(":scope > p").last(), { html });
+      await eventually("the pasted text", () => editor.locator("p").last().innerText(), (text) => text === last);
+    };
+
+    // Directly in the body: one, several with newlines around them, and one in a tag.
+    await paste(
+      "<p>, one</p><br><p>two</p>\n<br>\n<br>\n<h2>Three</h2><span><br></span><p>four</p>",
+      "four",
+    );
+    // In the <b> Google Docs puts around a copy, with and without its style, and
+    // the break a browser adds after it.
+    await paste("<b><p>, five</p>\n<br><h2>Six</h2><br><br><p>seven</p></b>", "seven");
+    await paste(
+      '<b style="font-weight:normal;"><p><span style="font-weight:700">, eight</span></p>\n<br>\n<br><p>nine</p><br></b>' +
+        '<br class="Apple-interchange-newline">',
+      "nine",
+    );
+    // Between items, between the blocks of a quote and of a cell, and next to a table.
+    await paste(
+      "<p>: </p><ul><li>a</li><br><li>b</li></ul><br><blockquote><p>c</p><br><p>d</p></blockquote>" +
+        "<br><table><tr><td><p>e</p><br><p>f</p></td></tr></table><br><p>ten</p>",
+      "ten",
+    );
+    // The breaks that are lines: in a paragraph, an item, a cell and code, and in
+    // text that is in no block, up to where a block starts.
+    await paste(
+      "<p>, g<br>h</p><ul><li>i<br>j</li></ul><table><tr><td>k<br>l</td><td>m</td></tr></table>" +
+        "<pre>n<br><br>o</pre><br>p<br>q<br><p>end</p>",
+      "end",
+    );
+    await paste("ing<br>loose", "ending\nloose");
+
+    await page.keyboard.press("Control+Enter");
+    await eventually(
+      "the pasted line breaks on disk",
+      async () => (await onDisk(keys.breaks)).description,
+      (text) =>
+        text ===
+        "start, one\n\ntwo\n\n## Three\n\nfour**, five**\n\n## **Six**\n\n**seven, eight**\n\nnine:\n\n" +
+          "- a\n- b\n\n> c\n> d\n\ne\n\nf\n\nten, g\nh\n\n- i j\n\nk\nl m\n\n" +
+          "```\nn\n\no\n```\n\np\nq\n\nending\nloose",
     );
   });
 
