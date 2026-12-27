@@ -14,7 +14,7 @@ import { Agenda } from "./Agenda";
 import { Calendar } from "./CalendarView";
 import { History } from "./History";
 import { HistorySetup } from "./HistorySetup";
-import { CANNOT_READ, gitTitle } from "./git-notes";
+import { CANNOT_READ, gitLabel, gitTitle } from "./git-notes";
 import { ItemDetail } from "./ItemDetail";
 import { Welcome } from "./Welcome";
 import { CreateDialog } from "./CreateDialog";
@@ -1440,7 +1440,7 @@ function Workspace({
               style={{ background: snapshot.git.healthy ? "var(--done)" : "var(--high)" }}
             />
             <span title={gitTitle(snapshot.git)}>
-              {snapshot.git.healthy ? "history on" : "history off"}
+              {gitLabel(snapshot.git)}
             </span>
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>

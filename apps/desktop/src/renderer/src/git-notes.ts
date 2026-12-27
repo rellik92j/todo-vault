@@ -12,6 +12,13 @@ import type { GitStatus } from "todo-vault";
 /** The lead-in to a fault. The banner sets the reason after it apart as code. */
 export const CANNOT_READ = "Git cannot read this vault's history:";
 
+/** The sidebar's label. It reads off the status as `gitTitle` does, in its order. */
+export function gitLabel(git: GitStatus): string {
+  if (git.healthy) return "history on";
+  if (git.fault !== undefined) return "history unreadable";
+  return "history off";
+}
+
 /** The sidebar's tooltip. */
 export function gitTitle(git: GitStatus): string {
   if (git.healthy) return `Every write is committed to ${git.repoRoot}`;
