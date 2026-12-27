@@ -14,6 +14,7 @@ import { Agenda } from "./Agenda";
 import { Calendar } from "./CalendarView";
 import { History } from "./History";
 import { HistorySetup } from "./HistorySetup";
+import { CANNOT_READ, gitTitle } from "./git-notes";
 import { ItemDetail } from "./ItemDetail";
 import { Welcome } from "./Welcome";
 import { CreateDialog } from "./CreateDialog";
@@ -1751,7 +1752,23 @@ function Workspace({
           </div>
         )}
 
-        {!snapshot.git.healthy && (
+        {/*
+          Its own banner, ahead of every other reason. Whether writes are still
+          committed is not known: git can commit on top of what it cannot read.
+          And there is no button, because core refuses to start a history over
+          one that is there.
+        */}
+        {snapshot.git.fault !== undefined && (
+          <div className="banner banner-info banner-history">
+            <span style={{ flex: 1 }}>
+              {CANNOT_READ} <code>{snapshot.git.fault}</code>. Until that is repaired, writes may not
+              be committed and there may be no undo. Deletes still go to <code>.trash</code> and stay
+              recoverable.
+            </span>
+          </div>
+        )}
+
+        {!snapshot.git.healthy && snapshot.git.fault === undefined && (
           <div className="banner banner-info banner-history">
             <span style={{ flex: 1 }}>
               Writes are not being committed, so there is no undo history.{" "}
@@ -2085,9 +2102,4 @@ function monthLabel(month: string): string {
 function shortenPath(full: string): string {
   const parts = full.split(/[\\/]/);
   return parts.length <= 3 ? full : `…${parts.slice(-2).join("/")}`;
-}
-
-function gitTitle(git: { healthy: boolean; repoRoot?: string; lastError?: string }): string {
-  if (git.healthy) return `Every write is committed to ${git.repoRoot}`;
-  return git.lastError ?? "Auto-commit is not active for this vault";
 }

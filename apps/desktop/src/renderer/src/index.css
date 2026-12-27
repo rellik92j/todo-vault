@@ -589,6 +589,11 @@ button:focus-visible {
   min-width: 320px;
 }
 
+/* Git's reasons can hold a whole path or object hash. */
+.banner-history code {
+  overflow-wrap: anywhere;
+}
+
 /* The history banner's controls. Inputs are sized for a banner, not a modal:
    the whole form has to fit beside the sentence explaining why it is there. */
 .history-setup,

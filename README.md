@@ -67,8 +67,9 @@ ones that changed since their last push, field by field. See
 a sentence into a filled-in form for you to review before anything is written.
 
 **History and undo through git.** The app commits every write. If the vault is
-not a git repository yet, a banner offers **Turn on history**. Deletes go to
-`.trash/` regardless, so recovery never depends on git.
+not a git repository yet, a banner offers **Turn on history**. If git cannot
+read the repository that is there, the banner gives git's reason instead. Deletes
+go to `.trash/` regardless, so recovery never depends on git.
 
 ---
 
