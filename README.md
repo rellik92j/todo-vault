@@ -210,8 +210,10 @@ This writes `todo-vault.lnk` to your desktop, the same as the menu's **[D]**. A
 double-click starts the app with no console window. Opening it a second time
 brings the running window forward instead of opening another.
 
-**The shortcut launches what is built, and does not build.** If nothing is built,
-it says so in a dialog.
+**The shortcut launches what is built.** If Electron or the build is missing, as
+Electron is after `npm ci`, a dialog offers to fix it. **Yes** opens a terminal that
+runs `npm install && npm run build` and then starts the app. If that fails, the
+terminal stays open with the error. **No** does nothing.
 
 **It checks whether you are behind.** Just after the window appears, it checks
 two things in the background:

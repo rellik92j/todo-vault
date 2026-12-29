@@ -147,8 +147,8 @@ async function main(): Promise<void> {
           `\n  Shortcut created.\n\n` +
             `    ${written}\n\n` +
             `  Double-click it to start the app with no terminal. It launches\n` +
-            `  whatever is currently built, so run \`npm run build\` after pulling\n` +
-            `  changes — the shortcut will not do that for you.\n\n`,
+            `  whatever is currently built, and offers to build when that is\n` +
+            `  missing or out of date.\n\n`,
         );
       }
       settle(status ?? 0);

@@ -2335,12 +2335,15 @@ else's, so a test is the only thing positioned to notice.
 there is no stdout — a message printed on the way out would go nowhere, and a
 missing build would present as double-clicking an icon and having *nothing
 whatsoever happen*. So the launcher checks for `electron.exe` and for
-`out/main/index.js` and puts up a dialog naming the command that fixes each.
+`out/main/index.js` and puts up a dialog naming the command that fixes each
+(since TV-185 it offers to run it; see "The shortcut repairs what `npm ci` takes
+away").
 Driven by moving the built entry aside and confirming no Electron process
 started.
 
-**It launches; it does not build.** Two arguments, and the second is the one
-that decided it. A build behind a double-click is about ten seconds of nothing
+**It launches; it does not build.** (Still true of the click itself. Since TV-185
+it offers a build in a visible terminal when there is nothing to launch.) Two
+arguments, and the second is the one that decided it. A build behind a double-click is about ten seconds of nothing
 visible — measured, warm, and minutes on a clone that has to fetch Electron
 first — with no console to show progress in; the failure mode is a user clicking
 again. And
@@ -6701,3 +6704,51 @@ writer that does not use the lock.
 **Tests.** `late-commit.test.ts` and `history-pages.test.ts` for the rules.
 `e2e/history-late-commit.e2e.mts` holds the commit back with `.git/index.lock`, and
 counts the reads where there should be none.
+
+## The shortcut repairs what `npm ci` takes away ✅ built and driven
+
+The report was that the desktop shortcut "keeps getting deleted on rebuild". It
+is not deleted. Its icon comes from `node_modules/electron/dist/electron.exe`,
+which is also what it starts. `npm ci` deletes `node_modules`, and since
+Electron 43 has no install script, nothing brings that file back until the
+desktop build runs `ensure-electron`. After `npm ci` and a build of core alone, the launcher
+stopped at its first check with a dialog naming two commands, and never reached
+the part that offers to run commands for you.
+
+**The launcher asks, and Yes runs the repair in a visible terminal.** The
+argument against building behind a double-click was about silence, and it still
+holds: nothing is built without a question first and a console to watch. The
+other half of that argument, that `preview` owns the build-then-launch order, is
+kept by never writing that order down here. The terminal runs the plain
+`npm run build` and then runs `launch.vbs` again, so there is still one launch
+line, and the update check still follows it.
+
+**One command for every case.** Electron missing, the build missing and both
+missing all run `npm install && npm run build`. The build is needed each time,
+because it is what restores Electron. The install takes seconds when it has
+nothing to do, and it covers a `node_modules` that is gone or incomplete, which
+the launcher could otherwise only guess at.
+
+**A postinstall that fetches Electron was refused.** It would have fixed the
+cause, and made every worktree and every CI install unpack a 350 MB runtime that
+most of them never start.
+
+**Failure is the shape of the command line.** Every step is joined with `&&`
+under `cmd /k`, ending in `exit`. A failed step skips the launch and the `exit`,
+so the window stays with the error. Success closes it, because the app is then
+the answer.
+
+**The tests run the real script.** VBScript hoists functions and lets one take a
+built-in's name, so `launch.test.mts` appends its own `MsgBox` and
+`CreateObject` to an unmodified copy and runs that under `cscript`. The repair
+command it captures is then run in a hidden `cmd` against a stand-in `npm`, once
+working and once failing at each step, in a folder with a space and an `&` in its
+name.
+
+All three cases were driven through the real dialog and the real npm: Yes closed
+its terminal and left the app running, 35 to 50 seconds later with Electron
+already in the per-machine cache. The same command line was then run in a hidden
+terminal with the desktop build broken on purpose: it stayed open and started
+nothing. So did a broken core build, though there npm goes on to the other
+workspaces first, so the error is above their output rather than last on the
+screen.

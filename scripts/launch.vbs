@@ -20,24 +20,22 @@
 '
 ' Which also means MsgBox is the only way to say anything. Under wscript there
 ' is no stdout to write to — an error printed here would vanish, and the symptom
-' of double-clicking a shortcut would be nothing whatsoever happening. Both
-' checks below therefore end in a dialog naming the command that fixes them.
+' of double-clicking a shortcut would be nothing whatsoever happening. So a
+' missing runtime or a missing build ends in a dialog, and that dialog offers
+' the repair.
 '
 ' The LF line endings are not an oversight. .gitattributes pins the whole tree to
 ' eol=lf, which for a .vbs looks like it ought to matter — plenty of Windows
 ' tooling assumes CRLF — and does not: the Windows Script Host parses this file
 ' and starts the app either way, which was checked rather than assumed.
 '
-' What this deliberately does not do is build. It launches whatever is in
-' apps/desktop/out, and says so plainly if that is missing. Putting a build in
-' front of it would mean a double-click that does nothing visible for about ten
-' seconds — measured, on a warm build — with no console to show progress in, and
-' minutes rather than seconds on a clone that has never built, where Electron's
-' runtime is fetched first. The failure mode is someone clicking again. It would
-' also put the build-then-launch sequence in a second place: package.json
-' already owns that argument, for `preview`, and one rule enforced in two files
-' is one rule too many. The cost is real and worth stating: after a pull that
-' touched the desktop app, this launches the old build until `npm run build`.
+' What this deliberately does not do is build behind the double-click. That
+' would be a click that does nothing visible for about ten seconds, measured on
+' a warm build, and minutes on a clone that has never built, where Electron's
+' runtime is fetched first, with no console to show progress in. The failure
+' mode is someone clicking again. So every build this file starts is asked for
+' in a dialog first and runs in a terminal the user can watch. When there is
+' something to launch, it launches that at once and asks afterwards.
 
 Option Explicit
 
@@ -53,28 +51,51 @@ repoRoot = fso.GetParentFolderName(fso.GetParentFolderName(WScript.ScriptFullNam
 appDir = fso.BuildPath(repoRoot, "apps\desktop")
 mainEntry = fso.BuildPath(appDir, "out\main\index.js")
 
-' Electron 43 downloads on first require() rather than on npm install, so this
-' path is absent on a clone that has never been built — not on one where
-' something went wrong.
+' Electron 43 has no install script. It downloads, or unpacks from the
+' per-machine cache, on first require(), and the desktop build is what does that
+' (ensure-electron, in apps/desktop/package.json). So this path is absent on a
+' clone that has never been built, and absent again after every `npm ci`, which
+' deletes node_modules and puts back everything but this. A build of core alone
+' does not restore it.
 electronExe = fso.BuildPath(repoRoot, "node_modules\electron\dist\electron.exe")
 
-If Not fso.FileExists(electronExe) Then
-    MsgBox "Electron is not installed yet." & vbCrLf & vbCrLf & _
-           "Open a terminal in" & vbCrLf & repoRoot & vbCrLf & vbCrLf & _
-           "and run:  npm install  then  npm run build" & vbCrLf & vbCrLf & _
-           "The first build downloads Electron's runtime (~350 MB). It is " & _
-           "cached per machine, so it only happens once.", _
-           vbExclamation, "todo-vault"
-    WScript.Quit 1
+Dim missing, repair
+
+missing = ""
+If Not fso.FileExists(electronExe) Then missing = "Electron is not installed."
+If Not fso.FileExists(mainEntry) Then
+    If missing <> "" Then missing = missing & vbCrLf
+    missing = missing & "The app has not been built."
 End If
 
-If Not fso.FileExists(mainEntry) Then
-    MsgBox "The app has not been built yet." & vbCrLf & vbCrLf & _
-           "Open a terminal in" & vbCrLf & repoRoot & vbCrLf & vbCrLf & _
-           "and run:  npm run build" & vbCrLf & vbCrLf & _
-           "This launcher starts the built app; it does not build it.", _
-           vbExclamation, "todo-vault"
-    WScript.Quit 1
+If missing <> "" Then
+    ' One command for all three cases. The build is what brings Electron back,
+    ' so it is needed whichever of the two is gone; the install in front of it
+    ' takes seconds when nothing is missing, and is what makes the build possible
+    ' when node_modules is gone, incomplete, or older than the source.
+    repair = "npm install && npm run build"
+
+    If MsgBox(missing & vbCrLf & vbCrLf & _
+              "Fix this now? A terminal will open and run:" & vbCrLf & vbCrLf & _
+              "    " & repair & vbCrLf & vbCrLf & _
+              "The app starts when that finishes. If it fails, the terminal " & _
+              "stays open with the error." & vbCrLf & vbCrLf & _
+              "The first time on a machine, this downloads Electron's " & _
+              "runtime (~350 MB).", _
+              vbYesNo + vbQuestion, "todo-vault") <> vbYes Then
+        WScript.Quit 1
+    End If
+
+    ' Every step is joined with &&, so a failure stops the chain there: the app
+    ' is not started, `exit` is not reached, and /k leaves the window open on the
+    ' error. On success the terminal closes, since the app is then the answer.
+    '
+    ' The app is started by running this file again rather than electron.exe
+    ' directly, so the launch below stays the only one, and Electron's parent is
+    ' again a wscript that is about to exit rather than this terminal.
+    shell.Run "cmd /k cd /d """ & repoRoot & """ && " & repair & _
+              " && start wscript.exe scripts\launch.vbs && exit", 1, False
+    WScript.Quit 0
 End If
 
 ' The app probes <cwd>/vault when offering the example vault on the Welcome

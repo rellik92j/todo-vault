@@ -125,8 +125,9 @@ What you do next depends on why you're here.
   `D` in the menu, or `npm run shortcut`. It writes `todo-vault.lnk` to your
   desktop, and a double-click starts the app with no console window. It
   launches whatever is currently built, then offers to run the update or the
-  build if either is due. Double-clicking it while the app is open brings that
-  window forward instead of starting a second copy. Re-run `npm run shortcut`
+  build if either is due. If Electron or the build is missing, it offers to
+  install and build first, in a terminal you can watch. Double-clicking it while
+  the app is open brings that window forward instead of starting a second copy. Re-run `npm run shortcut`
   if you ever move the repo; it rewrites the shortcut in place.
 
 ## 7. Connect Claude to the vault (optional)
@@ -192,6 +193,20 @@ npm run dev
 enough.** It rebuilds core and host only, and the shortcut builds nothing itself. Press
 `7` (Build) after `U`, or run `npm run build`. The shortcut also checks after it
 starts and offers to run the build for you, which is why that dialog appears.
+
+### What `npm ci` does to the shortcut
+
+`npm ci` deletes `node_modules` and installs it again without Electron's
+runtime, which only a build of the desktop app brings back. The shortcut stays
+on your desktop, but it takes its icon from that runtime, so the icon can go
+blank, and there is nothing for it to start. `npm install` does the same when it
+moves Electron to a new version.
+
+Double-click it anyway. It says that Electron is not installed and offers to fix
+it: **Yes** opens a terminal that runs `npm install && npm run build`, starts the
+app, and closes. If a step fails, the terminal stays open with the error and the
+app does not start. **No** changes nothing. Running `npm run build` yourself after
+`npm ci` does the same job. A build of core alone (`-w todo-vault`) does not.
 
 ### If the pull refuses over package-lock.json
 
